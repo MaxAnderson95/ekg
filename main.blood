@@ -146,8 +146,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 
 priv const VERSION: str = "0.1.0"
 
-/// `ekg version` and `ekg info`.
-priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+/// `ekg version`, `ekg info` and `ekg completion SHELL`.
+priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let lines: Vec<str> = []
     match what {
         "version" => lines.push("ekg $VERSION")
@@ -156,6 +156,10 @@ priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
             lines.push("Settings are read from K9s's own folders, the first one that has each file:")
             for f in folders { lines.push("  $f") }
             for p in settings.load(folders).problems { lines.push("Problem: $p") }
+        }
+        "completion" => {
+            let spec = cli.describe<Flags>("ekg")
+            lines.push(match shell { "zsh" => cli.complete(spec, .Zsh), "fish" => cli.complete(spec, .Fish), _ => cli.complete(spec, .Bash) })
         }
         _ => { std.sys.Stdio.eprintln("ekg: unknown command $what (try --help)"); return 2 }
     }
@@ -168,15 +172,19 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let flags = cli.parse_versioned<Flags>("ekg", VERSION, std.os.args()) catch { u => return cli.report(move u) }
         let folders = settings.folders()
-        if flags.what is .Some(what) { return tell(what, folders) }
+        if flags.what is .Some(what) { return tell(what, flags.shell ?? "", folders) }
         let config = kube.load_config(flags.kubeconfig ?? "") catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
         let context = pick(flags.context ?? "", config.current)
         if config.find(context) is .None { std.sys.Stdio.eprintln("ekg: no context named $context"); return 1 }
         config.overrides = kube.Overrides {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
+            cert_file: (flags.client_certificate ?? "").clone(), key_file: (flags.client_key ?? "").clone(), ca_file: (flags.certificate_authority ?? "").clone()
         }
         let told = settings.load(folders)
+        told.headless = told.headless || flags.headless
+        told.crumbsless = told.crumbsless || flags.crumbsless
+        if flags.screen_dump_dir is .Some(dir) { told.dump_dir = dir.clone() }
         let host = terminal.Host.open()
         if !host.is_tty() {
             let _ = terminal.Host.close(move host)

@@ -16,6 +16,7 @@ priv struct Cluster {
     ca_file: str
     insecure: bool
     tls_name: str
+    proxy: str = ""
 }
 
 priv struct ExecPlugin {
@@ -55,6 +56,9 @@ pub struct Overrides {
     pub act_as: str = ""
     pub act_groups: Vec<str> = []
     pub insecure: bool = false
+    pub cert_file: str = ""
+    pub key_file: str = ""
+    pub ca_file: str = ""
 }
 
 /// What `connect` needs, with credentials already fetched.
@@ -97,7 +101,7 @@ priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
         c.clusters.insert(name, Cluster {
             server: text(d, at, "server"), ca: decoded(text(d, at, "certificate-authority-data"))
             ca_file: beside(dir, text(d, at, "certificate-authority")), insecure: text(d, at, "insecure-skip-tls-verify") == "true"
-            tls_name: text(d, at, "tls-server-name")
+            tls_name: text(d, at, "tls-server-name"), proxy: text(d, at, "proxy-url")
         })
     }
     for n in items(d, root, "users") {
@@ -161,7 +165,10 @@ pub fn Config.empty() -> Config { Config {} }
 pub fn Config.kubectl_flags(c: Config, context: str) -> Vec<str> {
     let out: Vec<str> = ["--context", context.clone()]
     let o: view Overrides = c.overrides
-    let pairs: Vec<(str, str)> = [("--cluster", o.cluster.clone()), ("--user", o.user.clone()), ("--token", o.token.clone()), ("--as", o.act_as.clone())]
+    let pairs: Vec<(str, str)> = [
+        ("--cluster", o.cluster.clone()), ("--user", o.user.clone()), ("--token", o.token.clone()), ("--as", o.act_as.clone())
+        ("--client-certificate", o.cert_file.clone()), ("--client-key", o.key_file.clone()), ("--certificate-authority", o.ca_file.clone())
+    ]
     for pair in pairs { if !pair.1.is_empty() { out.push(pair.0.clone()); out.push(pair.1.clone()) } }
     for g in o.act_groups { out.push("--as-group"); out.push(g.clone()) }
     if o.insecure { out.push("--insecure-skip-tls-verify") }
@@ -173,6 +180,19 @@ pub fn Config.child_env(c: Config) -> Vec<str> {
     let out: Vec<str> = ["KUBECONFIG=${c.source}"]
     for e in c.env { if !e.starts_with("KUBECONFIG=") { out.push(e.clone()) } }
     out
+}
+
+/// Inside a pod the service account is all the configuration there is.
+priv fn inside_cluster(mut c: Config) needs { std.sys.Fs, std.sys.Env } {
+    let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
+    if host.is_empty() { return }
+    let dir = "/var/run/secrets/kubernetes.io/serviceaccount"
+    let place = std.sys.Fs.read_text("$dir/namespace") catch { _ => return }
+    let name = "in-cluster"
+    c.clusters.insert(name.clone(), Cluster { server: "https://${if host.contains(":") { "[$host]" } else { host }}:${std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"}", ca: "", ca_file: "$dir/ca.crt", insecure: false, tls_name: "" })
+    c.users.insert(name.clone(), User { token: "", token_file: "$dir/token", cert: "", cert_file: "", key: "", key_file: "", exec: .None })
+    c.contexts.push(Context { name: name.clone(), cluster: name.clone(), user: name.clone(), namespace_name: place.trim().clone() })
+    c.current = name.clone()
 }
 
 /// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
@@ -194,6 +214,7 @@ pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails 
         merge(mut c, body, std.path.parent(f) ?? ".")?
         read += 1
     }
+    if read == 0 && file.is_empty() { inside_cluster(mut c); if !c.contexts.is_empty() { return c } }
     if read == 0 { fail Error { detail: "no kubeconfig at ${std.text.join(files, ", ")}" } }
     if c.contexts.is_empty() { fail Error { detail: "the kubeconfig has no contexts" } }
     c
@@ -247,6 +268,32 @@ priv fn split_server(server: str) -> (str, u16) fails { Error } {
     (host, port.to_u16())
 }
 
+/// The proxy the environment asks for, unless it exempts this host.
+priv fn proxy_for(env: Vec<str>, host: str) -> str {
+    let proxy = ""
+    let exempt = ""
+    for e in env {
+        let cut = e.find("=") ?? 0
+        let name = std.text.ascii_upper_str(e[0..cut].clone())
+        if name == "HTTPS_PROXY" { proxy = e[cut + 1..e.len()].clone() }
+        if name == "NO_PROXY" { exempt = e[cut + 1..e.len()].clone() }
+    }
+    if proxy.is_empty() || host == "localhost" || host == "::1" || host.starts_with("127.") { return "" }
+    for part in exempt.split(",") {
+        let name = part.trim()
+        if name == "*" { return "" }
+        while name.starts_with("*") || name.starts_with(".") { name = name[1..name.len()].clone() }
+        if !name.is_empty() && (host == name || host.ends_with(".$name")) { return "" }
+    }
+    if proxy.contains("://") { proxy } else { "http://$proxy" }
+}
+
+test "a proxy from the environment, and who it is not for" {
+    let env: Vec<str> = ["https_proxy=proxy:3128", "NO_PROXY=.corp.example, other.example"]
+    assert proxy_for(env, "api.example.com") == "http://proxy:3128" && proxy_for(env, "k8s.corp.example") == "" && proxy_for(env, "other.example") == ""
+    assert proxy_for(env, "127.0.0.1") == "" && proxy_for([], "api") == ""
+}
+
 /// Resolves a context to an address and credentials. May run a credential plugin and look up a
 /// host, so it can take a while.
 pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Dns } fails { Error } {
@@ -273,11 +320,13 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
             expires = got.expires
         }
     }
+    if !o.cert_file.is_empty() { cert = read_pem("", o.cert_file)?; key = read_pem("", if o.key_file.is_empty() { o.cert_file.clone() } else { o.key_file.clone() })? }
     let tls = ekg.net.tls.Config {
-        ca: read_pem(cluster.ca, cluster.ca_file)?, cert, key
+        ca: if o.ca_file.is_empty() { read_pem(cluster.ca, cluster.ca_file)? } else { read_pem("", o.ca_file)? }, cert, key
         server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure || o.insecure
     }
-    let target = ekg.net.Target { host, port, token, act_as: o.act_as.clone(), act_groups: o.act_groups.clone(), tls: move tls }
+    let proxy = if cluster.proxy.is_empty() { proxy_for(c.env, host) } else { cluster.proxy.clone() }
+    let target = ekg.net.Target { host, port, proxy, token, act_as: o.act_as.clone(), act_groups: o.act_groups.clone(), tls: move tls }
     target.resolve() catch { ekg.net.Error { detail } => fail Error { detail } }
     Access { target: move target, expires }
 }

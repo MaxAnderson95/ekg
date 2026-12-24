@@ -46,6 +46,10 @@ pub struct Limits { pub cpu: Limit = Limit {}, pub memory: Limit = Limit {} }
 pub struct Settings {
     pub dirs: Vec<str> = []
     pub read_only: bool = false
+    pub headless: bool = false
+    pub crumbsless: bool = false
+    /// Ctrl-C does not quit.
+    pub keep_on_interrupt: bool = false
     pub skin: str = ""
     pub default_view: str = ""
     pub dump_dir: str = ""
@@ -111,6 +115,9 @@ pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
         let shell = ekg.doc.child(d, k, "shellPod")
         let limits = ekg.doc.child(d, k, "thresholds")
         s.read_only = ekg.doc.flag(d, k, "readOnly", s.read_only)
+        s.headless = ekg.doc.flag(d, ui, "headless", s.headless)
+        s.crumbsless = ekg.doc.flag(d, ui, "crumbsless", s.crumbsless)
+        s.keep_on_interrupt = ekg.doc.flag(d, k, "noExitOnCtrlC", s.keep_on_interrupt)
         s.skin = ekg.doc.text(d, ui, "skin", s.skin)
         s.default_view = ekg.doc.text(d, k, "defaultView", s.default_view)
         s.dump_dir = ekg.doc.text(d, k, "screenDumpDir", s.dump_dir)

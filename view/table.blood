@@ -445,6 +445,12 @@ pub struct Frame {
     pub now: i64
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
     pub limits: ekg.settings.Limits = ekg.settings.Limits {}
+    /// The keys worth knowing on a table, for the bottom line; a text brings its own.
+    pub hints: Vec<Hint> = []
+    /// The way here, at the end of the bottom line. Empty for none.
+    pub crumbs: str = ""
+    /// Without the bottom line, unless something is typed there.
+    pub bare: bool = false
 }
 
 priv const GAP: u64 = 2
@@ -513,7 +519,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)
     if g.rows < 5 || g.cols < 20 { return }
-    t.page = g.rows - 3
+    let bare = f.bare && !t.typing && t.filter.is_empty()
+    t.page = if bare { g.rows - 2 } else { g.rows - 3 }
     t.now = f.now
     follow(mut t)
     let muted = terminal.style_fg(p.muted)
@@ -618,9 +625,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
         if t.typing { terminal.set_cursor(mut g, next, foot, true) }
         if !t.sieve.problem.is_empty() && next + 3 < g.cols { let _ = terminal.put_str_clipped(mut g, next + 2, foot, g.cols - next - 3, "not a pattern yet: ${t.sieve.problem}", terminal.style_fg(p.bad)) }
-    } else {
-        let _ = terminal.put_str_clipped(mut g, 1, foot, g.cols - 1, "/ filter   j k move   g G ends   q quit", muted)
-    }
+    } else if !bare { paint_hints(mut g, f.hints, f.crumbs, p) }
 }
 
 priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {
