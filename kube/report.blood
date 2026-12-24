@@ -64,6 +64,7 @@ priv fn paths(q: Question) -> Vec<str> {
 pub fn Report.keep_up(mut r: Report, mut l: Link) {
     if r.generation == l.generation { return }
     r.generation = l.generation
+    for f in r.fetches { l.cancel(f.stream) }
     r.fetches.clear()
     for path in paths(r.question) { r.fetches.push(Fetch.start(mut l, ekg.net.Request { path: path.clone(), gzip: true })) }
 }
@@ -82,6 +83,7 @@ pub fn Report.on_event(mut r: Report, e: ekg.net.Event) -> bool {
     let mine = false
     for i in 0..r.fetches.len() { if r.fetches[i].on_event(e) { mine = true; break } }
     if !mine { return false }
+    for i in 0..r.fetches.len() { if !r.fetches[i].held.is_empty() { r.problem = "${r.fetches[i].held}, trying again"; r.revision += 1; return true } }
     for i in 0..r.fetches.len() { if !r.fetches[i].ended { return true } }
     let bodies: Vec<Vec<u8>> = []
     let refused: u16 = 0

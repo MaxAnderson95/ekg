@@ -64,22 +64,32 @@ priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Comma
     let cmd = std.sys.command(s.program)
     // `kubectl config` edits the file and has nothing to connect to.
     if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
-    if s.program == "helm" { for a in ["--kube-context", context.clone()] { std.sys.arg(mut cmd, a) } }
+    if s.program == "helm" { for a in c.config.helm_flags(context) catch { _ => [] } { std.sys.arg(mut cmd, a) } }
     // No shell is there to do it for a path typed into a dialog.
     for a in s.args { std.sys.arg(mut cmd, if s.visit is .Copy { c.at_home(a) } else { a.clone() }) }
     cmd.env = .Some(c.env.clone())
     cmd
 }
 
-/// The flags that keep a command of the user's on our cluster, when it would go to another one if
-/// left alone: K9s runs it as written, against whatever the kubeconfig points at.
+/// Why a command cannot be pointed at where we are; empty when it can.
+priv fn Children.refusal(c: Children, s: Session) -> str {
+    if s.program != "helm" { return "" }
+    match try c.config.helm_flags("") { .Ok(_) => "", .Err(e) => e.detail.clone() }
+}
+
+/// The flags that keep a command of the user's on our cluster and under our name. The kubeconfig's
+/// own context may change at any time, so it always gets ours, unless it names one itself.
 priv fn Children.steering(c: Children, context: str, s: Session) -> Vec<str> {
     if s.program != "kubectl" && s.program != "helm" { return [] }
     let own: str = if s.program == "helm" { "--kube-context" } else { "--context" }
     if !s.args.is_empty() && s.args[0] == "config" { return [] }
-    for a in s.args { if a.starts_with(own) { return [] } }
-    if context == c.config.current && c.config.kubectl_flags(context).len() == 2 { return [] }
-    if s.program == "helm" { [own, context.clone()] } else { c.config.kubectl_flags(context) }
+    let flags = if s.program == "helm" { c.config.helm_flags(context) catch { _ => [] } } else { c.config.kubectl_flags(context) }
+    for i in 0..s.args.len() {
+        if s.args[i] == "--" { break }
+        let named = if s.args[i] == own && i + 1 < s.args.len() { s.args[i + 1].clone() } else if s.args[i].starts_with("$own=") { s.args[i][own.len() + 1..s.args[i].len()].clone() } else { continue }
+        return if named == context { flags[2..flags.len()].to_vec() } else { [] }
+    }
+    flags
 }
 
 priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys.Command {
@@ -105,6 +115,8 @@ pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.s
     let cmd = c.command(context, s)
     let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "", command: s.line(), theirs: s.theirs, speaks: s.speaks }, since: std.time.wall_ns(), into: c.at_home(s.into) }
     c.next_id += 1
+    let refusal = c.refusal(s)
+    if !refusal.is_empty() { chore.ending.said = refusal; chore.id = 0; c.chores.push(move chore); return }
     // Out of sight there is nobody to answer it.
     let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
     match move made {
@@ -272,7 +284,8 @@ priv fn code_of(exit: Option<std.sys.Exit>) -> i32 { match exit { .Some(.Code { 
 /// second so that the connection stays alive. The caller has already left the screen.
 pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ()) -> Ending needs { std.sys.Process, std.sys.Stdio, std.sys.ProcSys } {
     let cmd = c.command(context, s)
-    let ending = Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "" }
+    let ending = Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: c.refusal(s) }
+    if !ending.said.is_empty() { return ending }
     if !s.banner.is_empty() {
         let line: str = "${s.banner}\n"
         std.sys.Stdio.write_out(line) catch { _ => {} }
@@ -330,13 +343,14 @@ test "a tunnel's row shows where it listens, then why it died" {
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }
 
-test "a command of the user's is steered to our cluster only when it would miss it" {
+test "a command of the user's is steered to our cluster unless it names another" {
     let c = Children { config: ekg.kube.Config.empty(), env: [], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
     c.config.current = "here"
     let s = Session { visit: .Run, args: ["argo", "list"], theirs: true, banner: "", about: "" }
-    assert c.steering("here", s).is_empty() && c.steering("there", s) == ["--context", "there"]
+    assert c.steering("here", s) == ["--context", "here"]
+    c.config.overrides.act_as = "eve"
     s.args.push("--context=else")
-    assert c.steering("there", s).is_empty()
+    assert c.steering("there", s).is_empty() && c.steering("else", s) == ["--as", "eve"]
     let Children { running, .. } = move c
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }

@@ -86,7 +86,8 @@ priv const LAST_WORDS: u64 = 2_000_000_000
 priv const FRAME_NS: u64 = 10_000_000
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
-priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
+/// Answers what the user has to know once the screen is gone.
+priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
     std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
@@ -107,18 +108,17 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let news = false
     let painted: u64 = 0
     loop {
-        if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return }
+        if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return app.actions.unanswered() }
         let name = app.wants_memory()
         if !name.is_empty() { app.recall(keep.recall(link.context, name)) }
         if news && std.perf.now_ns() >= painted + FRAME_NS { dirty = true }
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
-            let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
-            app.paint(mut screen.grid, link.context, trouble, now)
+            app.paint(mut screen.grid, link.context, link.trouble(), now)
             if terminal.caps_from_env().color is .Mono { view.reverse_lit(mut screen.grid) }
             paints += 1
             let bytes = screen.present(paints)
-            if !host.show(mut screen, bytes) { return }
+            if !host.show(mut screen, bytes) { return "" }
             dirty = false
             news = false
             painted = std.perf.now_ns()
@@ -140,7 +140,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), wait) catch { _ => -1 }
         if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
             let got = host.read(host.now() + 1, mut keys)
-            if got < 0 { return }
+            if got < 0 { return "" }
             let input: [u8] = keys[0..got.to_u64()]
             screen.keys_from_host(host)
             loop {
@@ -148,12 +148,12 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
                 let wish = app.on_event(e)
-                if (wish is .Quit || wish is .Context { .. }) && leave_by == 0 && app.holds_back() { dirty = true; continue }
+                if (wish is .Quit || wish is .Context { .. }) && leave_by == 0 && app.holds_back(wish is .Quit) { dirty = true; continue }
                 match wish {
                     .Quit => {
                         app.actions.wind_up()
                         if leave_by == 0 { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)) }
-                        if leave_by != 0 || app.actions.is_settled() { return }
+                        if leave_by != 0 || app.actions.is_settled() { return app.actions.unanswered() }
                         leave_by = std.perf.now_ns() + LAST_WORDS
                     }
                     .Repaint => dirty = true
@@ -180,7 +180,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
         if app.on_network(mut link, events) { news = true }
         events.clear()
-        if link.problem != trouble { trouble = link.problem.clone(); dirty = true }
+        if link.trouble() != trouble { trouble = link.trouble(); dirty = true }
     }
 }
 
@@ -235,16 +235,22 @@ pub fn main() -> u8 {
         let answers = std.sync.Channel.unbounded<kube.Answer>()
         let link = kube.Link.new(config, context)
         scope {
-            let helper: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
+            // Several, so that one that hangs for a cluster does not keep us from the others.
+            let first: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
+            let second: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
+            let third: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
             let children = kubectl.Children.new(config)
-            run(mut host, mut link, config, told, flags, asks, answers, mut children)
+            let last = run(mut host, mut link, config, told, flags, asks, answers, mut children)
             kubectl.Children.close(move children)
             let _ = terminal.Host.close(move host)
             kube.Link.close(move link)
+            if !last.is_empty() { std.sys.Stdio.eprintln("ekg: $last") }
             // A credential plugin may still be running; leaving must not wait for it.
             std.sys.Process.exit(0)
             asks.close()
-            std.tasks.Task.join_ok<()>(move helper)
+            std.tasks.Task.join_ok<()>(move first)
+            std.tasks.Task.join_ok<()>(move second)
+            std.tasks.Task.join_ok<()>(move third)
         }
         std.sync.Channel.release<kube.Ask>(move asks)
         std.sync.Channel.release<kube.Answer>(move answers)

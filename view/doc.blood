@@ -226,6 +226,7 @@ priv fn Doc.take_answer(mut d: Doc) {
 /// Takes an event if it belongs to this page.
 pub fn Doc.on_event(mut d: Doc, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
     if d.fetch.on_event(e) {
+        if !d.fetch.held.is_empty() { d.problem = "${d.fetch.held}, trying again" }
         if d.fetch.ended { d.take_answer() }
         return true
     }

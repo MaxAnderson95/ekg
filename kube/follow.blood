@@ -7,6 +7,9 @@ priv const MOST_STREAMS: u64 = 60
 /// The most a view keeps.
 pub const LOG_CAP: u64 = 20_000
 priv const HEAD_BYTES: u64 = 262_144
+/// The same in bytes, for logs with very long lines, and the most of one line.
+pub const LOG_BYTES: u64 = 33_554_432
+priv const LINE_BYTES: u64 = 32_768
 
 /// Where to start reading.
 @derive(Copy, Eq, Show)
@@ -33,6 +36,8 @@ pub struct LogSource {
     priv status: u16 = 0
     /// The start of a line whose end hasn't come yet, or the text of a refusal.
     priv part: Vec<u8> = []
+    /// The line it belongs to was too long and has been shown already.
+    priv skipping: bool = false
     /// The run being read, or last read, and whether we got to its end.
     priv reading: str = ""
     priv done: bool = false
@@ -73,6 +78,7 @@ pub struct Follow {
     pub sources: Vec<LogSource> = []
     /// Lines nobody has taken yet, in the order they came.
     pub fresh: Vec<LogLine> = []
+    priv fresh_bytes: u64 = 0
     /// Why there is nothing to read, as a whole.
     pub problem: str = ""
     /// Containers there was no room for.
@@ -120,6 +126,7 @@ priv fn silence(mut f: Follow, mut l: Link) {
         l.cancel(s.stream)
         s.stream = 0
         s.part.clear()
+        s.skipping = false
     }
 }
 
@@ -276,7 +283,7 @@ pub fn Follow.keep_up(mut f: Follow, mut l: Link, now: u64) {
     if f.generation != l.generation {
         f.generation = l.generation
         f.lookup = Fetch {}
-        for s in mut f.sources { s.stream = 0; s.part.clear(); s.retry_at = 0 }
+        for s in mut f.sources { s.stream = 0; s.part.clear(); s.skipping = false; s.retry_at = 0 }
     }
     if f.picks.is_empty() {
         if f.lookup.stream == 0 && f.problem.is_empty() { f.lookup = Fetch.start(mut l, ekg.net.Request { path: f.owner.clone(), gzip: true }) }
@@ -308,14 +315,14 @@ pub fn Follow.keep_up(mut f: Follow, mut l: Link, now: u64) {
             if f.sources[i].failed {
                 f.sources[i].failed = false
                 f.sources[i].tries += 1
-                f.sources[i].retry_at = now + pause(f.sources[i].tries + 2)
+                f.sources[i].retry_at = now + ekg.net.pause(f.sources[i].tries + 2)
             }
             match next_step(f, f.sources[i], now) {
                 .Leave => {}
                 .Say { what } => note(mut f, i, what)
                 .Read { run } => {
                     if open >= MOST_STREAMS { f.left_out += 1; continue }
-                    let stream = l.send(ekg.net.Request { path: log_path(f, f.sources[i], tail), accept: "*/*" })
+                    let stream = l.send(ekg.net.Request { path: log_path(f, f.sources[i], tail), accept: "*/*", once: true })
                     if stream == 0 { continue }
                     open += 1
                     if !f.sources[i].reading.is_empty() && f.sources[i].reading != run { note(mut f, i, "started again") }
@@ -344,28 +351,47 @@ priv fn take_line(mut f: Follow, i: u64, line: [u8]) {
     if at > f.sources[i].newest { f.sources[i].newest = at }
     if at > f.newest { f.newest = at }
     let from = if gap < line.len() { gap + 1 } else { gap }
+    f.fresh_bytes += line.len()
     f.fresh.push(LogLine { at, source: i, body: std.text.from_utf8_lossy(line[from..line.len()]) })
+    // Nobody takes them while a shell has the terminal.
+    if f.fresh_bytes > LOG_BYTES || f.fresh.len() > 2 * LOG_CAP {
+        f.fresh.drop_front(f.fresh.len() - f.fresh.len() / 2)
+        f.fresh_bytes = 0
+        for l in f.fresh { f.fresh_bytes += l.body.len() }
+    }
 }
+
+/// Hands over the lines that came since last time.
+pub fn Follow.take_fresh(mut f: Follow) -> Vec<LogLine> { f.fresh_bytes = 0; std.mem.take(mut f.fresh) }
 
 priv fn take_bytes(mut f: Follow, i: u64, bytes: [u8]) {
     let at: u64 = 0
     while at < bytes.len() {
         let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
         if end == bytes.len() { break }
-        if f.sources[i].part.is_empty() { take_line(mut f, i, bytes[at..end]) } else {
+        if f.sources[i].skipping { f.sources[i].skipping = false }
+        else if f.sources[i].part.is_empty() { take_line(mut f, i, bytes[at..end]) } else {
             let whole = std.mem.take(mut f.sources[i].part)
             whole.push_bytes(bytes[at..end])
             take_line(mut f, i, whole)
         }
         at = end + 1
     }
+    if f.sources[i].skipping { return }
     f.sources[i].part.push_bytes(bytes[at..bytes.len()])
+    if f.sources[i].part.len() < LINE_BYTES { return }
+    // It may never end, so it is shown as far as it goes.
+    let long = std.mem.take(mut f.sources[i].part)
+    long.push_bytes(b" (cut here)")
+    f.sources[i].skipping = true
+    take_line(mut f, i, long)
 }
 
 priv fn ended(mut f: Follow, i: u64, broken: bool) {
     let rest = std.mem.take(mut f.sources[i].part)
     let status = f.sources[i].status
     f.sources[i].stream = 0
+    f.sources[i].skipping = false
     f.sources[i].failed = true
     if status == 200 {
         // A log cut off at `limitBytes` ends in half a line.
@@ -386,14 +412,15 @@ priv fn take_lookup(mut f: Follow) {
 
 /// Takes an event if it belongs to one of these logs.
 pub fn Follow.on_event(mut f: Follow, mut l: Link, e: ekg.net.Event) -> bool {
-    let id = match e { .Head { stream, .. } => stream, .Data { stream, .. } => stream, .End { stream } => stream, .Reset { stream } => stream }
+    let id = match e { .Head { stream, .. } => stream, .Data { stream, .. } => stream, .End { stream } => stream, .Reset { stream } => stream, .Held { stream, .. } => stream }
     for i in 0..f.sources.len() {
         if f.sources[i].stream != id { continue }
         match e {
             .Head { status, .. } => f.sources[i].status = status
-            .Data { bytes, .. } => { if f.sources[i].status == 200 { take_bytes(mut f, i, bytes) } else { f.sources[i].part.push_bytes(bytes) } }
+            .Data { bytes, .. } => { if f.sources[i].status == 200 { take_bytes(mut f, i, bytes) } else if f.sources[i].part.len() < LINE_BYTES { f.sources[i].part.push_bytes(bytes) } }
             .End { .. } => ended(mut f, i, false)
             .Reset { .. } => ended(mut f, i, true)
+            .Held { .. } => {}
         }
         return true
     }
@@ -423,6 +450,17 @@ test "lines split between packets come out whole and once" {
     f.sources[0].had = f.fresh[1].at
     take_bytes(mut f, 0, b"2026-12-24T10:00:02Z two\n2026-12-24T10:00:02.1Z three\n")
     assert f.fresh.len() == 4 && f.fresh[3].body == "three"
+}
+
+test "a line without an end is cut, and the next one is whole again" {
+    let f = sample_follow()
+    take_bytes(mut f, 0, b"2026-12-24T10:00:01Z ")
+    let block: Vec<u8> = []
+    for i in 0..10_000 { block.push('x') }
+    for i in 0..10 { take_bytes(mut f, 0, block) }
+    assert f.fresh.len() == 1 && f.fresh[0].body.ends_with("x (cut here)") && f.sources[0].part.is_empty()
+    take_bytes(mut f, 0, b"xx\n2026-12-24T10:00:02Z two\n")
+    assert f.fresh.len() == 2 && f.fresh[1].body == "two"
 }
 
 test "a log is picked up again only when there is more to come" {

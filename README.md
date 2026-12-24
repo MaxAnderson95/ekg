@@ -74,12 +74,14 @@ Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:worklo
 
 ekg reads K9s's files where K9s keeps them, and never writes to them: `config.yaml`, `aliases.yaml`, `hotkeys.yaml`, `plugins.yaml`, `views.yaml`, `jumps.yaml`, `skins/`, and the files per cluster and context. `K9S_CONFIG_DIR` and `K9S_SKIN` work as they do for K9s.
 
-It writes to `~/.local/state/ekg` only, in files that nobody else can read: what you save with `Ctrl-S`, and the rows of the tables you last looked at. Those rows are what you see in the first moments of the next start, marked with their age, until the server answers. ConfigMaps, Secrets and custom resources are never kept that way, and nothing can be changed or deleted from such a row. Delete the folder whenever you like.
+It writes to `~/.local/state/ekg`, in files that nobody else can read: what you save with `Ctrl-S` (which goes to `screenDumpDir` if you set one), and the rows of the tables you last looked at. Those rows are what you see in the first moments of the next start, marked with their age, until the server answers. ConfigMaps, Secrets and custom resources are never kept that way, and nothing can be changed or deleted from such a row. Delete the folder whenever you like.
 
 ## Differences from K9s
 
 - Left out: HTTP benchmarks, image vulnerability scans, charts, and the browser for saved screens.
 - `:pulse` is a table instead of dials.
+- Changing something that was deleted and made again since you opened the dialog is refused, not applied to the new one.
+- A question that does not fit in the terminal is not asked.
 - A drain checks for pods that cannot be evicted before it cordons the node.
 - Nothing polls except CPU and memory, every 15 seconds, for the table on screen.
 

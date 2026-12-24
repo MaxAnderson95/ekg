@@ -37,6 +37,9 @@ pub struct Actions {
     pub forward_address: str = "localhost"
     /// The time of the last frame, in Unix seconds.
     pub now: i64 = 0
+    /// How large the last frame was.
+    pub cols: u64 = 0
+    pub rows: u64 = 0
     priv plan: Plan = .Delete
     priv targets: Vec<ekg.kube.Target> = []
     /// The container a question was asked from; empty when it was a whole pod.
@@ -67,6 +70,8 @@ pub struct Actions {
     /// Something on screen changed without an event having caused it.
     priv stirred: bool = false
     priv spent: bool = false
+    /// Watches nobody needs any more, to be stopped.
+    priv idle: Vec<ekg.kube.Feed> = []
     priv said: str = ""
     priv good: bool = true
 }
@@ -136,6 +141,9 @@ pub fn Actions.wants(s: Actions, k: ekg.kube.Kind, code: u32, ctrl: bool) -> boo
 
 /// Whether keys belong to a question on screen.
 pub fn Actions.is_open(s: Actions) -> bool { !s.dialog.is_empty() || !s.reading.is_empty() || !s.panel.is_empty() }
+
+/// Whether there is a question the terminal is too small for.
+priv fn Actions.is_hidden(s: Actions) -> bool { !s.dialog.is_empty() && s.dialog[0].is_question() && !s.dialog[0].fits(s.cols, s.rows) }
 
 /// Whether typed text is wanted.
 pub fn Actions.is_typing(s: Actions) -> bool { !s.dialog.is_empty() && s.dialog[0].is_typing() }
@@ -393,6 +401,13 @@ priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<ImageSlot> {
     out
 }
 
+/// Where a container is in the list the object has it in.
+priv fn place_of(all: Vec<ekg.kube.ImageOf>, one: ekg.kube.ImageOf) -> u64 {
+    let n: u64 = 0
+    for c in all { if c.init == one.init { if c.name == one.name { return n }; n += 1 } }
+    n
+}
+
 /// Opens a shell in a container, or attaches to it.
 pub fn Actions.enter(mut s: Actions, pod: ekg.kube.Target, container: str, attach: bool) {
     if s.read_only { s.say("read-only: nothing here can be changed", false); return }
@@ -413,6 +428,8 @@ pub fn Actions.on_event(mut s: Actions, e: terminal.Event) -> Act {
         if code == 'x' { s.halt = true } else if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 'q' { s.panel = "" } else { return .Nothing }
         return .Repaint
     }
+    // Nothing is agreed to unseen.
+    if s.is_hidden() && code != terminal.KEY_ESCAPE { return .Repaint }
     match s.dialog[0].on_event(e) {
         .Nothing => return .Nothing
         .Repaint => {}
@@ -453,7 +470,7 @@ priv fn Actions.accept(mut s: Actions) {
                 for c in s.details[i].containers {
                     for k in 0..s.slots.len() {
                         let want = d.text(k)
-                        if s.slots[k].container == c.name && s.slots[k].init == c.init && !want.is_empty() && want != c.image { images.push(ekg.kube.NewImage { container: c.name.clone(), init: c.init, image: want }) }
+                        if s.slots[k].container == c.name && s.slots[k].init == c.init && !want.is_empty() && want != c.image { images.push(ekg.kube.NewImage { container: c.name.clone(), init: c.init, at: place_of(s.details[i].containers, c), image: want }) }
                     }
                 }
                 if images.is_empty() { continue }
@@ -523,6 +540,7 @@ priv fn Actions.start_visit(mut s: Actions, image: str, namespace_name: str) {
 /// Deletes the pod behind a node shell that is over or no longer wanted.
 priv fn Actions.leave_visit(mut s: Actions) {
     if s.visits.is_empty() { return }
+    for f in std.mem.take(mut s.visits[0].live) { s.idle.push(f.clone()) }
     if s.visits[0].pod is .Some(pod) {
         s.works.push(Work { plan: .NodeShell, past: "", targets: [pod.clone()], batch: ekg.kube.Batch.new([ekg.kube.delete_request(pod, "", .Some(0))]) })
         s.visits = []
@@ -594,6 +612,8 @@ pub fn Actions.take_stirred(mut s: Actions) -> bool { std.mem.replace(mut s.stir
 pub fn Actions.keep_up(mut s: Actions, mut l: ekg.kube.Link) {
     let now = std.perf.now_ns()
     let before = s.pulse()
+    for f in mut s.idle { f.stop(mut l) }
+    s.idle.clear()
     if !s.reading.is_empty() {
         s.reading[0].keep_up(mut l)
         if s.reading[0].is_done() { s.learned() }
@@ -693,8 +713,23 @@ pub fn Actions.refuse_forward(mut s: Actions, line: str) { s.said = ""; s.tell("
 /// Ends a port-forward that leads nowhere any more.
 pub fn Actions.lose_forward(mut s: Actions, id: str, why: str) { s.errands.push(.Lose { id: id.clone(), why: why.clone() }) }
 
-/// The node being drained, if any.
-pub fn Actions.draining(s: Actions) -> str { if s.drains.is_empty() { "" } else { s.drains[0].node.name.clone() } }
+/// What leaving now would break off, and what comes of it; empty when nothing would. Quitting waits
+/// for answers and ends our helpers, while going to another context does neither.
+pub fn Actions.unfinished(s: Actions, quitting: bool) -> str {
+    if !s.drains.is_empty() { return "still draining ${s.drains[0].node.name}: again to leave it cordoned and half empty" }
+    for w in s.works {
+        if w.plan is .NodeShell || quitting && w.batch.unsent() == 0 { continue }
+        return "only ${w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural} done: again to leave the rest"
+    }
+    if quitting && !s.chores.is_empty() { return "${if s.chores[0].visit is .Copy { "still copying ${s.chores[0].about}" } else { "${s.chores[0].program} is still running" }}: again to break it off" }
+    ""
+}
+
+/// What the server never answered, for after the screen is gone.
+pub fn Actions.unanswered(s: Actions) -> str {
+    for w in s.works { if !(w.plan is .NodeShell) { return "left before the server answered for ${w.batch.len() - w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural}; check what became of them" } }
+    ""
+}
 
 /// Whether what was just sent takes the marked objects away. True once.
 pub fn Actions.take_spent(mut s: Actions) -> bool { std.mem.replace(mut s.spent, false) }
@@ -703,7 +738,7 @@ pub fn Actions.take_spent(mut s: Actions) -> bool { std.mem.replace(mut s.spent,
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
 
 /// Forgets questions and answers about a cluster we have left.
-pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
+pub fn Actions.entered_context(mut s: Actions) { s = Actions { chores: s.chores.clone(), cols: s.cols, rows: s.rows, read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
 
 /// Columns its news takes at the end of the bottom line.
 pub fn Actions.width(s: Actions) -> u64 {
@@ -713,7 +748,7 @@ pub fn Actions.width(s: Actions) -> u64 {
 
 /// Paints the question, or on the last line how things are going.
 pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
-    if g.rows < 5 || g.cols < 30 { return }
+    if g.rows == 0 || g.cols < 4 || (g.rows < 5 || g.cols < 30) && !s.is_hidden() { return }
     if !s.panel.is_empty() && s.drain_of(s.panel) is .Some(i) {
         let lines = s.drains[i].report()
         lines.push("")
@@ -721,7 +756,7 @@ pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
         Dialog.tell(capital(s.drains[i].progress()), move lines).paint(mut g, palette(s.colors))
         return
     }
-    if !s.dialog.is_empty() { s.dialog[0].paint(mut g, palette(s.colors)); return }
+    if !s.dialog.is_empty() && !s.is_hidden() { s.dialog[0].paint(mut g, palette(s.colors)); return }
     let p = palette(s.colors)
     let (line, tone) = s.news(p)
     if line.is_empty() { return }
@@ -734,6 +769,7 @@ pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
 }
 
 priv fn Actions.news(s: Actions, p: Palette) -> (str, terminal.Color) {
+    if s.is_hidden() { return ("too small to ask: enlarge it, or Esc", p.bad) }
     if !s.said.is_empty() { return (s.said.clone(), if s.good { p.good } else { p.bad }) }
     if !s.reading.is_empty() { return ("reading ${subject(s.targets)}", p.busy) }
     for w in s.works { if !(w.plan is .NodeShell) { return ("${w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural} done", p.busy) } }

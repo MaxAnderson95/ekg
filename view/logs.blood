@@ -14,6 +14,8 @@ pub struct Logs {
     pub follow: ekg.kube.Follow
     pub text: Text
     priv kept: Vec<Kept> = []
+    /// How much text is in them.
+    priv bytes: u64 = 0
     priv times: bool = false
     /// Whether lines say where they are from. It takes seeing the pods to know.
     priv named: bool = false
@@ -96,7 +98,7 @@ priv fn Logs.count_shown(v: Logs, from: u64) -> u64 {
 /// Puts new lines where their time belongs, and forgets the oldest beyond the cap.
 priv fn Logs.settle(mut v: Logs) {
     if v.follow.fresh.is_empty() { return }
-    let fresh = std.mem.take(mut v.follow.fresh)
+    let fresh = v.follow.take_fresh()
     let named = v.follow.is_wide() || v.follow.sources.len() > 1
     if named != v.named { v.named = named; v.show_all() }
 
@@ -117,6 +119,7 @@ priv fn Logs.settle(mut v: Logs) {
             left -= 1
         }
     }
+    for l in fresh { v.bytes += l.body.len() }
     for l in move fresh { v.kept.push(Kept { line: move l }) }
     let late = v.kept.slice_mut(from, v.kept.len())
     late.sort_by { a, b => a.line.at.cmp(b.line.at) }
@@ -128,8 +131,12 @@ priv fn Logs.settle(mut v: Logs) {
         let first = v.text.first()
         if steady + before > first { v.text.shift(steady + before - first) }
     }
-    if v.kept.len() > v.follow.cap + v.follow.cap / 4 {
-        let extra = v.kept.len() - v.follow.cap
+    let extra: u64 = if v.kept.len() > v.follow.cap + v.follow.cap / 4 { v.kept.len() - v.follow.cap } else { 0 }
+    let left = v.bytes
+    for i in 0..extra { left -= v.kept[i].line.body.len() }
+    if left > ekg.kube.LOG_BYTES { while left > ekg.kube.LOG_BYTES / 4 * 3 { left -= v.kept[extra].line.body.len(); extra += 1 } }
+    if extra > 0 {
+        v.bytes = left
         let shown: u64 = 0
         for i in 0..extra { if v.kept[i].shown { shown += 1 } }
         v.kept.drop_front(extra)
@@ -144,12 +151,13 @@ pub fn Logs.tend(mut v: Logs, mut l: ekg.kube.Link, now: u64) {
 
 priv fn Logs.empty(mut v: Logs) {
     v.kept.clear()
+    v.bytes = 0
     v.text.clear()
     v.text.follow = v.scroll && !(v.follow.since is .Head)
 }
 
 priv fn Logs.start_over(mut v: Logs) -> Act {
-    v.follow.fresh.clear()
+    let _ = v.follow.take_fresh()
     v.empty()
     v.again = true
     .Repaint
@@ -158,6 +166,7 @@ priv fn Logs.start_over(mut v: Logs) -> Act {
 /// A line across the page, or an empty one, to find this moment again later.
 priv fn Logs.draw_rule(mut v: Logs, body: str) {
     let at = if v.kept.is_empty() { 0 } else { v.kept[v.kept.len() - 1].line.at }
+    v.bytes += body.len()
     v.kept.push(Kept { line: ekg.kube.LogLine { at, source: 0, body: body.clone() }, rule: true })
     v.show(v.kept.len() - 1)
     v.text.follow = true

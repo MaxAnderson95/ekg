@@ -13,6 +13,8 @@ priv const STREAM_WINDOW: u32 = 8_388_608
 /// Silence for this long gets a ping, and as long again without an answer ends the connection.
 /// A laptop that slept, or a VPN that dropped, leaves a socket that never reports an error.
 priv const QUIET_NS: u64 = 10_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+priv const LONGEST_WAIT: u64 = 10 * SECOND
 
 pub struct Error { pub detail: str }
 
@@ -22,6 +24,8 @@ pub enum Event {
     End { stream: u32 }
     /// The server dropped this one stream; the connection lives on.
     Reset { stream: u32 }
+    /// The server is too busy to answer, for the reason given. We ask again by ourselves.
+    Held { stream: u32, why: str }
 }
 
 @derive(Copy, Eq)
@@ -35,7 +39,24 @@ pub struct Request {
     /// Lets the server compress the answer. A watch must not: it would sit in the compressor.
     pub gzip: bool = false
     pub body: str = ""
+    /// Refusals go to whoever asked, even when they only mean that the server is busy.
+    pub once: bool = false
 }
+
+/// How long to wait after so many failures in a row: not at all at first, then half a second
+/// doubling to ten.
+pub fn pause(tries: u64) -> u64 {
+    if tries <= 1 { return 0 }
+    if tries > 6 { return LONGEST_WAIT }
+    let wait = (SECOND / 2) << (tries - 2)
+    if wait > LONGEST_WAIT { LONGEST_WAIT } else { wait }
+}
+
+/// A request the server has.
+priv struct Flight { stream: u32, id: u32, request: Request, tries: u64, answered: bool = false }
+
+/// One it has not: there was no room for another stream, or it asked for patience.
+priv struct Waiting { id: u32, request: Request, tries: u64 = 0, due: u64 = 0 }
 
 pub linear struct Client {
     priv fd: std.os.Fd
@@ -51,6 +72,17 @@ pub linear struct Client {
     priv token: str
     priv act_as: str
     priv act_groups: Vec<str>
+    priv act_uid: str
+    priv act_extra: Vec<(str, str)>
+    /// What the server's address has in front of every path.
+    priv base: str
+    priv flights: Vec<Flight>
+    priv waiting: Vec<Waiting>
+    /// Requests that could not be made at all, for `pump` to report.
+    priv spoilt: Vec<u32>
+    /// The server wants no more of us on this connection.
+    priv leaving: bool
+    priv clock: u64
     /// Why the connection could not even be started; `pump` reports it.
     priv refused: str
     priv heard: u64
@@ -63,6 +95,8 @@ pub linear struct Client {
 pub struct Target {
     pub host: str
     pub port: u16
+    /// `/k8s/clusters/c-1` when the server is behind something that serves several.
+    pub base: str = ""
     /// Filled in by `Target.resolve`, which may block; `dial` never does.
     pub addr: Option<std.sys.SocketAddr> = .None
     /// `http://[user:password@]host:port` to go through; empty for a direct connection.
@@ -71,6 +105,8 @@ pub struct Target {
     /// Whom to act as; empty for ourselves.
     pub act_as: str = ""
     pub act_groups: Vec<str> = []
+    pub act_uid: str = ""
+    pub act_extra: Vec<(str, str)> = []
     pub tls: tls.Config
 }
 
@@ -110,7 +146,7 @@ pub fn Target.resolve(mut t: Target) needs { std.sys.Dns } fails { Error } {
 }
 
 priv fn proxy_place(proxy: str) -> (str, u16) fails { Error } {
-    if !proxy.starts_with("http://") { fail Error { detail: "cannot use the proxy $proxy: only http:// ones" } }
+    if !proxy.starts_with("http://") { fail Error { detail: "cannot use a ${proxy[0..proxy.find("://") ?? 0]} proxy, only http:// ones" } }
     let rest = proxy[7..if proxy.ends_with("/") { proxy.len() - 1 } else { proxy.len() }].clone()
     if rest.contains("@") { rest = rest[(rest.rfind("@") ?? 0) + 1..rest.len()].clone() }
     let colon = rest.rfind(":") ?? rest.len()
@@ -175,7 +211,8 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
     Client {
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
         want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), act_as: target.act_as.clone()
-        act_groups: target.act_groups.clone(), refused, heard: 0, pinged: false, plea: plea_for(target), reply: []
+        act_groups: target.act_groups.clone(), act_uid: target.act_uid.clone(), act_extra: target.act_extra.clone(), base: target.base.clone()
+        flights: [], waiting: [], spoilt: [], leaving: false, clock: 0, refused, heard: 0, pinged: false, plea: plea_for(target), reply: []
     }
 }
 
@@ -186,11 +223,44 @@ pub fn Client.wants_write(c: Client) -> bool { c.want_write }
 
 pub fn Client.is_open(c: Client) -> bool { c.phase is .Open }
 
-/// Queues a request and answers its stream. The bytes leave on the next `pump`.
-pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
+/// Queues a request, whose events will carry `id`. The bytes leave on the next `pump` that finds
+/// room for them.
+pub fn Client.send(mut c: Client, id: u32, r: Request) {
+    c.waiting.push(Waiting { id, request: r.clone() })
+    launch(mut c)
+}
+
+/// Sends what is due while the server takes more.
+priv fn launch(mut c: Client) {
+    let i: u64 = 0
+    while i < c.waiting.len() {
+        if c.waiting[i].due > c.clock { i += 1; continue }
+        let request = c.waiting[i].request.clone()
+        let opened: Result<u32, Refusal> = try open(mut c, request)
+        if opened is .Err(.Full) { return }
+        let w = c.waiting.remove(i) catch { _ => return }
+        if opened is .Ok(stream) { c.flights.push(Flight { stream, id: w.id, request, tries: w.tries }) } else { c.spoilt.push(w.id) }
+    }
+}
+
+priv enum Refusal { Full, Impossible }
+
+/// A header's name out of any text, as client-go escapes it. HTTP/2 allows no capitals in one.
+priv fn header_name(key: str) -> str {
+    let out = ""
+    let raw: [u8] = std.text.ascii_lower_str(key)
+    for b in raw {
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' { std.text.push_scalar(mut out, b.to_u32()) }
+        else { let hex: str = "0123456789abcdef"; let h = b.to_u64() / 16; let l = b.to_u64() % 16; out.push("%${hex[h..h + 1]}${hex[l..l + 1]}") }
+    }
+    out
+}
+
+priv fn open(mut c: Client, r: Request) -> u32 fails { Refusal } {
     let headers: Vec<http.H2Field> = []
     let method: [u8] = r.method
-    let path: [u8] = r.path
+    let whole: str = "${c.base}${r.path}"
+    let path: [u8] = whole
     let authority: [u8] = c.authority
     headers.push(http.H2Field.new(b":method", method))
     headers.push(http.H2Field.new(b":scheme", b"https"))
@@ -211,16 +281,23 @@ pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
         let who: [u8] = c.act_as
         headers.push(http.H2Field.new(b"impersonate-user", who))
         for g in c.act_groups { let group: [u8] = g; headers.push(http.H2Field.new(b"impersonate-group", group)) }
+        if !c.act_uid.is_empty() { let uid: [u8] = c.act_uid; headers.push(http.H2Field.new(b"impersonate-uid", uid)) }
+        for e in c.act_extra {
+            let long: str = "impersonate-extra-${header_name(e.0)}"
+            let name: [u8] = long
+            let value: [u8] = e.1
+            headers.push(http.H2Field.new(name, value))
+        }
     }
     if !r.content_type.is_empty() {
         let kind: [u8] = r.content_type
         headers.push(http.H2Field.new(b"content-type", kind))
     }
     let bodyless = r.body.is_empty()
-    let id = c.h2.open_stream(move headers, bodyless, mut c.tx) catch { _ => fail Error { detail: "too many requests in flight" } }
+    let id = c.h2.open_stream(move headers, bodyless, mut c.tx) catch { http.H2Error { stream, .. } => fail if stream == 0 { Refusal.Full } else { Refusal.Impossible } }
     if !bodyless {
         let body: [u8] = r.body
-        c.h2.send_data(id, body, true, mut c.tx) catch { _ => fail Error { detail: "request too large" } }
+        c.h2.send_data(id, body, true, mut c.tx) catch { _ => { c.h2.cancel(id, mut c.tx); fail Refusal.Impossible } }
     }
     c.want_write = true
     id
@@ -229,10 +306,65 @@ pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
 /// Uses a renewed token from the next request on. Streams already open keep running.
 pub fn Client.set_token(mut c: Client, token: str) { c.token = token.clone() }
 
-/// Stops caring about a stream: a watch whose view is gone, a log follow that ended.
-pub fn Client.cancel(mut c: Client, stream: u32) {
-    c.h2.cancel(stream, mut c.tx)
-    c.want_write = true
+/// Stops caring about a request: a watch whose view is gone, a log follow that ended.
+pub fn Client.cancel(mut c: Client, id: u32) {
+    c.waiting.retain { w => w.id != id }
+    for i in 0..c.flights.len() {
+        if c.flights[i].id != id { continue }
+        c.h2.cancel(c.flights[i].stream, mut c.tx)
+        let _ = try c.flights.remove(i)
+        c.want_write = true
+        return
+    }
+}
+
+/// Whether an answer to this request may still come.
+pub fn Client.knows(c: Client, id: u32) -> bool {
+    for f in c.flights { if f.id == id { return true } }
+    for w in c.waiting { if w.id == id { return true } }
+    false
+}
+
+/// Whether the server asked us to go on over a new connection.
+pub fn Client.is_leaving(c: Client) -> bool { c.leaving }
+
+/// Leaves only the changes the server is working on, whose answers matter. Answers those it has not
+/// seen, to be sent elsewhere.
+pub fn Client.wind_down(mut c: Client) -> Vec<(u32, Request)> {
+    let unsent: Vec<(u32, Request)> = []
+    for w in c.waiting { if w.request.method != "GET" { unsent.push((w.id, w.request.clone())) } }
+    c.waiting.clear()
+    let reads: Vec<u32> = []
+    for f in c.flights { if f.request.method == "GET" { reads.push(f.id) } }
+    for id in reads { c.cancel(id) }
+    unsent
+}
+
+pub fn Client.is_idle(c: Client) -> bool { c.flights.is_empty() && c.waiting.is_empty() }
+
+priv fn flight_of(c: Client, stream: u32) -> Option<u64> {
+    for i in 0..c.flights.len() { if c.flights[i].stream == stream { return .Some(i) } }
+    .None
+}
+
+/// Puts a request the server could not answer back in line. Only for reading: a change is never
+/// sent twice.
+priv fn hold(mut c: Client, i: u64, wait: u64, why: str, mut events: Vec<Event>) {
+    let f = c.flights.remove(i) catch { _ => return }
+    let due = c.clock + std.num.max<u64>(pause(f.tries + 2), wait * SECOND)
+    c.waiting.push(Waiting { id: f.id, request: f.request.clone(), tries: f.tries + 1, due })
+    events.push(.Held { stream: f.id, why: why.clone() })
+}
+
+priv fn is_patient(f: Flight) -> bool { f.request.method == "GET" && !f.request.once && !f.answered }
+
+/// The end of a stream, however it came.
+priv fn land(mut c: Client, stream: u32, broken: bool, mut events: Vec<Event>) {
+    let .Some(i) = flight_of(c, stream) else { return }
+    if broken && is_patient(c.flights[i]) { hold(mut c, i, 0, "the server dropped the request", mut events); return }
+    let id = c.flights[i].id
+    let _ = try c.flights.remove(i)
+    events.push(if broken { .Reset { stream: id } } else { .End { stream: id } })
 }
 
 priv fn flush(mut c: Client) needs { tls.Native } fails { Error } {
@@ -248,16 +380,19 @@ priv fn flush(mut c: Client) needs { tls.Native } fails { Error } {
     c.sent = 0
 }
 
-priv fn status_of(headers: Vec<http.H2Field>) -> (u16, bool) {
+/// The status, whether the body is packed, and how many seconds to wait before asking again.
+priv fn status_of(headers: Vec<http.H2Field>) -> (u16, bool, u64) {
     let status: u16 = 0
     let gzip = false
+    let wait: u64 = 0
     for h in headers {
         if h.named(":status") {
             for b in h.value { if b >= '0' && b <= '9' { status = status * 10 + (b - '0').to_u16() } }
         }
         if h.named("content-encoding") { gzip = std.bytes.eq(h.value, b"gzip") }
+        if h.named("retry-after") { wait = std.num.min<u64>(std.num.parse_u64(std.text.from_utf8_lossy(h.value)) ?? 0, 60) }
     }
-    (status, gzip)
+    (status, gzip, wait)
 }
 
 priv fn decode(mut c: Client, mut events: Vec<Event>) fails { Error } {
@@ -265,30 +400,43 @@ priv fn decode(mut c: Client, mut events: Vec<Event>) fails { Error } {
         let got = c.h2.receive_stream(c.rx.view_of(), mut c.at, mut c.tx) catch {
             http.H2Error { stream, code } => {
                 if stream == 0 { fail Error { detail: "HTTP/2 error: ${code.to_u32()}" } }
-                events.push(.Reset { stream })
+                land(mut c, stream, true, mut events)
                 continue
             }
         }
         let .Some(event) = move got else { continue }
         match move event {
             .Headers { stream, headers, end_stream } => {
-                let (status, gzip) = status_of(headers)
-                events.push(.Head { stream, status, gzip })
-                if end_stream { events.push(.End { stream }) }
+                let .Some(i) = flight_of(c, stream) else { continue }
+                let (status, gzip, wait) = status_of(headers)
+                if (status == 429 || status >= 500) && is_patient(c.flights[i]) {
+                    if !end_stream { c.h2.cancel(stream, mut c.tx) }
+                    hold(mut c, i, wait, "the server answered $status", mut events)
+                    continue
+                }
+                c.flights[i].answered = true
+                events.push(.Head { stream: c.flights[i].id, status, gzip })
+                if end_stream { land(mut c, stream, false, mut events) }
             }
             .Data { stream, bytes, end_stream } => {
                 let n = bytes.len()
                 if n > 0 {
                     c.h2.release_stream_capacity_lazy(stream, n, mut c.tx) catch { _ => {} }
-                    events.push(.Data { stream, bytes: move bytes })
+                    if flight_of(c, stream) is .Some(i) { events.push(.Data { stream: c.flights[i].id, bytes: move bytes }) }
                 }
-                if end_stream { events.push(.End { stream }) }
+                if end_stream { land(mut c, stream, false, mut events) }
             }
-            .Trailers { stream, .. } => events.push(.End { stream })
-            .Reset { stream, .. } => events.push(.Reset { stream })
+            .Trailers { stream, .. } => land(mut c, stream, false, mut events)
+            .Reset { stream, .. } => land(mut c, stream, true, mut events)
             .Informational { .. } => {}
-            // The server is going away; its open streams still finish, then the socket closes.
-            .GoAway { .. } => {}
+            // The server is going away. It finishes what it had begun up to `last` and will never
+            // look at the rest.
+            .GoAway { last, .. } => {
+                c.leaving = true
+                let unseen: Vec<u32> = []
+                for f in c.flights { if f.stream > last { unseen.push(f.stream) } }
+                for stream in unseen { land(mut c, stream, true, mut events) }
+            }
         }
     }
     c.rx.clear()
@@ -335,6 +483,9 @@ priv fn tunnel(mut c: Client) -> bool needs { std.os.Libc } fails { Error } {
 pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native, std.os.Libc } fails { Error } {
     if !c.refused.is_empty() { fail Error { detail: c.refused.clone() } }
     c.want_write = false
+    c.clock = now
+    for id in std.mem.take(mut c.spoilt) { events.push(.Reset { stream: id }) }
+    launch(mut c)
     check_pulse(mut c, now)?
     if c.phase is .Dialing {
         std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(if c.plea.is_empty() { c.authority } else { "the proxy" }, e) }
@@ -371,6 +522,7 @@ pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool need
     }
     c.rx.truncate(taken)
     decode(mut c, mut events)?
+    launch(mut c)
     flush(mut c)?
     more
 }
@@ -380,4 +532,13 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, tls.Native } {
     token.zeroize()
     tls.close()
     std.sys.Net.close_quiet(move fd)
+}
+
+test "waits longer after each failure, up to ten seconds" {
+    assert pause(1) == 0 && pause(2) == SECOND / 2 && pause(4) == 2 * SECOND
+    assert pause(6) == 8 * SECOND && pause(7) == LONGEST_WAIT && pause(500) == LONGEST_WAIT
+}
+
+test "names what it acts as in headers the way client-go does" {
+    assert header_name("example.com/Team one") == "example.com%2fteam%20one"
 }

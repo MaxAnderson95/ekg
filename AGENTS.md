@@ -6,8 +6,8 @@ the guide and its internals are not.
 
 ## Map
 
-- `net/`: `tls.blood` (OpenSSL), `client.blood` (one non-blocking HTTP/2 connection; every request is a stream on it).
-- `kube/link.blood`: `Link` signs in, dials, renews and reconnects. `Link.send` never blocks or fails; it answers 0 when there is no connection.
+- `net/`: `tls.blood` (OpenSSL), `client.blood` (one non-blocking HTTP/2 connection; every request is a stream on it). It holds requests back while the server takes no more streams and asks again for reads answered with 429 or 5xx, which their owners hear about as `.Held`. A change is never sent twice.
+- `kube/link.blood`: `Link` signs in, dials, renews, reconnects, and moves to a new connection when the server sends GOAWAY. `Link.send` never blocks or fails; it answers a number for the request's events, or 0 when there is no connection.
 - `kube/fetch.blood`: `Fetch`, one answer being put together. Use it for any one-off request.
 - `kube/feed.blood`: `Feed`, a list kept live by a watch. Built-in kinds come as protobuf, each with its columns and row in one function pair picked by `decoder.blood`; everything else, config maps and secrets included, as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
@@ -15,7 +15,7 @@ the guide and its internals are not.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
 - `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
 - `view/ahead.blood`: `Ahead`, the object under a resting cursor fetched before anyone asks, so `y`, `d` and `l` open at once on a slow link. Never a secret.
-- `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice.
+- `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice. Every patch and delete carries the uid of the object on screen.
 - `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.
 - `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal), port-forwards, and copies and other commands out of sight (`Children.quietly`). None can wake the loop, which looks every 50 ms while `Children.is_busy`.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
@@ -31,9 +31,12 @@ the guide and its internals are not.
 
 ## Rules
 
-- Nothing on the main thread waits: no blocking read, no DNS, no child process. Slow work goes to the helper thread the way `sign_in_desk` does it.
+- Nothing on the main thread waits: no blocking read, no DNS, no child process. Slow work goes to a helper thread the way `sign_in_desk` does it.
 - `App.tend` runs before every sleep and is the only place that starts requests for pages. A request started anywhere else waits up to a second.
 - After a reconnect (`Link.generation` changed) old streams are gone: ask again, keep what is on screen.
+- Whatever is asked for again after a failure waits longer each time (`ekg.net.pause`).
+- A child process gets our context and our identity on its command line (`Config.kubectl_flags`, `Config.helm_flags`), because the kubeconfig can change under us.
+- Nothing is agreed to that the terminal is too small to show (`Dialog.fits`).
 - Never poll the server for something a watch can tell us.
 - Say what went wrong in the header, in words; never swallow a failure.
 - Comments explain why. No em dashes.
@@ -44,7 +47,7 @@ the guide and its internals are not.
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
 seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
 times launch and keypresses, `dev/first_paint.py` the first rows, `dev/switch.py` going to another kind, and `dev/proxy.py` puts a slow link or a CONNECT
-proxy in between. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
+proxy in between. `dev/fault/main.go` is an API server that misbehaves: refusals, GOAWAY, watches that end at once. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
 
 The test cluster is `KUBECONFIG=/tmp/opencode/kind/kubeconfig` (kind, two nodes, about 5,000 pods). It is
 shared: make your own namespace for anything you change or delete.

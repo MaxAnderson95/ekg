@@ -66,6 +66,13 @@ priv enum Shape {
     Whole
 }
 
+/// What to ask for again.
+@derive(Copy, Eq)
+priv enum Again { Nothing, List, Watch }
+
+/// A watch that lasted this long ended for no reason to worry about.
+priv const LONG_ENOUGH: u64 = 5 * SECOND
+
 pub struct Feed {
     pub kind: Kind
     priv shape: Shape = .Table
@@ -81,6 +88,13 @@ pub struct Feed {
     /// Counts changes, so a view knows when to look again.
     pub revision: u64 = 0
     pub problem: str = ""
+    /// `problem` is only that the server has us wait.
+    priv held: bool = false
+    /// What is due again, when, and how often in a row it went wrong.
+    priv again: Again = .Nothing
+    priv due: u64 = 0
+    priv tries: u64 = 0
+    priv watched_at: u64 = 0
     /// The rows are not the server's yet: from a file written at this Unix second, or, when
     /// negative, from another list. 0 once they are.
     pub as_of: i64 = 0
@@ -275,7 +289,24 @@ priv fn start(mut f: Feed, mut l: Link) {
 
 priv fn open_watch(mut f: Feed, mut l: Link) {
     let suffix = if f.shape is .Table { "" } else { ";stream=watch" }
+    f.watched_at = l.now
     f.watch = Fetch.start(mut l, request(f, "watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}", suffix, false))
+}
+
+/// Has something asked for again: at once when all was well until now, and with growing patience when
+/// it keeps going wrong, so that a server in trouble is not buried in requests.
+priv fn later(mut f: Feed, l: Link, what: Again) {
+    f.tries = if l.now >= f.watched_at + LONG_ENOUGH { 1 } else { f.tries + 1 }
+    f.again = what
+    f.due = l.now + ekg.net.pause(f.tries)
+}
+
+/// Shows that the server has us wait, or that it no longer does.
+priv fn note_hold(mut f: Feed, why: str, what: str) {
+    if why.is_empty() && !f.held { return }
+    f.held = !why.is_empty()
+    f.problem = if f.held { "cannot $what ${f.kind.plural}: $why, trying again" } else { "" }
+    f.revision += 1
 }
 
 /// Asks for what is missing after a new connection: everything the first time, and afterwards
@@ -285,8 +316,17 @@ pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for p in mut f.parts { p.keep_up(mut l) }
     for b in mut f.beside { b.keep_up(mut l) }
     for c in mut f.census { c.keep_up(mut l) }
-    if f.generation == l.generation || f.kind.verbs.is_empty() { return }
+    if f.kind.verbs.is_empty() { return }
+    if f.generation == l.generation {
+        if f.again is .Nothing || l.now < f.due { return }
+        let what = f.again
+        f.again = .Nothing
+        if what is .List { start(mut f, mut l) } else { open_watch(mut f, mut l) }
+        return
+    }
     f.generation = l.generation
+    f.again = .Nothing
+    for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
     f.page = Fetch {}
     f.full = Fetch {}
     if f.version.is_empty() { start(mut f, mut l) } else { open_watch(mut f, mut l) }
@@ -405,6 +445,7 @@ priv fn take_events(mut f: Feed) -> bool {
 }
 
 priv fn refused(mut f: Feed, status: u16, what: str) {
+    f.held = false
     f.state = .Stale
     f.problem = if status == 403 { "not allowed to $what ${f.kind.plural}" }
         else if status == 400 && f.selector.contains("labelSelector=") { "the server does not understand that label selector" }
@@ -438,12 +479,17 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         return true
     }
     if f.watch.on_event(e) {
-        if f.watch.status == 200 && !take_events(mut f) { l.cancel(f.watch.stream); start(mut f, mut l); return true }
-        if !f.watch.ended { return true }
+        if f.watch.status == 200 && !take_events(mut f) { l.cancel(f.watch.stream); f.watch = Fetch {}; later(mut f, l, .List); return true }
+        if !f.watch.ended {
+            if f.watch.status == 200 || !f.watch.held.is_empty() { let why = f.watch.held.clone(); note_hold(mut f, why, "watch") }
+            return true
+        }
+        let status = f.watch.status
+        f.watch = Fetch {}
         // Servers close watches every few minutes; carry on from the last version seen.
-        if f.watch.status == 200 { open_watch(mut f, mut l) }
-        else if f.watch.status == 410 { start(mut f, mut l) }
-        else { refused(mut f, f.watch.status, "watch"); f.watch = Fetch {} }
+        if status == 200 { later(mut f, l, .Watch) }
+        else if status == 410 { later(mut f, l, .List) }
+        else { refused(mut f, status, "watch") }
         return true
     }
     if f.page.on_event(e) {
@@ -454,13 +500,16 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         return true
     }
     if !f.full.on_event(e) { return false }
+    if !f.full.held.is_empty() { let why = f.full.held.clone(); note_hold(mut f, why, "list") }
     if !f.full.ended { return true }
+    if f.full.status == 200 && !f.full.is_ok() { f.full = Fetch {}; f.watched_at = l.now; later(mut f, l, .List); return true }
     if f.full.is_ok() {
         let body = f.full.take_body()
         f.rows.clear()
         f.index.clear()
         f.as_of = 0
         f.problem = ""
+        f.held = false
         f.version = take_list(mut f, body)
         // Watching without a version would replay every object and hide that the list was bad.
         f.state = if f.version.is_empty() { .Stale } else { .Live }
@@ -476,6 +525,7 @@ pub fn Feed.stop(mut f: Feed, mut l: Link) {
     f.page = Fetch {}
     f.full = Fetch {}
     f.watch = Fetch {}
+    f.again = .Nothing
     f.meter.stop(mut l)
     for r in mut f.report { r.stop(mut l) }
     for p in mut f.parts { p.stop(mut l) }

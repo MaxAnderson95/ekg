@@ -29,6 +29,10 @@ priv fn patch(path: str, content_type: str, body: str) -> ekg.net.Request {
     ekg.net.Request { method: "PATCH", path: path.clone(), content_type: content_type.clone(), body: body.clone() }
 }
 
+/// `"metadata":{"uid":...},` for a patch: the server refuses it for an object that has since taken
+/// the name of the one on screen.
+priv fn same(t: Target) -> str { if t.uid.is_empty() { "" } else { "\"metadata\":{\"uid\":${quoted(t.uid)}}," } }
+
 pub fn read_object_of(t: Target) -> ekg.net.Request { ekg.net.Request { path: t.path(), gzip: true } }
 
 /// Deletes exactly the object that was on screen: one that has since been replaced under the same
@@ -44,32 +48,32 @@ pub fn delete_request(t: Target, propagation: str, grace: Option<u64>) -> ekg.ne
 }
 
 pub fn read_scale(t: Target) -> ekg.net.Request { ekg.net.Request { path: "${t.path()}/scale" } }
-pub fn scale_request(t: Target, replicas: u64) -> ekg.net.Request { patch("${t.path()}/scale", MERGE, "{\"spec\":{\"replicas\":$replicas}}") }
+pub fn scale_request(t: Target, replicas: u64) -> ekg.net.Request { patch("${t.path()}/scale", MERGE, "{${same(t)}\"spec\":{\"replicas\":$replicas}}") }
 
 /// Changes a stamp in the pod template, which rolls every pod, exactly as `kubectl rollout
 /// restart` does.
 pub fn restart_request(t: Target, stamp: str) -> ekg.net.Request {
-    patch("${t.path()}?fieldManager=kubectl-rollout", STRATEGIC, "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":${quoted(stamp)}}}}}}")
+    patch("${t.path()}?fieldManager=kubectl-rollout", STRATEGIC, "{${same(t)}\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":${quoted(stamp)}}}}}}")
 }
 
-pub struct NewImage { pub container: str, pub init: bool, pub image: str }
+/// `at` is the container's place in its list.
+pub struct NewImage { pub container: str, pub init: bool, pub at: u64, pub image: str }
 
+/// Sets images by the containers' places, and changes nothing at all when another container is there
+/// by now. Merging by name would add one instead.
 pub fn image_request(t: Target, images: Vec<NewImage>) -> ekg.net.Request {
-    let main: Vec<str> = []
-    let init: Vec<str> = []
+    let steps: Vec<str> = []
+    if !t.uid.is_empty() { steps.push("{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":${quoted(t.uid)}}") }
     for i in images {
-        let one = "{\"name\":${quoted(i.container)},\"image\":${quoted(i.image)}}"
-        if i.init { init.push(one) } else { main.push(one) }
+        let place = "${if t.kind.plural == "pods" { "/spec" } else { "/spec/template/spec" }}/${if i.init { "initContainers" } else { "containers" }}/${i.at}"
+        steps.push("{\"op\":\"test\",\"path\":\"$place/name\",\"value\":${quoted(i.container)}}")
+        steps.push("{\"op\":\"replace\",\"path\":\"$place/image\",\"value\":${quoted(i.image)}}")
     }
-    let parts: Vec<str> = []
-    if !main.is_empty() { parts.push("\"containers\":[${std.text.join(main, ",")}]") }
-    if !init.is_empty() { parts.push("\"initContainers\":[${std.text.join(init, ",")}]") }
-    let spec = "{\"spec\":{${std.text.join(parts, ",")}}}"
-    patch(t.path(), STRATEGIC, if t.kind.plural == "pods" { spec } else { "{\"spec\":{\"template\":$spec}}" })
+    patch(t.path(), JSON_PATCH, "[${std.text.join(steps, ",")}]")
 }
 
-pub fn cordon_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{\"spec\":{\"unschedulable\":${if on { "true" } else { "null" }}}}") }
-pub fn suspend_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{\"spec\":{\"suspend\":$on}}") }
+pub fn cordon_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{${same(t)}\"spec\":{\"unschedulable\":${if on { "true" } else { "null" }}}}") }
+pub fn suspend_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{${same(t)}\"spec\":{\"suspend\":$on}}") }
 
 /// Puts a revision's pod template back on the deployment that owns it. The first step makes the
 /// whole patch fail when the deployment is not the one we read.
@@ -126,11 +130,15 @@ test "a delete names the object it means and says only what was chosen" {
     assert r.body == "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"propagationPolicy\":\"Orphan\",\"gracePeriodSeconds\":0,\"preconditions\":{\"uid\":\"u1\"}}"
 }
 
-test "new images go to the right list, inside the template unless it is a pod" {
-    let images: Vec<NewImage> = [NewImage { container: "a", init: false, image: "x:1" }, NewImage { container: "b", init: true, image: "y:2" }]
-    let inside = "{\"spec\":{\"containers\":[{\"name\":\"a\",\"image\":\"x:1\"}],\"initContainers\":[{\"name\":\"b\",\"image\":\"y:2\"}]}}"
-    assert image_request(sample_target("pods"), images).body == inside
-    assert image_request(sample_target("deployments"), images).body == "{\"spec\":{\"template\":$inside}}"
+test "new images go to the right place, inside the template unless it is a pod" {
+    let images: Vec<NewImage> = [NewImage { container: "b", init: true, at: 1, image: "y:2" }]
+    let steps = "{\"op\":\"test\",\"path\":\"/spec/initContainers/1/name\",\"value\":\"b\"},{\"op\":\"replace\",\"path\":\"/spec/initContainers/1/image\",\"value\":\"y:2\"}]"
+    assert image_request(sample_target("pods"), images).body == "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":\"u1\"},$steps"
+    assert image_request(sample_target("deployments"), images).body.contains("\"/spec/template/spec/initContainers/1/image\"")
+}
+
+test "a patch names the object it means" {
+    assert scale_request(sample_target("deployments"), 2).body == "{\"metadata\":{\"uid\":\"u1\"},\"spec\":{\"replicas\":2}}"
 }
 
 test "a triggered job keeps its template's labels, annotations and spec" {

@@ -40,6 +40,9 @@ pub struct Catalog {
     priv found_groups: Vec<Kind> = []
 }
 
+/// Why the server has not told us everything yet, when it said so.
+pub fn Catalog.held(c: Catalog) -> str { if c.core.held.is_empty() { c.groups.held.clone() } else { c.core.held.clone() } }
+
 /// Whether the server has told us everything, so that an unknown word is really unknown.
 pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
 

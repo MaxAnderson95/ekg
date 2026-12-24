@@ -142,7 +142,7 @@ priv fn Ending.outcome(e: Ending) -> str {
 /// or nothing.
 pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     let lines = useful_lines(e.said)
-    if e.code < 0 { return ("Could not start ${e.about}", lines) }
+    if e.code < 0 { return ("Could not start ${if e.theirs || e.command.is_empty() { e.about } else { e.command }}", lines) }
     match e.visit {
         .Run => if e.code == 0 { ("", [e.outcome()]) } else { ("Failed: ${if e.theirs || e.command.is_empty() { e.about } else { e.command }}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
         .Copy => {

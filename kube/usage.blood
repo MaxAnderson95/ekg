@@ -47,7 +47,7 @@ pub fn Meter.keep_up(mut m: Meter, mut l: Link, now: u64) {
     if m.path.is_empty() { return }
     if m.generation != l.generation { m.generation = l.generation; m.fetch = Fetch {}; m.due = 0 }
     if m.fetch.stream != 0 || now < m.due { return }
-    m.fetch = Fetch.start(mut l, ekg.net.Request { path: m.path.clone(), accept: "application/vnd.kubernetes.protobuf", gzip: true })
+    m.fetch = Fetch.start(mut l, ekg.net.Request { path: m.path.clone(), accept: "application/vnd.kubernetes.protobuf", gzip: true, once: true })
     if m.fetch.stream != 0 { m.due = now + EVERY }
 }
 

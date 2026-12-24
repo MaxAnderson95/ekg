@@ -18,10 +18,13 @@ pub struct Batch {
     priv fetches: Vec<Fetch> = []
     pub replies: Vec<Reply> = []
     pub done: u64 = 0
-    priv generation: u64 = 0
 }
 
-pub fn Batch.new(move asks: Vec<ekg.net.Request>) -> Batch { Batch { asks: move asks } }
+/// The user waits for the answers, so a refusal is one of them.
+pub fn Batch.new(move asks: Vec<ekg.net.Request>) -> Batch {
+    for a in mut asks { a.once = true }
+    Batch { asks: move asks }
+}
 
 pub fn Batch.len(b: Batch) -> u64 { b.asks.len() }
 pub fn Batch.is_done(b: Batch) -> bool { b.done == b.asks.len() }
@@ -30,18 +33,24 @@ pub fn Batch.failures(b: Batch) -> u64 { let n: u64 = 0; for r in b.replies { if
 /// The message in the `Status` object that comes with every refusal.
 pub fn refusal(status: u16, body: [u8]) -> str {
     let said = try { std.json.Cursor.new(body).str_or("message", "")? } catch { _ => "" }
+    if said.contains("UID in precondition") || said.contains("metadata.uid: Invalid value") {
+        return "Another object has taken its name since you opened this, so nothing was changed."
+    }
+    // What a JSON patch gets when one of its tests does not hold.
+    if status == 422 && said == "the server rejected our request due to an error in our request" {
+        return "It has changed since you opened this, so nothing was done. Look again before you repeat it."
+    }
     if !said.is_empty() { said } else if status == 0 { "the server dropped the request" } else { "the server answered $status" }
 }
 
 /// Sends what there is room for. Runs before every wait.
 pub fn Batch.keep_up(mut b: Batch, mut l: Link) {
     if b.is_done() { return }
-    if b.generation != l.generation {
-        // Whatever was in flight went down with the old connection.
-        for i in 0..b.fetches.len() {
-            if b.fetches[i].stream != 0 { settle(mut b, i, Reply { problem: "the connection dropped before the server answered, so check whether it happened" }) }
-        }
-        b.generation = l.generation
+    for i in 0..b.fetches.len() {
+        if b.fetches[i].stream == 0 || l.knows(b.fetches[i].stream) { continue }
+        // It went down with its connection. Reading again does no harm.
+        if b.asks[i].method == "GET" { b.fetches[i] = Fetch.start(mut l, b.asks[i]) } else { b.fetches[i] = Fetch.none() }
+        if b.fetches[i].stream == 0 { settle(mut b, i, Reply { problem: "the connection dropped before the server answered, so check whether it happened" }) }
     }
     while b.fetches.len() < b.asks.len() && b.fetches.len() - b.done < ABREAST {
         let i = b.fetches.len()
@@ -56,6 +65,9 @@ priv fn settle(mut b: Batch, i: u64, move r: Reply) {
     b.fetches[i] = Fetch.none()
     b.done += 1
 }
+
+/// How many were never sent.
+pub fn Batch.unsent(b: Batch) -> u64 { b.asks.len() - b.fetches.len() }
 
 /// Takes an event if it belongs to one of the requests.
 pub fn Batch.on_event(mut b: Batch, e: ekg.net.Event) -> bool {

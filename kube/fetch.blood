@@ -8,6 +8,8 @@ pub struct Fetch {
     pub status: u16 = 0
     /// Nothing more will come.
     pub ended: bool = false
+    /// Why the server has not answered yet, when it said so. We are asking again.
+    pub held: str = ""
     priv broken: bool = false
     priv gzip: bool = false
     pub raw: Vec<u8> = []
@@ -27,6 +29,7 @@ pub fn Fetch.on_event(mut f: Fetch, e: ekg.net.Event) -> bool {
         .Head { stream, status, gzip } => {
             if stream != f.stream { return false }
             f.status = status
+            f.held = ""
             f.gzip = gzip
         }
         .Data { stream, bytes } => {
@@ -41,6 +44,10 @@ pub fn Fetch.on_event(mut f: Fetch, e: ekg.net.Event) -> bool {
             if stream != f.stream { return false }
             f.ended = true
             f.broken = true
+        }
+        .Held { stream, why } => {
+            if stream != f.stream { return false }
+            f.held = why.clone()
         }
     }
     true

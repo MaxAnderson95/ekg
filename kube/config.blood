@@ -34,6 +34,11 @@ priv struct User {
     key: str
     key_file: str
     exec: Option<ExecPlugin>
+    /// Whom to act as, as kubectl does.
+    act_as: str = ""
+    act_groups: Vec<str> = []
+    act_uid: str = ""
+    act_extra: Vec<(str, str)> = []
 }
 
 pub struct Config {
@@ -117,7 +122,10 @@ priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
             for e in items(d, plugin, "env") { env.push((text(d, .Some(e), "name"), text(d, .Some(e), "value"))) }
             exec = .Some(ExecPlugin { command: text(d, plugin, "command"), args, env, api_version: text(d, plugin, "apiVersion") })
         }
+        let extra: Vec<(str, str)> = []
+        for e in ekg.doc.entries(d, ekg.doc.child(d, at, "as-user-extra")) { for v in ekg.doc.texts(d, ekg.doc.child(d, at, "as-user-extra"), e.0) { extra.push((e.0.clone(), v.clone())) } }
         c.users.insert(name, User {
+            act_as: text(d, at, "as"), act_groups: ekg.doc.texts(d, at, "as-groups"), act_uid: text(d, at, "as-uid"), act_extra: extra
             token: text(d, at, "token"), token_file: beside(dir, text(d, at, "tokenFile"))
             cert: decoded(text(d, at, "client-certificate-data")), cert_file: beside(dir, text(d, at, "client-certificate"))
             key: decoded(text(d, at, "client-key-data")), key_file: beside(dir, text(d, at, "client-key")), exec: move exec
@@ -172,6 +180,20 @@ pub fn Config.kubectl_flags(c: Config, context: str) -> Vec<str> {
     for pair in pairs { if !pair.1.is_empty() { out.push(pair.0.clone()); out.push(pair.1.clone()) } }
     for g in o.act_groups { out.push("--as-group"); out.push(g.clone()) }
     if o.insecure { out.push("--insecure-skip-tls-verify") }
+    out
+}
+
+/// The same for helm, which knows fewer flags. It must never act on another cluster or as somebody
+/// else than the screen says.
+pub fn Config.helm_flags(c: Config, context: str) -> Vec<str> fails { Error } {
+    let o: view Overrides = c.overrides
+    for pair in [("--cluster", o.cluster.clone()), ("--user", o.user.clone()), ("--client-certificate", o.cert_file.clone()), ("--client-key", o.key_file.clone())] {
+        if !pair.1.is_empty() { fail Error { detail: "helm has no way to be told about ${pair.0}. Start ekg on a context that says the same." } }
+    }
+    let out: Vec<str> = ["--kube-context", context.clone()]
+    for pair in [("--kube-token", o.token.clone()), ("--kube-as-user", o.act_as.clone()), ("--kube-ca-file", o.ca_file.clone())] { if !pair.1.is_empty() { out.push(pair.0.clone()); out.push(pair.1.clone()) } }
+    for g in o.act_groups { out.push("--kube-as-group"); out.push(g.clone()) }
+    if o.insecure { out.push("--kube-insecure-skip-tls-verify") }
     out
 }
 
@@ -255,17 +277,40 @@ priv fn run_plugin(p: ExecPlugin, cluster: Cluster, inherited: Vec<str>) -> Cred
     } catch { std.json.Bad { .. } => fail Error { detail: "${p.command}: not an ExecCredential" } }
 }
 
-/// `https://host:port/path` as its parts.
-priv fn split_server(server: str) -> (str, u16) fails { Error } {
+/// `https://host:port/path` as its parts, the path without a slash at its end.
+priv fn split_server(server: str) -> (str, u16, str) fails { Error } {
     let rest = std.text.strip_prefix(server, "https://") catch { _ => fail Error { detail: "$server: only https servers are supported" } }
     let end = rest.find("/") catch { _ => rest.len() }
     let authority = rest[0..end].clone()
-    let colon = std.text.rfind(authority, ":") catch { _ => return (authority, 443) }
-    if authority.ends_with("]") { return (authority, 443) }
+    let base = rest[end..rest.len()].clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let colon = std.text.rfind(authority, ":") catch { _ => return (authority, 443, base) }
+    if authority.ends_with("]") { return (authority, 443, base) }
     let port = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 443
     let host = ""
     for c in authority[0..colon].chars() { if c != '[' && c != ']' { std.text.push_scalar(mut host, c) } }
-    (host, port.to_u16())
+    (host, port.to_u16(), base)
+}
+
+/// Whether an address is in a range such as `10.0.0.0/8`.
+priv fn in_range(host: str, range: str) -> bool {
+    let cut = range.find("/") catch { _ => return false }
+    let bits = std.num.parse_u64(range[cut + 1..range.len()]) catch { _ => return false }
+    let ip = std.sys.IpAddr.parse(host) catch { _ => return false }
+    let net = std.sys.IpAddr.parse(range[0..cut]) catch { _ => return false }
+    let a = octets(ip)
+    let b = octets(net)
+    if a.len() != b.len() || bits > 8 * a.len() { return false }
+    for i in 0..a.len() {
+        if bits <= 8 * i { return true }
+        let drop: u64 = if bits >= 8 * i + 8 { 0 } else { 8 * i + 8 - bits }
+        if (a[i].to_u64() >> drop) != (b[i].to_u64() >> drop) { return false }
+    }
+    true
+}
+
+priv fn octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip { .V4(v) => { let o = v.octets(); std.slice.to_vec(o) }, .V6(v) => { let o = v.octets(); std.slice.to_vec(o) } }
 }
 
 /// The proxy the environment asks for, unless it exempts this host.
@@ -281,7 +326,7 @@ priv fn proxy_for(env: Vec<str>, host: str) -> str {
     if proxy.is_empty() || host == "localhost" || host == "::1" || host.starts_with("127.") { return "" }
     for part in exempt.split(",") {
         let name = part.trim()
-        if name == "*" { return "" }
+        if name == "*" || in_range(host, name) { return "" }
         while name.starts_with("*") || name.starts_with(".") { name = name[1..name.len()].clone() }
         if !name.is_empty() && (host == name || host.ends_with(".$name")) { return "" }
     }
@@ -291,6 +336,9 @@ priv fn proxy_for(env: Vec<str>, host: str) -> str {
 test "a proxy from the environment, and who it is not for" {
     let env: Vec<str> = ["https_proxy=proxy:3128", "NO_PROXY=.corp.example, other.example"]
     assert proxy_for(env, "api.example.com") == "http://proxy:3128" && proxy_for(env, "k8s.corp.example") == "" && proxy_for(env, "other.example") == ""
+    let ranges: Vec<str> = ["HTTPS_PROXY=p:1", "NO_PROXY=10.0.0.0/8,172.16.0.0/12,fd00::/8"]
+    for near in ["10.9.8.7", "172.20.255.1", "fd12::1"] { assert proxy_for(ranges, near) == "" }
+    for far in ["11.0.0.1", "172.32.0.1", "fe80::1", "a.example"] { assert proxy_for(ranges, far) == "http://p:1" }
     assert proxy_for(env, "127.0.0.1") == "" && proxy_for([], "api") == ""
 }
 
@@ -303,11 +351,23 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
     let cluster_name = if o.cluster.is_empty() { ctx.cluster.clone() } else { o.cluster.clone() }
     let user_name = if o.user.is_empty() { ctx.user.clone() } else { o.user.clone() }
     let .Some(cluster) = c.clusters.get_view(cluster_name) else { fail Error { detail: "context $name: no cluster $cluster_name" } }
-    let (host, port) = split_server(cluster.server)?
+    let (host, port, base) = split_server(cluster.server)?
     let cert = ""
     let key = ""
     let token = o.token.clone()
     let expires: i64 = 0
+    // What the command line says takes the place of the same thing in the kubeconfig, and only that.
+    let act_as = o.act_as.clone()
+    let act_groups = o.act_groups.clone()
+    let act_uid = ""
+    let act_extra: Vec<(str, str)> = []
+    if c.users.get_view(user_name) is .Some(user) {
+        if act_as.is_empty() { act_as = user.act_as.clone() }
+        if act_groups.is_empty() { act_groups = user.act_groups.clone() }
+        act_uid = user.act_uid.clone()
+        act_extra = user.act_extra.clone()
+    }
+    if act_as.is_empty() && (!act_groups.is_empty() || !act_uid.is_empty() || !act_extra.is_empty()) { fail Error { detail: "acting as a group takes a user to act as, too" } }
     if c.users.get_view(user_name) is .Some(user) && o.token.is_empty() {
         cert = read_pem(user.cert, user.cert_file)?
         key = read_pem(user.key, user.key_file)?
@@ -326,7 +386,19 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
         server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure || o.insecure
     }
     let proxy = if cluster.proxy.is_empty() { proxy_for(c.env, host) } else { cluster.proxy.clone() }
-    let target = ekg.net.Target { host, port, proxy, token, act_as: o.act_as.clone(), act_groups: o.act_groups.clone(), tls: move tls }
+    let target = ekg.net.Target { host, port, base, proxy, token, act_as, act_groups, act_uid, act_extra, tls: move tls }
     target.resolve() catch { ekg.net.Error { detail } => fail Error { detail } }
     Access { target: move target, expires }
+}
+
+test "a server's path is kept, and so is whom a user acts as" {
+    assert (split_server("https://h:6443/k8s/clusters/c-1/")?) == ("h", 6443, "/k8s/clusters/c-1") && (split_server("https://h")?) == ("h", 443, "")
+    let c = Config {}
+    merge(mut c, "users: [{name: u, user: {token: t, as: bob, as-groups: [a, b], as-uid: x, as-user-extra: {team: [one, two]}}}]", "/")?
+    let .Some(u) = c.users.get_view("u") else { return }
+    assert u.act_as == "bob" && u.act_groups == ["a", "b"] && u.act_uid == "x" && u.act_extra == [("team", "one"), ("team", "two")]
+    c.overrides.act_as = "eve"
+    assert c.helm_flags("k")? == ["--kube-context", "k", "--kube-as-user", "eve"]
+    c.overrides.cluster = "other"
+    assert (try c.helm_flags("k")) is .Err(_)
 }
