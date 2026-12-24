@@ -50,7 +50,7 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
         app.returned(e)
     }
     if changed { app.show_forwards(children.rows(), died) }
-    changed
+    app.actions.take_stirred() || changed
 }
 
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(path) catch { _ => return false }).kind is .Dir }

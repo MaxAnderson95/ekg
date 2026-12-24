@@ -48,6 +48,8 @@ pub struct Drain {
     priv seen: u64 = 0
     priv generation: u64 = 0
     priv deadline: u64 = 0
+    /// The pods that may not go, and why.
+    priv stuck: Vec<str> = []
     /// Why it ended early.
     pub problem: str = ""
     /// Goes up whenever there is something new to show.
@@ -132,7 +134,9 @@ priv fn take_pods(mut d: Drain, mut l: Link) {
     }
     if !stuck.is_empty() {
         let cordoned = if d.stage is .Listing { "the node is cordoned, but nothing was evicted" } else { "nothing was changed" }
-        end(mut d, mut l, "$cordoned. ${std.text.join(stuck, "; ")}")
+        d.lodgers.clear()
+        d.stuck = move stuck
+        end(mut d, mut l, "$cordoned, because of what runs there:")
         return
     }
     d.stage = if d.stage is .Checking { .Cordoning } else { .Evicting }
@@ -235,7 +239,7 @@ pub fn Drain.progress(d: Drain) -> str {
             let gone: u64 = 0
             for p in d.lodgers { if p.stay is .Gone { gone += 1 } }
             if d.stage is .Ended && !d.problem.is_empty() { "drain of ${d.node.name}: ${d.problem}" }
-            else if d.stage is .Ended { "drained ${d.node.name}, $gone pods left" }
+            else if d.stage is .Ended { "drained ${d.node.name}; $gone pods went" }
             else { "draining ${d.node.name}: $gone of ${d.lodgers.len()} pods gone" }
         }
     }
@@ -243,7 +247,7 @@ pub fn Drain.progress(d: Drain) -> str {
 
 /// A line for each pod still there, those that are stuck first.
 pub fn Drain.report(d: Drain) -> Vec<str> {
-    let out: Vec<str> = []
+    let out = d.stuck.clone()
     for p in d.lodgers { if !p.said.is_empty() && !(p.stay is .Gone) { out.push("${p.pod.label()}: ${p.said}") } }
     for p in d.lodgers {
         if !p.said.is_empty() { continue }
