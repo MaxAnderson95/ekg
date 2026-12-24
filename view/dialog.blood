@@ -1,0 +1,261 @@
+/// A small box over the page that asks something: a yes or no, or a few fields first. It only
+/// collects the answers; whoever opened it reads them and acts.
+namespace ekg.view
+
+@derive(Copy, Eq, Show)
+priv enum FieldKind { Text, Number, Check, Choice }
+
+priv struct Field {
+    kind: FieldKind
+    label: str
+    text: str = ""
+    /// Byte offset of the caret in `text`.
+    caret: u64 = 0
+    /// The value we filled in, untouched: typing replaces it whole.
+    fresh: bool = true
+    on: bool = false
+    options: Vec<str> = []
+    pick: u64 = 0
+}
+
+pub struct Dialog {
+    pub title: str
+    priv lines: Vec<str> = []
+    priv fields: Vec<Field> = []
+    /// What the button that goes ahead says; empty when there is only something to read.
+    priv verb: str = ""
+    priv danger: bool = false
+    /// A field's number, then Cancel, then the verb.
+    priv focus: u64 = 0
+    /// Why the answers were not accepted.
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Nothing, Repaint, Cancel, Accept }
+
+/// Asks before doing `verb`. The fields come first in line for the keyboard.
+pub fn Dialog.ask(title: str, move lines: Vec<str>, verb: str) -> Dialog { Dialog { title: title.clone(), lines: move lines, verb: verb.clone() } }
+
+/// Asks before doing something that cannot be taken back, starting on Cancel.
+pub fn Dialog.warn(title: str, move lines: Vec<str>, verb: str) -> Dialog { Dialog { title: title.clone(), lines: move lines, verb: verb.clone(), danger: true } }
+
+/// Something to read and close.
+pub fn Dialog.tell(title: str, move lines: Vec<str>) -> Dialog { Dialog { title: title.clone(), lines: move lines } }
+
+priv fn add(mut d: Dialog, move f: Field) {
+    d.fields.push(move f)
+    if d.danger { d.focus = d.fields.len() }
+}
+
+/// Fields are read back by their number, in the order they were added.
+pub fn Dialog.add_text(mut d: Dialog, label: str, value: str) { add(mut d, Field { kind: .Text, label: label.clone(), text: value.clone(), caret: value.len() }) }
+pub fn Dialog.add_number(mut d: Dialog, label: str, value: str) { add(mut d, Field { kind: .Number, label: label.clone(), text: value.clone(), caret: value.len() }) }
+pub fn Dialog.add_check(mut d: Dialog, label: str, on: bool) { add(mut d, Field { kind: .Check, label: label.clone(), on }) }
+pub fn Dialog.add_choice(mut d: Dialog, label: str, move options: Vec<str>, pick: u64) { add(mut d, Field { kind: .Choice, label: label.clone(), options: move options, pick }) }
+
+pub fn Dialog.text(d: Dialog, field: u64) -> str { d.fields[field].text.trim() }
+/// `None` when it is empty or too large to be one.
+pub fn Dialog.number(d: Dialog, field: u64) -> Option<u64> { try { .Some(std.num.parse_u64(d.fields[field].text)?) } catch { _ => .None } }
+pub fn Dialog.is_checked(d: Dialog, field: u64) -> bool { d.fields[field].on }
+pub fn Dialog.picked(d: Dialog, field: u64) -> u64 { d.fields[field].pick }
+
+/// Whether typed characters go into a field.
+pub fn Dialog.is_typing(d: Dialog) -> bool { d.focus < d.fields.len() && (d.fields[d.focus].kind is .Text | .Number) }
+
+/// Keeps the box open to say what is wrong with field `field`.
+pub fn Dialog.reject(mut d: Dialog, field: u64, why: str) { d.problem = why.clone(); d.focus = field }
+
+/// Edits a field's text. Answers false for keys it has no use for.
+priv fn edit(mut f: Field, code: u32, ctrl: bool) -> bool {
+    if ctrl && code == 'u' { f.text = ""; f.caret = 0 }
+    else if code == terminal.KEY_LEFT { if f.caret > 0 { f.caret = f.text.floor_char_boundary(f.caret - 1) } }
+    else if code == terminal.KEY_RIGHT {
+        f.caret = if f.caret < f.text.len() { f.caret + 1 } else { f.text.len() }
+        while !f.text.is_char_boundary(f.caret) { f.caret += 1 }
+    }
+    else if code == terminal.KEY_HOME || ctrl && code == 'a' { f.caret = 0 }
+    else if code == terminal.KEY_END || ctrl && code == 'e' { f.caret = f.text.len() }
+    else if code == terminal.KEY_BACKSPACE {
+        if f.caret > 0 {
+            let from = f.text.floor_char_boundary(f.caret - 1)
+            f.text = "${f.text[0..from]}${f.text[f.caret..f.text.len()]}"
+            f.caret = from
+        }
+    }
+    else if code == terminal.KEY_DELETE {
+        if f.caret < f.text.len() {
+            let to = f.caret + 1
+            while !f.text.is_char_boundary(to) { to += 1 }
+            f.text = "${f.text[0..f.caret]}${f.text[to..f.text.len()]}"
+        }
+    }
+    else if !ctrl && code >= 0x20 && code != 0x7f && code < 0xd800 {
+        if f.kind is .Number && (code < '0' || code > '9') { return true }
+        if f.fresh { f.text = ""; f.caret = 0 }
+        let typed = ""
+        std.text.push_scalar(mut typed, code)
+        f.text = "${f.text[0..f.caret]}$typed${f.text[f.caret..f.text.len()]}"
+        f.caret += typed.len()
+    }
+    else { return false }
+    f.fresh = false
+    true
+}
+
+pub fn Dialog.on_event(mut d: Dialog, e: terminal.Event) -> Answer {
+    let .Key { code, mods, kind, .. } = e else { return .Nothing }
+    if kind == terminal.KEY_RELEASE { return .Nothing }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let back = (mods & terminal.MOD_SHIFT) != 0
+    if code == terminal.KEY_ESCAPE { return .Cancel }
+    if d.verb.is_empty() { return if code == terminal.KEY_ENTER || code == 'q' || code == ' ' { .Cancel } else { .Nothing } }
+    let cancel = d.fields.len()
+    let stops = cancel + 2
+    d.problem = ""
+    if code == terminal.KEY_UP || code == terminal.KEY_TAB && back { d.focus = (d.focus + stops - 1) % stops; return .Repaint }
+    if code == terminal.KEY_DOWN || code == terminal.KEY_TAB { d.focus = (d.focus + 1) % stops; return .Repaint }
+    if code == terminal.KEY_ENTER {
+        if d.focus == cancel { return .Cancel }
+        if d.focus > cancel || !d.danger { return .Accept }
+        d.focus += 1
+        return .Repaint
+    }
+    if d.is_typing() { return if edit(mut d.fields[d.focus], code, ctrl) { .Repaint } else { .Nothing } }
+    if !ctrl && code == 'y' { return .Accept }
+    if !ctrl && code == 'n' { return .Cancel }
+    let left = code == terminal.KEY_LEFT
+    let step = left || code == terminal.KEY_RIGHT || code == ' '
+    if !step { return .Nothing }
+    if d.focus >= cancel {
+        if code == ' ' { return if d.focus == cancel { .Cancel } else { .Accept } }
+        d.focus = if d.focus == cancel { cancel + 1 } else { cancel }
+    } else if d.fields[d.focus].kind is .Check { d.fields[d.focus].on = !d.fields[d.focus].on }
+    else {
+        let n = d.fields[d.focus].options.len()
+        if n > 0 { d.fields[d.focus].pick = (d.fields[d.focus].pick + if left { n - 1 } else { 1 }) % n }
+    }
+    .Repaint
+}
+
+/// Breaks a line at spaces, or anywhere when a word alone is too long.
+priv fn wrap(line: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for word in line.split(" ") {
+        if !now.is_empty() && now.str_width() + 1 + word.str_width() > w { out.push(std.mem.take(mut now)) }
+        if !now.is_empty() { now.push(" ") }
+        now.push(word)
+        while now.str_width() > w {
+            let to = fits(now, 0, w)
+            // A character wider than the whole box still has to go somewhere.
+            if to >= now.len() { break }
+            out.push(now[0..to].clone())
+            now = now[to..now.len()].clone()
+        }
+    }
+    out.push(move now)
+    out
+}
+
+pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid) {
+    if g.rows < 8 || g.cols < 30 { return }
+    let p = palette()
+    let ground = terminal.hex_color(0x1B2130)
+    let w: u64 = if g.cols - 4 > 76 { 76 } else { g.cols - 4 }
+    let inner = w - 4
+    let text: Vec<str> = []
+    for line in d.lines { text.append_move(wrap(line, inner)) }
+    // Title, blank, text, blank and fields, blank and problem or buttons, all inside a border.
+    let extra: u64 = 6 + if d.fields.is_empty() { 0 } else { d.fields.len() + 1 }
+    let room = if g.rows > extra + 1 { g.rows - extra } else { 1 }
+    if text.len() > room {
+        let hidden = text.len() - room + 1
+        text.truncate(room - 1)
+        text.push("and $hidden more lines")
+    }
+    let h = text.len() + extra
+    if h > g.rows { h = g.rows }
+    let x = (g.cols - w) / 2
+    let y = (g.rows - h) / 3
+    let edge = terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground)
+    let plain = terminal.style_fg_bg(p.text, ground)
+    let muted = terminal.style_fg_bg(p.muted, ground)
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), plain)
+    terminal.draw_box(mut g, terminal.rect(x, y, w, h), .Rounded, edge)
+    let _ = terminal.put_str_clipped(mut g, x + 2, y, inner, " ${d.title} ", terminal.style_full(p.strong, ground, terminal.ATTR_BOLD))
+    let at = y + 2
+    for line in text { let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, line, plain); at += 1 }
+    if !d.fields.is_empty() { at += 1 }
+
+    let label_w: u64 = 0
+    for f in d.fields { if !(f.kind is .Check) && f.label.str_width() > label_w { label_w = f.label.str_width() } }
+    if label_w > inner / 2 { label_w = inner / 2 }
+    terminal.hide_cursor(mut g)
+    for i in 0..d.fields.len() {
+        let f: view Field = d.fields[i]
+        let on = i == d.focus
+        let back = if on { p.select } else { ground }
+        let ink = terminal.style_fg_bg(if on { p.strong } else { p.text }, back)
+        if f.kind is .Check {
+            let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, "${if f.on { "[x]" } else { "[ ]" }} ${f.label}", ink)
+        } else {
+            let _ = terminal.put_str_clipped(mut g, x + 2, at, label_w, f.label, muted)
+            let left = x + 4 + label_w
+            let wide = x + w - 2 - left
+            terminal.clear_rect(mut g, terminal.rect(left, at, wide, 1), ink)
+            if f.kind is .Choice {
+                let shown = if f.pick < f.options.len() { f.options[f.pick].clone() } else { "" }
+                let tally = if f.options.len() > 1 { "< ${f.pick + 1}/${f.options.len()} > " } else { "" }
+                let next = terminal.put_str(mut g, left, at, tally, terminal.style_fg_bg(p.accent, back))
+                let _ = terminal.put_str_fit(mut g, next, at, left + wide - next, shown, ink, .Middle)
+            } else {
+                // Keep the caret in sight when the value is longer than the box.
+                let from: u64 = 0
+                while f.text[from..f.caret].str_width() + 1 > wide { from += 1; while !f.text.is_char_boundary(from) { from += 1 } }
+                let _ = terminal.put_str_clipped(mut g, left, at, wide, f.text[from..f.text.len()], ink)
+                if on { terminal.set_cursor(mut g, left + f.text[from..f.caret].str_width(), at, true) }
+            }
+        }
+        at += 1
+    }
+    at += 1
+    if !d.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, x + 2, at - 1, inner, d.problem, terminal.style_fg_bg(p.bad, ground)) }
+    let no = if d.verb.is_empty() { " Close " } else { " Cancel " }
+    let yes = " ${d.verb} "
+    let start = x + w - 2 - no.str_width() - if d.verb.is_empty() { 0 } else { yes.str_width() + 1 }
+    let lit = terminal.style_full(p.strong, p.select, terminal.ATTR_BOLD)
+    let cancel = d.fields.len()
+    let next = terminal.put_str(mut g, start, at, no, if d.focus == cancel || d.verb.is_empty() { lit } else { muted })
+    if d.verb.is_empty() { return }
+    let hot = if d.danger { terminal.style_full(terminal.hex_color(0x2B1111), p.bad, terminal.ATTR_BOLD) } else { lit }
+    let _ = terminal.put_str(mut g, next + 1, at, yes, if d.focus == cancel + 1 { hot } else { terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground) })
+}
+
+priv fn press(mut d: Dialog, code: u32) -> Answer { d.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+test "a warning starts on Cancel and needs a deliberate yes" {
+    let d = Dialog.warn("Delete", ["pod a"], "Delete")
+    d.add_check("Force", false)
+    assert press(mut d, terminal.KEY_ENTER) is .Cancel
+    assert press(mut d, terminal.KEY_UP) is .Repaint && press(mut d, ' ') is .Repaint && d.is_checked(0)
+    // Enter on a field of a warning moves on instead of going ahead.
+    assert press(mut d, terminal.KEY_ENTER) is .Repaint && press(mut d, terminal.KEY_ENTER) is .Cancel
+    assert press(mut d, terminal.KEY_RIGHT) is .Repaint && press(mut d, terminal.KEY_ENTER) is .Accept
+    assert press(mut d, 'y') is .Accept && press(mut d, 'n') is .Cancel
+}
+
+test "typing replaces a filled-in value, moving first edits it" {
+    let d = Dialog.ask("Scale", [], "Scale")
+    d.add_number("Replicas", "3")
+    let digits: Vec<u32> = ['1', 'x', '2']
+    for c in digits { let _ = press(mut d, c) }
+    assert d.number(0) == .Some(12)
+    d = Dialog.ask("Image", [], "Set")
+    d.add_text("app", "web:1.0")
+    let _ = press(mut d, terminal.KEY_BACKSPACE)
+    let more: Vec<u32> = ['2', 'y']
+    for c in more { let _ = press(mut d, c) }
+    assert d.text(0) == "web:1.2y" && press(mut d, terminal.KEY_ENTER) is .Accept
+    assert wrap("one two three", 7) == ["one two", "three"] && wrap("abcdefgh", 3) == ["abc", "def", "gh"]
+}
