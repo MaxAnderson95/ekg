@@ -158,9 +158,11 @@ priv fn wrap(line: str, w: u64) -> Vec<str> {
     out
 }
 
+priv fn dialog_ground() -> terminal.Color { terminal.hex_color(0x1B2130) }
+
 pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, p: Palette) {
     if g.rows < 8 || g.cols < 30 { return }
-    let ground = terminal.hex_color(0x1B2130)
+    let ground = dialog_ground()
     let w: u64 = if g.cols - 4 > 76 { 76 } else { g.cols - 4 }
     let inner = w - 4
     let text: Vec<str> = []

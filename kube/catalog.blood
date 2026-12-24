@@ -31,6 +31,9 @@ pub struct Catalog {
     pub kinds: Vec<Kind>
     pub revision: u64 = 0
     priv generation: u64 = 0
+    /// `v1.34.1`; empty until the server has said.
+    pub server_version: str = ""
+    priv version: Fetch = Fetch {}
     priv core: Fetch = Fetch {}
     priv groups: Fetch = Fetch {}
     priv found_core: Vec<Kind> = []
@@ -49,6 +52,7 @@ pub fn Catalog.keep_up(mut c: Catalog, mut l: Link) {
     if c.generation == l.generation { return }
     c.generation = l.generation
     c.core = Fetch.start(mut l, ekg.net.Request { path: "/api", accept: DISCOVERY, gzip: true })
+    c.version = Fetch.start(mut l, ekg.net.Request { path: "/version" })
     c.groups = Fetch.start(mut l, ekg.net.Request { path: "/apis", accept: DISCOVERY, gzip: true })
 }
 
@@ -80,6 +84,13 @@ priv fn read_kinds(body: [u8]) -> Vec<Kind> fails { std.json.Bad } {
 }
 
 pub fn Catalog.on_event(mut c: Catalog, e: ekg.net.Event) -> bool {
+    if c.version.on_event(e) {
+        if c.version.is_ok() {
+            let said: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(c.version.take_body())?) } catch { _ => .None }
+            if said is .Some(v) && v.get_view("gitVersion") is .Some(name) { c.server_version = (name.as_str_view() ?? "").to_owned() }
+        }
+        return c.version.ended
+    }
     if !c.core.on_event(e) && !c.groups.on_event(e) { return false }
     if c.core.ended && c.core.stream != 0 {
         if c.core.is_ok() { c.found_core = read_kinds(c.core.take_body()) catch { _ => [] } }

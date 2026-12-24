@@ -19,10 +19,12 @@ the guide and its internals are not.
 - `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal), port-forwards, and copies and other commands out of sight (`Children.quietly`). None can wake the loop, which looks every 50 ms while `Children.is_busy`.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
-- `settings/`: K9s's own files, read and never written; `plugins.blood` has the plugins, and `Settings.in_context` what one context adds.
+- `settings/`: K9s's own files, read and never written. `views.blood` has its custom views and jumps, `plugins.blood` its plugins, and `Settings.in_context` what one context adds.
+- `doc/path.blood`: values out of JSON by JSONPath, and Go templates over them. A feed made `with_paths` ends its rows in such cells, at the price of whole objects.
 - `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
 - `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.
-- `view/app.blood`: pages, the command line, and who gets which key.
+- `view/jump.blood`: Enter where the user's jumps lead. `view/command.blood`: what a command line asks for.
+- `view/app.blood`: pages, and who gets which key.
 - `main.blood`: the event loop.
 
 ## Rules

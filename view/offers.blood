@@ -135,6 +135,7 @@ pub fn App.plug(mut a: App, code: u32, mods: u8, overriding: bool) -> bool {
         if p.overrides != overriding || !means_key(p.key, code, mods) { continue }
         let .Some((i, r)) = under_cursor(a) else { return false }
         if !fits_scope(p, page) && (!has_objects(a.pages[top]) || !fits_scope(p, kind_of(a, i, r))) { continue }
+        if a.feeds[i].as_of != 0 { a.note = FROM_EARLIER; return true }
         let known = a.variables(i, r)
         let args: Vec<str> = []
         for x in p.args { args.push(expand(x, known)) }

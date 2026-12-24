@@ -23,7 +23,7 @@ pub enum Event {
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Dialing, Handshaking, Open }
+priv enum Phase { Dialing, Tunnelling, Handshaking, Open }
 
 pub struct Request {
     pub method: str = "GET"
@@ -53,6 +53,9 @@ pub linear struct Client {
     priv refused: str
     priv heard: u64
     priv pinged: bool
+    /// What the proxy between us has still to be told, and what it has answered so far.
+    priv plea: str
+    priv reply: Vec<u8>
 }
 
 pub struct Target {
@@ -60,6 +63,8 @@ pub struct Target {
     pub port: u16
     /// Filled in by `Target.resolve`, which may block; `dial` never does.
     pub addr: Option<std.sys.SocketAddr> = .None
+    /// `http://[user:password@]host:port` to go through; empty for a direct connection.
+    pub proxy: str = ""
     pub token: str = ""
     /// Whom to act as; empty for ourselves.
     pub act_as: str = ""
@@ -98,7 +103,30 @@ priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.D
 
 /// Looks the host up. Can take seconds when DNS is unwell, so it belongs off the screen's thread.
 pub fn Target.resolve(mut t: Target) needs { std.sys.Dns } fails { Error } {
-    t.addr = .Some(address_of(t.host, t.port)?)
+    let (host, port) = if t.proxy.is_empty() { (t.host.clone(), t.port) } else { proxy_place(t.proxy)? }
+    t.addr = .Some(address_of(host, port)?)
+}
+
+priv fn proxy_place(proxy: str) -> (str, u16) fails { Error } {
+    if !proxy.starts_with("http://") { fail Error { detail: "cannot use the proxy $proxy: only http:// ones" } }
+    let rest = proxy[7..if proxy.ends_with("/") { proxy.len() - 1 } else { proxy.len() }].clone()
+    if rest.contains("@") { rest = rest[(rest.rfind("@") ?? 0) + 1..rest.len()].clone() }
+    let colon = rest.rfind(":") ?? rest.len()
+    let port: u16 = if colon < rest.len() { (std.num.parse_u64(rest[colon + 1..rest.len()]) ?? 80).to_u16() } else { 80 }
+    (rest[0..colon].clone(), port)
+}
+
+/// What asks a proxy for a tunnel to the server.
+priv fn plea_for(t: Target) -> str {
+    if t.proxy.is_empty() { return "" }
+    let place = "${t.host}:${t.port}"
+    let login = ""
+    let at = t.proxy.rfind("@") ?? 0
+    if at > 7 {
+        let who: [u8] = t.proxy[7..at]
+        login = "Proxy-Authorization: Basic ${std.enc.base64_str(who, .Standard)}\r\n"
+    }
+    "CONNECT $place HTTP/1.1\r\nHost: $place\r\n$login\r\n"
 }
 
 priv struct Started { fd: std.os.Fd, phase: Phase }
@@ -145,7 +173,7 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
     Client {
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
         want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), act_as: target.act_as.clone()
-        act_groups: target.act_groups.clone(), refused, heard: 0, pinged: false
+        act_groups: target.act_groups.clone(), refused, heard: 0, pinged: false, plea: plea_for(target), reply: []
     }
 }
 
@@ -277,16 +305,40 @@ priv fn check_pulse(mut c: Client, now: u64) fails { Error } {
     c.want_write = true
 }
 
+/// Asks the proxy to connect us through. Answers whether it has.
+priv fn tunnel(mut c: Client) -> bool needs { std.os.Libc } fails { Error } {
+    if !c.plea.is_empty() {
+        // It is a few hundred bytes on a fresh socket, so it goes in one piece.
+        let raw: [u8] = c.plea
+        std.os.send_all(c.fd, raw) catch { e => fail Error { detail: "the proxy: ${std.os.Errno.message(e)}" } }
+        c.plea = ""
+    }
+    let buf: [u8; 1024] = [0; 1024]
+    let got = std.os.recv(c.fd, mut buf) catch {
+        std.os.Errno { code } => { if code == std.os.EAGAIN || code == std.os.EINTR { return false }; fail Error { detail: "the proxy: ${std.os.Errno.message(std.os.Errno { code })}" } }
+    }
+    if got == 0 { fail Error { detail: "the proxy closed the connection" } }
+    c.reply.push_bytes(buf[0..got])
+    let said = std.text.from_utf8_lossy(c.reply)
+    // The server says nothing before we do, so all of this is the proxy's.
+    if !said.contains("\r\n\r\n") { return false }
+    let first = said.split("\r\n")[0].clone()
+    if !first.contains(" 200") { fail Error { detail: "the proxy refused: $first" } }
+    c.phase = .Handshaking
+    true
+}
+
 /// Moves whatever can move without waiting. Answers whether more input may already be waiting,
 /// in which case the owner should come back without polling.
-pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native } fails { Error } {
+pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native, std.os.Libc } fails { Error } {
     if !c.refused.is_empty() { fail Error { detail: c.refused.clone() } }
     c.want_write = false
     check_pulse(mut c, now)?
     if c.phase is .Dialing {
-        std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(c.authority, e) }
-        c.phase = .Handshaking
+        std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(if c.plea.is_empty() { c.authority } else { "the proxy" }, e) }
+        c.phase = if c.plea.is_empty() { .Handshaking } else { .Tunnelling }
     }
+    if c.phase is .Tunnelling && !tunnel(mut c)? { return false }
     if c.phase is .Handshaking {
         match c.tls.handshake() catch { tls.Error { detail } => fail Error { detail } } {
             .Done(_) => c.phase = .Open

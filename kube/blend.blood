@@ -33,8 +33,8 @@ pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
     }
 }
 
-pub fn Blend.rows(b: Blend, parts: Vec<Feed>) -> Vec<Row> {
-    match b { .Workloads => workload_rows(parts), .Pulse => pulse_rows(parts), .Tree => tree_rows(parts) }
+pub fn Blend.rows(b: Blend, parts: Vec<Feed>, limits: ekg.settings.Limits) -> Vec<Row> {
+    match b { .Workloads => workload_rows(parts), .Pulse => pulse_rows(parts, limits), .Tree => tree_rows(parts) }
 }
 
 priv fn status_of(f: Feed, r: u64) -> str {
@@ -74,13 +74,12 @@ priv fn bar(part: f64, whole: f64) -> str {
     "${"■".repeat(full)}${"□".repeat(20 - full)}"
 }
 
-priv fn usage_row(name: str, part: f64, whole: f64, words: str) -> Row {
+priv fn usage_row(name: str, part: f64, whole: f64, limit: ekg.settings.Limit, words: str) -> Row {
     let percent = if whole > 0.0 { part * 100.0 / whole } else { 0.0 }
-    let health: Health = if percent >= 90.0 { .Bad } else if percent >= 70.0 { .Busy } else { .Good }
-    Row { name: name.clone(), uid: "use/$name", health, cells: ["${bar(part, whole)} $words", "", "", "", ""], what: "v1/nodes" }
+    Row { name: name.clone(), uid: "use/$name", health: strain(percent, limit), cells: ["${bar(part, whole)} $words", "", "", "", ""], what: "v1/nodes" }
 }
 
-priv fn usage_rows(nodes: Feed) -> Vec<Row> {
+priv fn usage_rows(nodes: Feed, limits: ekg.settings.Limits) -> Vec<Row> {
     let cpu = Budget {}
     let used = Reading {}
     for r in nodes.rows {
@@ -89,15 +88,15 @@ priv fn usage_rows(nodes: Feed) -> Vec<Row> {
         if nodes.meter.readings.get_cloned(row_key(r)) is .Some(n) { used.cpu += n.cpu; used.memory += n.memory }
     }
     [
-        usage_row("cpu in use", used.cpu, cpu.cpu_limit, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
-        usage_row("memory in use", used.memory, cpu.memory_limit, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
+        usage_row("cpu in use", used.cpu, cpu.cpu_limit, limits.cpu, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
+        usage_row("memory in use", used.memory, cpu.memory_limit, limits.memory, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
     ]
 }
 
-priv fn pulse_rows(parts: Vec<Feed>) -> Vec<Row> {
+priv fn pulse_rows(parts: Vec<Feed>, limits: ekg.settings.Limits) -> Vec<Row> {
     let out: Vec<Row> = []
     for f in parts {
-        if f.kind.plural == "nodes" && f.meter.works { for r in usage_rows(f) { out.push(r.clone()) } }
+        if f.kind.plural == "nodes" && f.meter.works { for r in usage_rows(f, limits) { out.push(r.clone()) } }
         let good: u64 = 0
         let busy: u64 = 0
         let bad: u64 = 0

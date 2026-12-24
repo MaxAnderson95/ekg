@@ -19,9 +19,20 @@ pub struct Colors {
     pub bad: i32 = 0xFB8585
 }
 
+/// From how many percent on usage is worth a look, and from how many it is bad.
+@derive(Copy)
+pub struct Limit { pub warn: f64 = 70.0, pub critical: f64 = 90.0 }
+
+@derive(Copy)
+pub struct Limits { pub cpu: Limit = Limit {}, pub memory: Limit = Limit {} }
+
 pub struct Settings {
     pub dirs: Vec<str> = []
     pub read_only: bool = false
+    pub headless: bool = false
+    pub crumbsless: bool = false
+    /// Ctrl-C does not quit.
+    pub keep_on_interrupt: bool = false
     pub skin: str = ""
     pub default_view: str = ""
     pub dump_dir: str = ""
@@ -33,16 +44,14 @@ pub struct Settings {
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
     pub forward_address: str = "localhost"
-    /// Percent: warn and critical, for CPU and for memory.
-    pub cpu_warn: u64 = 70
-    pub cpu_critical: u64 = 90
-    pub memory_warn: u64 = 70
-    pub memory_critical: u64 = 90
+    pub limits: Limits = Limits {}
     /// Typed word to `group/version/plural`, `version/plural`, or another command line.
     pub aliases: Map<str, str> = Map.new()
     pub hotkeys: Vec<Hotkey> = []
     /// Those of `plugins.yaml`, and with `in_context` everything that holds there.
     pub plugins: Vec<Plugin> = []
+    pub views: Vec<View> = []
+    pub jumps: Vec<Jump> = []
     /// Those of the plugin folders, which win over any other.
     priv loose: Vec<Plugin> = []
     pub problems: Vec<str> = []
@@ -90,6 +99,9 @@ pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.F
         let shell = ekg.doc.child(d, k, "shellPod")
         let limits = ekg.doc.child(d, k, "thresholds")
         s.read_only = ekg.doc.flag(d, k, "readOnly", s.read_only)
+        s.headless = ekg.doc.flag(d, ui, "headless", s.headless)
+        s.crumbsless = ekg.doc.flag(d, ui, "crumbsless", s.crumbsless)
+        s.keep_on_interrupt = ekg.doc.flag(d, k, "noExitOnCtrlC", s.keep_on_interrupt)
         s.skin = ekg.doc.text(d, ui, "skin", s.skin)
         s.default_view = ekg.doc.text(d, k, "defaultView", s.default_view)
         s.dump_dir = ekg.doc.text(d, k, "screenDumpDir", s.dump_dir)
@@ -103,14 +115,21 @@ pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.F
         s.shell_namespace = ekg.doc.text(d, shell, "namespace", s.shell_namespace)
         let cpu = ekg.doc.child(d, limits, "cpu")
         let memory = ekg.doc.child(d, limits, "memory")
-        s.cpu_warn = ekg.doc.number(d, cpu, "warn", s.cpu_warn.to_i64()).to_u64()
-        s.cpu_critical = ekg.doc.number(d, cpu, "critical", s.cpu_critical.to_i64()).to_u64()
-        s.memory_warn = ekg.doc.number(d, memory, "warn", s.memory_warn.to_i64()).to_u64()
-        s.memory_critical = ekg.doc.number(d, memory, "critical", s.memory_critical.to_i64()).to_u64()
+        s.limits = Limits { cpu: read_limit(d, cpu), memory: read_limit(d, memory) }
     }
     s.read_words("")
+    for d in documents(mut s, "views.yaml") { s.views = read_views(d, mut s.problems) }
+    for d in documents(mut s, "jumps.yaml") { s.jumps = read_jumps(d) }
     s.loose = loose_plugins(plugin_dirs, mut s.problems)
     s
+}
+
+/// As in K9s, a number that is no percentage gives way to the usual one.
+priv fn read_limit(d: yaml.Doc, at: Option<yaml.NodeId>) -> Limit {
+    let usual = Limit {}
+    let warn = ekg.doc.number(d, at, "warn", 0)
+    let critical = ekg.doc.number(d, at, "critical", 0)
+    Limit { warn: if warn > 0 && warn <= 100 { warn.to_f64() } else { usual.warn }, critical: if critical > 0 && critical <= 100 { critical.to_f64() } else { usual.critical } }
 }
 
 /// Adds the aliases, hotkeys and plugins in the folder `under` those of the settings.
@@ -140,7 +159,6 @@ pub fn Settings.in_context(s: Settings, cluster: str, context: str) -> Settings 
     adopt(mut out.plugins, s.loose)
     out
 }
-
 
 /// K9s replaces what a path cannot hold in cluster and context names.
 priv fn as_folder(name: str) -> str {
@@ -217,20 +235,20 @@ priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError }
 
 test "reads K9s's own files, anchors included" {
     provide { std.sys.MemFs() } {
-        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}}\n")?
+        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}, memory: {critical: 950}}\n")?
         put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
         put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
         put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
         put("/k/clusters/c/x-y/aliases.yaml", "aliases: {dp: pods}\n")?
         put("/k/clusters/c/x-y/hotkeys.yaml", "hotKeys: {one: {shortCut: Shift-1, command: pods}}\n")?
         put("/k/hotkeys.yaml", "hotKeys: {one: {shortCut: Shift-1, command: svc}}\n")?
-        put("/other/config.yaml", "k9s: {readOnly: false}\n")?
-        let s = load(["/k", "/other"], [])
+        put("/usual/config.yaml", "k9s:\n  readOnly: false\n  ui: {skin: other}\n")?
+        let s = load(["/none", "/k", "/usual"], [])
         assert s.problems.is_empty()
         assert s.read_only
         assert s.skin == "v"
         assert s.log_tail == 250
-        assert s.cpu_warn == 60 && s.memory_warn == 70
+        assert s.limits.cpu.warn == 60.0 && s.limits.cpu.critical == 95.0 && s.limits.memory.warn == 70.0 && s.limits.memory.critical == 90.0
         assert (s.aliases.get_cloned("sec") ?? "") == "v1/secrets"
         let c = s.colors(s.skin)
         assert c.ground == 0x102030 && c.text == 0xFFFFFF && s.problems.is_empty()

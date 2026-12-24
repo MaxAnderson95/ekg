@@ -3,13 +3,13 @@ namespace ekg
 priv fn pick(first: str, otherwise: str) -> str { if first.is_empty() { otherwise.clone() } else { first.clone() } }
 
 /// Puts the app on a context: where the flags say when starting, else where K9s left it, else
-/// where the kubeconfig points.
-priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
+/// where the kubeconfig points. A `line` to run there comes before the usual view.
+priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, line: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
     let place = settings.place(config.cluster_of(context), context)
     let usual_place = pick(config.namespace_of(context), place.namespace_name)
     let usual_view = pick(place.view, settings.default_view)
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
-    let first = if starting { pick(flags.command ?? "", usual_view) } else { usual_view.clone() }
+    let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.in_context(config.cluster_of(context), context)
     let colors = mine.colors(skin)
@@ -80,7 +80,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 } {
     let config = known.clone()
     let app = view.App.new(config, settings)
-    arrive(mut app, config, settings, flags, link.context, true)
+    arrive(mut app, config, settings, flags, link.context, "", true)
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
@@ -93,10 +93,13 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let leave_by: u64 = 0
     loop {
         if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return }
+        let name = app.wants_memory()
+        if !name.is_empty() { app.recall(keep.recall(link.context, name)) }
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
             let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
             app.paint(mut screen.grid, link.context, trouble, now)
+            if terminal.caps_from_env().color is .Mono { view.reverse_lit(mut screen.grid) }
             paints += 1
             let bytes = screen.present(paints)
             if !host.show(mut screen, bytes) { return }
@@ -127,13 +130,15 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 match app.on_event(e) {
                     .Quit => {
                         app.actions.wind_up()
+                        if leave_by == 0 { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)) }
                         if leave_by != 0 || app.actions.is_settled() { return }
                         leave_by = std.perf.now_ns() + LAST_WORDS
                     }
                     .Repaint => dirty = true
-                    .Context { name } => {
+                    .Context { name, line } => {
+                        keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000))
                         link.switch_to(name)
-                        arrive(mut app, config, settings, flags, name, false)
+                        arrive(mut app, config, settings, flags, name, line, false)
                         events.clear()
                         dirty = true
                     }
@@ -159,8 +164,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 
 priv const VERSION: str = "0.1.0"
 
-/// `ekg version` and `ekg info`.
-priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+/// `ekg version`, `ekg info` and `ekg completion SHELL`.
+priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lines: Vec<str> = []
     match what {
         "version" => lines.push("ekg $VERSION")
@@ -169,6 +174,10 @@ priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
             lines.push("Settings are read from K9s's own folders, the first one that has each file:")
             for f in folders { lines.push("  $f") }
             for p in settings.load(folders, settings.plugin_folders()).problems { lines.push("Problem: $p") }
+        }
+        "completion" => {
+            let spec = cli.describe<Flags>("ekg")
+            lines.push(match shell { "zsh" => cli.complete(spec, .Zsh), "fish" => cli.complete(spec, .Fish), _ => cli.complete(spec, .Bash) })
         }
         _ => { std.sys.Stdio.eprintln("ekg: unknown command $what (try --help)"); return 2 }
     }
@@ -181,15 +190,19 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let flags = cli.parse_versioned<Flags>("ekg", VERSION, std.os.args()) catch { u => return cli.report(move u) }
         let folders = settings.folders()
-        if flags.what is .Some(what) { return tell(what, folders) }
+        if flags.what is .Some(what) { return tell(what, flags.shell ?? "", folders) }
         let config = kube.load_config(flags.kubeconfig ?? "") catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
         let context = pick(flags.context ?? "", config.current)
         if config.find(context) is .None { std.sys.Stdio.eprintln("ekg: no context named $context"); return 1 }
         config.overrides = kube.Overrides {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
+            cert_file: (flags.client_certificate ?? "").clone(), key_file: (flags.client_key ?? "").clone(), ca_file: (flags.certificate_authority ?? "").clone()
         }
         let told = settings.load(folders, settings.plugin_folders())
+        told.headless = told.headless || flags.headless
+        told.crumbsless = told.crumbsless || flags.crumbsless
+        if flags.screen_dump_dir is .Some(dir) { told.dump_dir = dir.clone() }
         let host = terminal.Host.open()
         if !host.is_tty() {
             let _ = terminal.Host.close(move host)

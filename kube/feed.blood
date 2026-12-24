@@ -81,6 +81,11 @@ pub struct Feed {
     /// Counts changes, so a view knows when to look again.
     pub revision: u64 = 0
     pub problem: str = ""
+    /// The rows are not the server's yet: from a file written at this Unix second, or, when
+    /// negative, from another list. 0 once they are.
+    pub as_of: i64 = 0
+    /// Somebody has looked for a file of rows.
+    pub recalled: bool = false
     priv version: str = ""
     /// The connection our streams belong to.
     priv generation: u64 = 0
@@ -92,7 +97,11 @@ pub struct Feed {
     /// Lists this one is put together from, and how. The rows are behind them until `settle`.
     priv parts: Vec<Feed> = []
     priv blend: Blend = .Workloads
+    priv limits: ekg.settings.Limits = ekg.settings.Limits {}
     priv unsettled: bool = false
+    /// Where the cells come from that a kind we decode does not have: the same list as tables with
+    /// whole objects. None or one.
+    priv beside: Vec<Feed> = []
     /// The rows come in an order that means something.
     pub ordered: bool = false
 }
@@ -104,6 +113,32 @@ pub fn Feed.new(kind: Kind, namespace_name: str, selector: str) -> Feed {
     Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), shape, meter: Meter.new(kind, namespace_name, selector), layout: Layout { columns } }
 }
 
+/// A feed whose rows end in a cell for each path. That costs the server and us the whole objects.
+pub fn Feed.with_paths(kind: Kind, namespace_name: str, selector: str, paths: Vec<ekg.doc.Path>) -> Feed {
+    let f = Feed.new(kind, namespace_name, selector)
+    if paths.is_empty() || f.shape is .Containers { return f }
+    if f.shape is .Table { f.layout.paths = paths.clone(); return f }
+    f.beside.push(Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { paths: paths.clone(), bare: true } })
+    f
+}
+
+/// The paths behind the last cells of its rows.
+pub fn Feed.paths(f: Feed) -> Vec<ekg.doc.Path> { for b in f.beside { return b.layout.paths.clone() }; f.layout.paths.clone() }
+
+/// How current the rows are, cells from beside included.
+pub fn Feed.standing(f: Feed) -> FeedState {
+    for b in f.beside { if f.state is .Live { return b.state } }
+    f.state
+}
+
+/// Puts the cells from beside at the end of a row, which has `count` of its own.
+priv fn join(beside: Feed, count: u64, mut r: Row) {
+    r.cells.truncate(count)
+    while r.cells.len() < count { r.cells.push("") }
+    if beside.index.get_cloned(row_key(r)) is .Some(i) { for c in beside.rows[i].cells { r.cells.push(c.clone()) } }
+    else { for _ in beside.layout.paths { r.cells.push("") } }
+}
+
 /// Rows worked out from several answers.
 pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Question) -> Feed {
     let report = Report.new(question)
@@ -111,17 +146,24 @@ pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Que
 }
 
 /// Rows put together from the lists of several kinds.
-pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, kinds: Vec<Kind>) -> Feed {
+pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, kinds: Vec<Kind>, limits: ekg.settings.Limits) -> Feed {
     let parts: Vec<Feed> = []
     for k in kinds { parts.push(Feed.new(k, if k.namespaced { namespace_name.clone() } else { "" }, "")) }
-    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: blend.columns() }, parts: move parts, blend, ordered: blend != Blend.Workloads }
+    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: blend.columns() }, parts: move parts, blend, limits, ordered: blend != Blend.Workloads }
 }
 
 /// Brings blended rows up to date. Runs once for a batch of events, since it goes through all.
 pub fn Feed.settle(mut f: Feed) {
     if !f.unsettled { return }
     f.unsettled = false
-    f.rows = f.blend.rows(f.parts)
+    if !f.beside.is_empty() {
+        let count = f.layout.columns.len()
+        for r in mut f.rows { join(f.beside[0], count, mut r) }
+        if !f.beside[0].problem.is_empty() { f.problem = f.beside[0].problem.clone() }
+        f.revision += 1
+        return
+    }
+    f.rows = f.blend.rows(f.parts, f.limits)
     f.revision += 1
     f.state = .Live
     f.problem = ""
@@ -137,6 +179,7 @@ pub fn Feed.refresh(mut f: Feed) {
     f.version = ""
     for r in mut f.report { r.refresh() }
     for p in mut f.parts { p.refresh() }
+    for b in mut f.beside { b.refresh() }
 }
 
 /// Keeps every object's whole protobuf message in its row's `raw`, for callers that read more than
@@ -193,7 +236,8 @@ priv fn request(f: Feed, params: str, suffix: str, gzip: bool) -> ekg.net.Reques
     let more = if f.selector.is_empty() { "" } else { "&${f.selector}" }
     let accept = if f.shape is .Table { TABLE } else { PROTO }
     let path = if f.shape is .Containers { Kind { plural: "pods" }.path(f.namespace_name) } else { f.kind.path(f.namespace_name) }
-    ekg.net.Request { path: "$path?$params$more", accept: "$accept$suffix", gzip }
+    let whole = if f.layout.paths.is_empty() { "" } else { "&includeObject=Object" }
+    ekg.net.Request { path: "$path?$params$whole$more", accept: "$accept$suffix", gzip }
 }
 
 priv fn start(mut f: Feed, mut l: Link) {
@@ -213,6 +257,7 @@ priv fn open_watch(mut f: Feed, mut l: Link) {
 pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.keep_up(mut l) }
     for p in mut f.parts { p.keep_up(mut l) }
+    for b in mut f.beside { b.keep_up(mut l) }
     if f.generation == l.generation || f.kind.verbs.is_empty() { return }
     f.generation = l.generation
     f.page = Fetch {}
@@ -224,6 +269,7 @@ priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
 
 priv fn put(mut f: Feed, move r: Row) {
     f.meter.fill(f.layout.columns, mut r)
+    if !f.beside.is_empty() { join(f.beside[0], f.layout.columns.len(), mut r) }
     let key = row_key(r)
     if f.index.get_cloned(key) is .Some(i) { f.rows[i] = move r } else {
         f.index.insert(move key, f.rows.len())
@@ -349,6 +395,10 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         return true
     }
     for p in mut f.parts { if p.on_event(mut l, e) { f.unsettled = true; return true } }
+    for b in mut f.beside {
+        let known = b.revision
+        if b.on_event(mut l, e) { if b.revision != known { f.unsettled = true }; return true }
+    }
     let measured = false
     if f.meter.on_event(e, mut measured) {
         if measured { for r in mut f.rows { f.meter.fill(f.layout.columns, mut r) }; f.revision += 1 }
@@ -376,6 +426,7 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         let body = f.full.take_body()
         f.rows.clear()
         f.index.clear()
+        f.as_of = 0
         f.problem = ""
         f.version = take_list(mut f, body)
         // Watching without a version would replay every object and hide that the list was bad.
@@ -395,5 +446,6 @@ pub fn Feed.stop(mut f: Feed, mut l: Link) {
     f.meter.stop(mut l)
     for r in mut f.report { r.stop(mut l) }
     for p in mut f.parts { p.stop(mut l) }
+    for b in mut f.beside { b.stop(mut l) }
     f.state = .Stale
 }

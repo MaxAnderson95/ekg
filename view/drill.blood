@@ -28,6 +28,8 @@ priv fn open_inside(mut a: App) -> Wish {
     let about = "of ${kind.singular} ${row.name}"
     if kind.plural == "cronjobs" { return open_related(mut a, "jobs", row.namespace_name, "", .OwnedBy { uid: row.uid.clone() }, about) }
     if kind.plural == "persistentvolumeclaims" { return open_related(mut a, "pods", row.namespace_name, "", .Using { claim: row.name.clone() }, "using ${row.name}") }
+    // An empty selector in a policy means every pod, where a service's means none.
+    if kind.plural == "networkpolicies" && row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, "", .Every, about) }
     if !row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, ekg.kube.by_labels(row.pods), .Every, about) }
     if kind.plural != "services" { return .Nothing }
     a.note = "${row.name} selects no pods"
@@ -64,11 +66,15 @@ priv fn open_owner(mut a: App) -> Wish {
     .Repaint
 }
 
+/// Whether the server makes the list, and so can narrow it by labels.
+priv fn has_labels(k: ekg.kube.Kind) -> bool { k.group != OWN && !k.verbs.is_empty() }
+
 /// Lets the server apply the labels in the filter, once they are typed out.
 priv fn narrow(mut a: App) {
     let top = a.pages.len() - 1
     if a.pages[top].table.typing { return }
     let labels = a.pages[top].table.labels()
+    if !has_labels(a.pages[top].kind) { if !labels.is_empty() { a.note = "only the server's own lists can be narrowed by labels" }; return }
     let wanted = ekg.kube.narrowed(a.pages[top].base, labels)
     if wanted == a.pages[top].selector { return }
     a.pages[top].selector = move wanted

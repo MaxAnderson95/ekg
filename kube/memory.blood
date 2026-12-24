@@ -1,0 +1,110 @@
+/// Rows to look at while the real ones are on their way: out of a wider list that is still warm, or
+/// from a file kept since last time. Only for built-in kinds, whose columns never change.
+namespace ekg.kube
+
+priv const FIELD: str = "\x1f"
+priv const LINE: str = "\x1e"
+/// Changes with the format or the columns, so that an old file is ignored.
+priv const FORMAT: str = "ekg rows 1"
+priv const MOST_ROWS: u64 = 20_000
+
+/// `app=web` and friends out of a selector; nothing when it asks for more than equality.
+priv fn plain_labels(selector: str) -> Option<Vec<str>> {
+    if !selector.starts_with("labelSelector=") || selector.contains("&") { return .None }
+    let text = selector[14..selector.len()].clone().replace("%3D", "=").replace("%2C", ",").replace("%2F", "/")
+    if text.contains("%") || text.contains("!") || text.contains("==") { return .None }
+    let out: Vec<str> = []
+    for t in text.split(",") { if !t.contains("=") { return .None }; out.push(t.clone()) }
+    .Some(out)
+}
+
+/// Takes the rows a warm feed already has for our question. Answers whether it could tell.
+pub fn Feed.borrow_from(mut f: Feed, wide: Feed) -> bool {
+    if !(f.shape is .Decoded) || wide.kind.plural != f.kind.plural || wide.kind.group != f.kind.group || !wide.selector.is_empty() || !wide.beside.is_empty() || wide.version.is_empty() { return false }
+    if !wide.namespace_name.is_empty() && wide.namespace_name != f.namespace_name { return false }
+    let labels: Vec<str> = []
+    let node = ""
+    if !f.selector.is_empty() {
+        if plain_labels(f.selector) is .Some(l) { labels = l } else if f.selector.starts_with("fieldSelector=spec.nodeName%3D") { node = f.selector[30..f.selector.len()].clone() } else { return false }
+    }
+    let node_at = wide.layout.columns.len()
+    let labels_at = node_at
+    for k in 0..wide.layout.columns.len() { match wide.layout.columns[k].title { "NODE" => node_at = k, "LABELS" => labels_at = k, _ => {} } }
+    if !labels.is_empty() && labels_at == wide.layout.columns.len() || !node.is_empty() && node_at == wide.layout.columns.len() { return false }
+    for r in wide.rows {
+        if !f.namespace_name.is_empty() && r.namespace_name != f.namespace_name { continue }
+        if !node.is_empty() && (node_at >= r.cells.len() || r.cells[node_at] != node) { continue }
+        if !labels.is_empty() {
+            if labels_at >= r.cells.len() { continue }
+            let own = ",${r.cells[labels_at]},"
+            let all = true
+            for l in labels { if !own.contains(",$l,") { all = false; break } }
+            if !all { continue }
+        }
+        put(mut f, r.clone())
+    }
+    f.revision += 1
+    f.as_of = -1
+    true
+}
+
+/// The name of the file for this feed's rows; empty when it keeps none.
+pub fn Feed.memory_name(f: Feed) -> str {
+    if !(f.shape is .Decoded) || !f.selector.is_empty() || !f.beside.is_empty() { return "" }
+    "${f.kind.plural}${if f.kind.group.is_empty() { "" } else { ".${f.kind.group}" }}@${f.namespace_name}"
+}
+
+/// The rows as a file, or nothing when they are not worth keeping.
+pub fn Feed.memoir(f: Feed, now: i64) -> str {
+    if f.memory_name().is_empty() || f.version.is_empty() || f.rows.len() > MOST_ROWS { return "" }
+    let out = "$FORMAT$FIELD$now$FIELD${f.layout.columns.len()}"
+    for r in f.rows {
+        let health: str = match r.health { .Good => "g", .Busy => "b", .Bad => "x", .Done => "d" }
+        out.push("$LINE${r.namespace_name}$FIELD${r.name}$FIELD${r.uid}$FIELD${r.created}$FIELD$health$FIELD${r.pods}$FIELD${std.text.join(r.claims, ",")}$FIELD${r.owner.kind}$FIELD${r.owner.api_version}$FIELD${r.owner.name}$FIELD${r.owner.uid}")
+        for c in r.cells { out.push(FIELD); out.push(c) }
+    }
+    out
+}
+
+/// Shows what a file remembers until the server answers. A file that does not fit is ignored.
+pub fn Feed.recall(mut f: Feed, text: str) {
+    if text.is_empty() || !f.rows.is_empty() || !f.version.is_empty() { return }
+    let first = true
+    for line in text.split(LINE) {
+        let parts = line.split(FIELD)
+        if first {
+            if parts.len() != 3 || parts[0] != FORMAT || parts[2] != "${f.layout.columns.len()}" { return }
+            f.as_of = std.num.parse_i64(parts[1]) ?? 0
+            first = false
+            continue
+        }
+        if parts.len() < 11 { continue }
+        let health: Health = match parts[4] { "g" => .Good, "b" => .Busy, "x" => .Bad, _ => .Done }
+        put(mut f, Row {
+            namespace_name: parts[0].clone(), name: parts[1].clone(), uid: parts[2].clone(), created: std.num.parse_i64(parts[3]) ?? 0, health, pods: parts[5].clone(), claims: if parts[6].is_empty() { [] } else { parts[6].split(",") }
+            owner: Owner { kind: parts[7].clone(), api_version: parts[8].clone(), name: parts[9].clone(), uid: parts[10].clone() }, cells: parts[11..parts.len()].to_vec() })
+    }
+    f.revision += 1
+}
+
+test "rows survive a file, and a file from another version does not" {
+    let pods = Kind { plural: "pods", namespaced: true, verbs: ["list", "watch"] }
+    let f = Feed.new(pods, "a", "")
+    let cells: Vec<str> = []
+    for c in f.columns() { cells.push(if c.title == "LABELS" { "app=web,tier=x" } else if c.title == "NODE" { "n1" } else { "-" }) }
+    put(mut f, Row { namespace_name: "a", name: "web", uid: "u", created: 5, cells, health: .Bad })
+    assert f.memoir(9).is_empty()
+    f.version = "1"
+    let text = f.memoir(9)
+    let g = Feed.new(pods, "a", "")
+    g.recall(text)
+    assert g.rows.len() == 1 && g.rows[0].name == "web" && g.rows[0].created == 5 && g.rows[0].health == Health.Bad && g.as_of == 9 && g.cell(0, "NODE") == "n1"
+    let h = Feed.new(pods, "a", "")
+    h.recall(text.replace("rows 1", "rows 0"))
+    assert h.rows.is_empty()
+    for good in [by_labels("app=web"), by_labels("tier=x,app=web"), by_field("spec.nodeName", "n1"), ""] { let n = Feed.new(pods, "a", good); assert n.borrow_from(f) && n.rows.len() == 1 }
+    for bad in [by_labels("app=we"), by_field("spec.nodeName", "n")] { let n = Feed.new(pods, "a", bad); assert n.borrow_from(f) && n.rows.is_empty() }
+    for unsure in [by_labels("app in (web)"), by_labels("!app"), by_field("status.phase", "Running")] { let n = Feed.new(pods, "a", unsure); assert !n.borrow_from(f) }
+    let elsewhere = Feed.new(pods, "", "")
+    assert !elsewhere.borrow_from(f)
+}
