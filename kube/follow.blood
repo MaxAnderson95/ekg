@@ -324,12 +324,6 @@ priv fn take_bytes(mut f: Follow, i: u64, bytes: [u8]) {
     f.sources[i].part.push_bytes(bytes[at..bytes.len()])
 }
 
-/// The message in a refusal, or its number when it has none.
-priv fn refusal(status: u16, body: [u8]) -> str {
-    let said = std.json.Cursor.new(body).str_or("message", "") catch { _ => "" }
-    if said.is_empty() { "the server answered $status" } else { said }
-}
-
 priv fn ended(mut f: Follow, i: u64, broken: bool) {
     let rest = std.mem.take(mut f.sources[i].part)
     let status = f.sources[i].status

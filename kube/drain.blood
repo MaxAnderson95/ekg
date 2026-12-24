@@ -1,0 +1,276 @@
+/// Empties a node: checks that everything on it may go, stops new pods from landing there, asks
+/// each pod to leave, and watches until the last one has gone. Unlike kubectl it looks before it
+/// cordons, so a drain that cannot work changes nothing.
+namespace ekg.kube
+
+priv const SECOND_NS: u64 = 1_000_000_000
+/// How long to leave a disruption budget alone before asking again.
+priv const ASK_AGAIN: u64 = 5 * SECOND_NS
+priv const EVICTIONS_ABREAST: u64 = 16
+
+pub struct DrainOptions {
+    /// Seconds each pod gets to shut down; `None` for its own setting.
+    pub grace: Option<u64> = .None
+    /// Gives up after this many seconds; 0 waits for as long as it takes.
+    pub timeout: u64 = 0
+    pub skip_daemonsets: bool = true
+    pub delete_empty_dirs: bool = false
+    /// Also removes pods that nothing will create again.
+    pub force: bool = false
+    /// Deletes pods outright, past any disruption budget.
+    pub no_eviction: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stay { Waiting, Asked, Leaving, Refused, Gone }
+
+priv struct Lodger {
+    pod: Target
+    stay: Stay = .Waiting
+    ask: Fetch = Fetch {}
+    again_at: u64 = 0
+    /// What the server said when it would not let the pod go.
+    said: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Checking, Cordoning, Listing, Evicting, Ended }
+
+pub struct Drain {
+    pub node: Target
+    priv options: DrainOptions
+    priv stage: Stage = .Checking
+    priv lodgers: Vec<Lodger> = []
+    priv list: Fetch = Fetch {}
+    priv cordon: Batch
+    /// Live pods of the node: whoever is no longer in it has gone.
+    priv live: Feed
+    priv seen: u64 = 0
+    priv generation: u64 = 0
+    priv deadline: u64 = 0
+    /// Why it ended early.
+    pub problem: str = ""
+    /// Goes up whenever there is something new to show.
+    pub revision: u64 = 1
+}
+
+priv fn on_node(node: Target) -> str { "fieldSelector=spec.nodeName%3D${node.name}" }
+
+pub fn Drain.start(node: Target, move options: DrainOptions) -> Drain {
+    let pods = Kind { plural: "pods", verbs: ["list", "watch"] }
+    Drain { live: Feed.new(pods, "", on_node(node)), cordon: Batch.new([cordon_request(node, true)]), node: node.clone(), options: move options }
+}
+
+pub fn Drain.is_over(d: Drain) -> bool { d.stage is .Ended }
+
+/// Whether a pod may be asked to leave, or why the whole drain has to stop.
+@derive(Eq, Show)
+priv enum Verdict { Go, Skip, Stop { why: str } }
+
+priv fn judge(pod: [u8], o: DrainOptions) -> Verdict {
+    let meta = wire.first(pod, 1)
+    let owner = ""
+    let owned = false
+    let at: u64 = 0
+    while wire.next(meta, mut at) is .Some(f) {
+        // The kubelet's own pods only look like the server's; they cannot be moved.
+        if f.num == 12 && wire.text(wire.first(f.bytes, 1)) == "kubernetes.io/config.mirror" { return .Skip }
+        if f.num == 13 && wire.number(f.bytes, 6) != 0 { owned = true; owner = wire.text(wire.first(f.bytes, 1)) }
+    }
+    if owner == "DaemonSet" { return if o.skip_daemonsets { .Skip } else { .Stop("a DaemonSet would put it straight back") } }
+    let phase = wire.text(wire.first(wire.first(pod, 3), 1))
+    if phase == "Succeeded" || phase == "Failed" { return .Go }
+    if !owned && !o.force { return .Stop("nothing would create it again") }
+    if o.delete_empty_dirs { return .Go }
+    let spec = wire.first(pod, 2)
+    at = 0
+    while wire.next(spec, mut at) is .Some(f) {
+        if f.num != 1 { continue }
+        let source = wire.first(f.bytes, 2)
+        let inside: u64 = 0
+        // An emptyDir may well be an empty message, so its presence is what counts.
+        while wire.next(source, mut inside) is .Some(v) { if v.num == 2 { return .Stop("its emptyDir data would be lost") } }
+    }
+    .Go
+}
+
+priv fn end(mut d: Drain, mut l: Link, why: str) {
+    d.live.stop(mut l)
+    d.stage = .Ended
+    d.problem = why.clone()
+    d.revision += 1
+}
+
+/// Stops asking. Pods that already agreed to leave still do.
+pub fn Drain.stop(mut d: Drain, mut l: Link) { if !d.is_over() { end(mut d, mut l, "stopped; the node stays cordoned") } }
+
+priv fn ask_list(mut d: Drain, mut l: Link) {
+    d.list = Fetch.start(mut l, ekg.net.Request { path: "/api/v1/pods?${on_node(d.node)}", accept: "application/vnd.kubernetes.protobuf", gzip: true })
+}
+
+/// Reads who is on the node. When somebody may not go, the drain ends here.
+priv fn take_pods(mut d: Drain, mut l: Link) {
+    let ok = d.list.is_ok()
+    let status = d.list.status
+    let body = d.list.take_body()
+    d.list = Fetch {}
+    if !ok { end(mut d, mut l, refusal(status, body)); return }
+    let pods = Kind { plural: "pods" }
+    let stuck: Vec<str> = []
+    d.lodgers.clear()
+    let list = unwrap_object(body)
+    let at: u64 = 0
+    while wire.next(list, mut at) is .Some(f) {
+        if f.num != 2 { continue }
+        let meta = read_meta(wire.first(f.bytes, 1))
+        let pod = Target { kind: pods.clone(), namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone() }
+        match judge(f.bytes, d.options) {
+            .Go => d.lodgers.push(Lodger { pod: move pod, stay: if meta.deleting { .Leaving } else { .Waiting } })
+            .Skip => {}
+            .Stop(why) => stuck.push("${pod.label()}: $why")
+        }
+    }
+    if !stuck.is_empty() {
+        let cordoned = if d.stage is .Listing { "the node is cordoned, but nothing was evicted" } else { "nothing was changed" }
+        end(mut d, mut l, "$cordoned. ${std.text.join(stuck, "; ")}")
+        return
+    }
+    d.stage = if d.stage is .Checking { .Cordoning } else { .Evicting }
+    d.revision += 1
+}
+
+/// Sends whatever is due. Runs before every wait.
+pub fn Drain.keep_up(mut d: Drain, mut l: Link, now: u64) {
+    if d.is_over() || l.generation == 0 { return }
+    if d.deadline == 0 && d.options.timeout > 0 { d.deadline = now + d.options.timeout * SECOND_NS }
+    if d.deadline != 0 && now > d.deadline { end(mut d, mut l, "gave up after ${d.options.timeout}s; the node stays cordoned"); return }
+    let fresh = d.generation != l.generation
+    d.generation = l.generation
+    if fresh {
+        d.list = Fetch {}
+        // Asking a pod to leave twice does no harm, so an answer lost on the way is asked for again.
+        for i in 0..d.lodgers.len() { if d.lodgers[i].stay is .Asked { d.lodgers[i].stay = .Waiting; d.lodgers[i].ask = Fetch {} } }
+    }
+    match d.stage {
+        .Checking | .Listing => { if d.list.stream == 0 { ask_list(mut d, mut l) } }
+        .Cordoning => {
+            d.cordon.keep_up(mut l)
+            if d.cordon.is_done() { after_cordon(mut d, mut l) }
+        }
+        .Evicting => {
+            d.live.keep_up(mut l)
+            let busy: u64 = 0
+            for i in 0..d.lodgers.len() { if d.lodgers[i].stay is .Asked { busy += 1 } }
+            for i in 0..d.lodgers.len() {
+                if busy >= EVICTIONS_ABREAST { break }
+                if !(d.lodgers[i].stay is .Waiting) || d.lodgers[i].again_at > now { continue }
+                let r = if d.options.no_eviction { delete_request(d.lodgers[i].pod, "", d.options.grace) } else { evict_request(d.lodgers[i].pod, d.options.grace) }
+                d.lodgers[i].ask = Fetch.start(mut l, r)
+                if d.lodgers[i].ask.stream == 0 { break }
+                d.lodgers[i].stay = .Asked
+                d.revision += 1
+                busy += 1
+            }
+        }
+        .Ended => {}
+    }
+}
+
+priv fn after_cordon(mut d: Drain, mut l: Link) {
+    if d.cordon.failures() > 0 { let why = d.cordon.replies[0].problem.clone(); end(mut d, mut l, "could not cordon it: $why"); return }
+    // Pods may have landed between the first look and the cordon.
+    d.stage = .Listing
+    d.revision += 1
+    ask_list(mut d, mut l)
+}
+
+/// Ends the drain once nobody is left.
+priv fn count_out(mut d: Drain, mut l: Link) {
+    if d.live.state is .Stale && !d.live.problem.is_empty() { let why = d.live.problem.clone(); end(mut d, mut l, why); return }
+    if !(d.stage is .Evicting) || !(d.live.state is .Live) || d.live.revision == d.seen { return }
+    d.seen = d.live.revision
+    let here: Set<str> = Set.new()
+    for r in d.live.rows { let _ = here.insert(r.uid.clone()) }
+    let left: u64 = 0
+    let refused: u64 = 0
+    for i in 0..d.lodgers.len() {
+        if !(d.lodgers[i].stay is .Gone) && !here.contains(d.lodgers[i].pod.uid) { d.lodgers[i].stay = .Gone; d.revision += 1 }
+        if d.lodgers[i].stay is .Refused { refused += 1 } else if !(d.lodgers[i].stay is .Gone) { left += 1 }
+    }
+    if left == 0 { end(mut d, mut l, if refused == 0 { "" } else { "$refused pods would not go; the node stays cordoned" }) }
+}
+
+/// Takes an event if it belongs to this drain.
+pub fn Drain.on_event(mut d: Drain, mut l: Link, e: ekg.net.Event, now: u64) -> bool {
+    if d.is_over() { return false }
+    if d.list.on_event(e) { if d.list.ended { take_pods(mut d, mut l) }; return true }
+    if d.cordon.on_event(e) { if d.cordon.is_done() { after_cordon(mut d, mut l) }; return true }
+    if d.live.on_event(mut l, e) { count_out(mut d, mut l); return true }
+    for i in 0..d.lodgers.len() {
+        if !d.lodgers[i].ask.on_event(e) { continue }
+        if !d.lodgers[i].ask.ended { return true }
+        let status = d.lodgers[i].ask.status
+        let ok = d.lodgers[i].ask.is_ok()
+        let body = d.lodgers[i].ask.take_body()
+        d.lodgers[i].ask = Fetch {}
+        d.lodgers[i].said = if ok { "" } else { refusal(status, body) }
+        d.lodgers[i].stay = if ok || status == 404 { .Leaving } else if status == 429 || status == 0 || status >= 500 { .Waiting } else { .Refused }
+        if d.lodgers[i].stay is .Waiting { d.lodgers[i].again_at = now + ASK_AGAIN }
+        d.revision += 1
+        // Everyone may already be out by the time the last answer comes.
+        d.seen = 0
+        count_out(mut d, mut l)
+        return true
+    }
+    false
+}
+
+/// One line on how far it is.
+pub fn Drain.progress(d: Drain) -> str {
+    match d.stage {
+        .Checking => "looking at what runs on ${d.node.name}"
+        .Cordoning => "cordoning ${d.node.name}"
+        .Listing => "listing the pods on ${d.node.name}"
+        .Evicting | .Ended => {
+            let gone: u64 = 0
+            for p in d.lodgers { if p.stay is .Gone { gone += 1 } }
+            if d.stage is .Ended && !d.problem.is_empty() { "drain of ${d.node.name}: ${d.problem}" }
+            else if d.stage is .Ended { "drained ${d.node.name}, $gone pods left" }
+            else { "draining ${d.node.name}: $gone of ${d.lodgers.len()} pods gone" }
+        }
+    }
+}
+
+/// A line for each pod still there, those that are stuck first.
+pub fn Drain.report(d: Drain) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.lodgers { if !p.said.is_empty() && !(p.stay is .Gone) { out.push("${p.pod.label()}: ${p.said}") } }
+    for p in d.lodgers {
+        if !p.said.is_empty() { continue }
+        match p.stay {
+            .Waiting | .Asked => out.push("${p.pod.label()}: asking")
+            .Leaving => out.push("${p.pod.label()}: shutting down")
+            .Gone | .Refused => {}
+        }
+    }
+    out
+}
+
+test "a drain skips what cannot move and stops for what would be lost" {
+    let o = DrainOptions {}
+    // metadata.ownerReferences { kind: DaemonSet, controller: true }
+    let daemon: [u8] = b"\x0a\x0f\x6a\x0d\x0a\x09DaemonSet\x30\x01"
+    assert judge(daemon, o) is .Skip
+    assert judge(daemon, DrainOptions { skip_daemonsets: false }) is .Stop(_)
+    // The same for a ReplicaSet, then with spec.volumes { name: "v", emptyDir: {} }.
+    let owned: [u8] = b"\x0a\x10\x6a\x0e\x0a\x0aReplicaSet\x30\x01"
+    assert judge(owned, o) is .Go
+    let scratch: [u8] = b"\x0a\x10\x6a\x0e\x0a\x0aReplicaSet\x30\x01\x12\x09\x0a\x07\x0a\x01v\x12\x02\x12\x00"
+    assert judge(scratch, o) is .Stop(why) && why.contains("emptyDir")
+    assert judge(scratch, DrainOptions { delete_empty_dirs: true }) is .Go
+    // A bare pod, running and then finished.
+    let bare: [u8] = b"\x0a\x03\x0a\x01p\x1a\x09\x0a\x07Running"
+    assert judge(bare, o) is .Stop(_) && judge(bare, DrainOptions { force: true }) is .Go
+    let finished: [u8] = b"\x0a\x03\x0a\x01p\x1a\x0b\x0a\x09Succeeded"
+    assert judge(finished, o) is .Go
+}

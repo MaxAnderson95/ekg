@@ -1,0 +1,80 @@
+/// Several one-off requests asked together, and what the server said to each. A change is never
+/// sent twice: when the connection drops first, its reply says that nobody knows.
+namespace ekg.kube
+
+/// Requests in flight at once, so deleting a thousand pods leaves room for everything else.
+priv const ABREAST: u64 = 16
+
+pub struct Reply {
+    pub ok: bool = false
+    pub status: u16 = 0
+    pub body: Vec<u8> = []
+    /// Why it did not work, in the server's own words when it gave any.
+    pub problem: str = ""
+}
+
+pub struct Batch {
+    priv asks: Vec<ekg.net.Request>
+    priv fetches: Vec<Fetch> = []
+    pub replies: Vec<Reply> = []
+    pub done: u64 = 0
+    priv generation: u64 = 0
+}
+
+pub fn Batch.new(move asks: Vec<ekg.net.Request>) -> Batch { Batch { asks: move asks } }
+
+pub fn Batch.len(b: Batch) -> u64 { b.asks.len() }
+pub fn Batch.is_done(b: Batch) -> bool { b.done == b.asks.len() }
+pub fn Batch.failures(b: Batch) -> u64 { let n: u64 = 0; for r in b.replies { if !r.problem.is_empty() { n += 1 } }; n }
+
+/// The message in the `Status` object that comes with every refusal.
+pub fn refusal(status: u16, body: [u8]) -> str {
+    let said = try { std.json.Cursor.new(body).str_or("message", "")? } catch { _ => "" }
+    if !said.is_empty() { said } else if status == 0 { "the server dropped the request" } else { "the server answered $status" }
+}
+
+/// Sends what there is room for. Runs before every wait.
+pub fn Batch.keep_up(mut b: Batch, mut l: Link) {
+    if b.is_done() { return }
+    if b.generation != l.generation {
+        // Whatever was in flight went down with the old connection.
+        for i in 0..b.fetches.len() {
+            if b.fetches[i].stream != 0 { settle(mut b, i, Reply { problem: "the connection dropped before the server answered, so check whether it happened" }) }
+        }
+        b.generation = l.generation
+    }
+    while b.fetches.len() < b.asks.len() && b.fetches.len() - b.done < ABREAST {
+        let i = b.fetches.len()
+        b.fetches.push(Fetch.start(mut l, b.asks[i]))
+        b.replies.push(Reply {})
+        if b.fetches[i].stream == 0 { settle(mut b, i, Reply { problem: "not connected, so nothing was sent" }) }
+    }
+}
+
+priv fn settle(mut b: Batch, i: u64, move r: Reply) {
+    b.replies[i] = move r
+    b.fetches[i] = Fetch.none()
+    b.done += 1
+}
+
+/// Takes an event if it belongs to one of the requests.
+pub fn Batch.on_event(mut b: Batch, e: ekg.net.Event) -> bool {
+    for i in 0..b.fetches.len() {
+        if !b.fetches[i].on_event(e) { continue }
+        if b.fetches[i].ended {
+            let ok = b.fetches[i].is_ok()
+            let status = b.fetches[i].status
+            let body = b.fetches[i].take_body()
+            let problem = if ok { "" } else { refusal(status, body) }
+            settle(mut b, i, Reply { ok, status, body: move body, problem })
+        }
+        return true
+    }
+    false
+}
+
+test "a refusal is told in the server's words when it has any" {
+    let raw: [u8] = b"{\"kind\":\"Status\",\"message\":\"pods \\\"a\\\" not found\"}"
+    assert refusal(404, raw) == "pods \"a\" not found"
+    assert refusal(502, b"<html>") == "the server answered 502"
+}

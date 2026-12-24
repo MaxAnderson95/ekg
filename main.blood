@@ -13,11 +13,45 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.clone()
     app.enter_context(namespace_name, first, place.favorites, mine.colors(skin))
+    app.actions.read_only = !flags.write && (flags.readonly || (place.read_only ?? settings.read_only))
+}
+
+/// Does what the app wants from kubectl. A session gets the terminal; the connection is kept
+/// alive meanwhile, and the screen starts afresh after it. Answers whether to paint again.
+priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host: terminal.Host, mut screen: terminal.Screen, mut link: kube.Link, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
+    std.sys.Process, std.sys.ProcSys, std.sys.Stdio
+} {
+    let died: Vec<str> = []
+    let changed = children.listen(mut died)
+    match app.errand() {
+        .Nothing => {}
+        .Open(tunnel) => { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000); changed = true }
+        .Close(ids) => { children.stop(ids); changed = true }
+        .Hand(session) => {
+            let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.from_fds(-1, -1)))
+            let context = link.context.clone()
+            let ending = children.hand(context, session) { =>
+                let events: Vec<net.Event> = []
+                let _ = link.turn(asks, answers, std.perf.now_ns(), mut events)
+                let _ = app.on_network(mut link, events)
+                app.tend(mut link, std.perf.now_ns())
+            }
+            let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.open()))
+            let size = host.size()
+            screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+            app.returned(ending)
+            return true
+        }
+    }
+    if changed { app.show_forwards(children.rows(), died) }
+    changed
 }
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
-priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) needs {
+priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
+    std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
     let app = view.App.new(config, settings)
     arrive(mut app, config, settings, flags, link.context, true)
@@ -40,6 +74,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, s
             dirty = false
         }
         app.tend(mut link, std.perf.now_ns())
+        if run_errands(mut app, mut children, mut host, mut screen, mut link, asks, answers) { dirty = true; continue }
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
         if link.waits_on() is .Some(socket) {
@@ -103,7 +138,7 @@ priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.ProcSys } {
         std.sys.Process.ignore_sigpipe()
         let flags = cli.parse_versioned<Flags>("ekg", VERSION, std.os.args()) catch { u => return cli.report(move u) }
         let folders = settings.folders()
@@ -127,7 +162,9 @@ pub fn main() -> u8 {
         let link = kube.Link.new(config, context)
         scope {
             let helper: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
-            run(mut host, mut link, config, told, flags, asks, answers)
+            let children = kubectl.Children.new(config)
+            run(mut host, mut link, config, told, flags, asks, answers, mut children)
+            kubectl.Children.close(move children)
             let _ = terminal.Host.close(move host)
             kube.Link.close(move link)
             // A credential plugin may still be running; leaving must not wait for it.

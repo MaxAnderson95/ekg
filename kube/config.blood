@@ -38,6 +38,8 @@ priv struct User {
 pub struct Config {
     pub contexts: Vec<Context> = []
     pub current: str = ""
+    /// The files this was read from, joined the way `$KUBECONFIG` is.
+    priv source: str = ""
     priv clusters: Map<str, Cluster> = Map.new()
     priv users: Map<str, User> = Map.new()
     /// Our environment as `NAME=value`, for credential plugins, which run off the main thread.
@@ -143,13 +145,20 @@ pub fn Config.namespace_of(c: Config, name: str) -> str {
     c.contexts[i].namespace_name.clone()
 }
 
+/// The environment for a kubectl that has to see the same contexts we do.
+pub fn Config.child_env(c: Config) -> Vec<str> {
+    let out: Vec<str> = ["KUBECONFIG=${c.source}"]
+    for e in c.env { if !e.starts_with("KUBECONFIG=") { out.push(e.clone()) } }
+    out
+}
+
 /// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
 /// wins, as in kubectl.
 pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? ""
     let listed = if file.is_empty() { std.sys.Env.var("KUBECONFIG") ?? "" } else { file.clone() }
     let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
-    let c = Config {}
+    let c = Config { source: std.text.join(files, ":") }
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() ?? ""
         let value = entry.value.to_str() ?? ""
