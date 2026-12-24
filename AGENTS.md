@@ -43,7 +43,7 @@ the guide and its internals are not.
 `blood check`, `blood test`, then `blood build -o /tmp/opencode/ekg-NAME` and
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
 seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
-times launch and keypresses, `dev/first_paint.py` the first rows, and `dev/proxy.py` puts a slow link or a CONNECT
+times launch and keypresses, `dev/first_paint.py` the first rows, `dev/switch.py` going to another kind, and `dev/proxy.py` puts a slow link or a CONNECT
 proxy in between. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
 
 The test cluster is `KUBECONFIG=/tmp/opencode/kind/kubeconfig` (kind, two nodes, about 5,000 pods). It is

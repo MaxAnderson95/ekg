@@ -16,7 +16,19 @@ A Kubernetes terminal UI for people who know [K9s](https://k9scli.io) and wish i
 
 ## How fast
 
-BENCH
+Measured on December 24, 2026 against K9s v0.60.0, on a Xeon Gold 6126 running Linux and a [kind](https://kind.sigs.k8s.io) cluster with about 4,900 pods, showing all of them. Medians of five runs; "far away" adds 120 ms to every round trip.
+
+| | ekg | K9s |
+|---|---|---|
+| Launch to the first rows | 44 ms | 2,780 ms |
+| The same, far away | 287 ms | 4,361 ms |
+| Launch again, to the rows of last time | 17 ms | 2,780 ms |
+| `:svc` and Enter, to its rows | 1 ms | 315 ms |
+| The same, far away | 36 ms | 436 ms |
+| Pressing `j`, to the screen changing | 0.5 ms | 6.8 ms |
+| Memory | 21 MiB | 425 MiB |
+
+Switching is that quick because ekg asks for a kind's list as soon as you have typed its name, before you press Enter (here, 60 ms a letter). It keeps the lists you visited live, borrows rows it already has when you go into something, and fetches the object under a resting cursor so that its YAML is there when you ask. The scripts are in `dev/`: `first_paint.py`, `switch.py` and `latency.py`.
 
 ## Requirements
 
