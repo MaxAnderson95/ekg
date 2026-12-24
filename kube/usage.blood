@@ -10,6 +10,9 @@ priv const RETRY: u64 = 60 * SECOND
 @derive(Copy, Eq)
 pub enum Gauge { None, Cpu, CpuOfRequest, CpuOfLimit, Memory, MemoryOfRequest, MemoryOfLimit }
 
+/// How bad it is to be this full, in percent.
+pub fn strain(percent: f64, limit: ekg.settings.Limit) -> Health { if percent >= limit.critical { .Bad } else if percent >= limit.warn { .Busy } else { .Good } }
+
 /// Cores and bytes.
 @derive(Copy)
 priv struct Reading { cpu: f64 = 0.0, memory: f64 = 0.0 }

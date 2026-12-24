@@ -29,6 +29,8 @@ pub struct Table {
     priv skip: u64 = 0
     /// The wide view did not fit.
     priv cut_off: bool = false
+    /// No row says when it was made.
+    priv ageless: bool = false
     /// When the table was last painted.
     priv now: i64 = 0
     /// Row numbers in display order.
@@ -78,7 +80,7 @@ priv fn sort_step(mut t: Table, right: bool) {
 priv fn Table.is_shown(t: Table, k: u64) -> bool {
     if k == 0 { return t.show_namespace }
     if k == 1 { return t.wide || (for c in t.columns { if c.flex { break false } } else { true }) }
-    if k == t.columns.len() + 2 { return true }
+    if k == t.columns.len() + 2 { return !t.ageless }
     !t.columns[k - 2].hidden && (t.wide || !t.columns[k - 2].wide)
 }
 
@@ -121,19 +123,19 @@ priv fn follow(mut t: Table) {
     if n <= t.page { t.scroll = 0 } else if t.scroll > n - t.page { t.scroll = n - t.page }
 }
 
-/// Writes what the filter looks at: every cell with a space between, but no ages. Answers where the
+/// Writes what the filter looks at: every cell on a line of its own, but no ages. Answers where the
 /// name ends, and notes where each cell starts.
 priv fn write_line(mut out: str, mut starts: Vec<u64>, r: ekg.kube.Row) -> u64 {
     out.clear()
     starts.clear()
     starts.push(0)
     out.push(r.namespace_name)
-    out.push(" ")
+    out.push("\n")
     starts.push(out.len())
     out.push(r.name)
     let head = out.len()
     for c in r.cells {
-        out.push(" ")
+        out.push("\n")
         starts.push(out.len())
         if !c.starts_with("@") { out.push(c) }
     }
@@ -200,6 +202,7 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
     t.sieve.read(t.filter)
     t.order.clear()
     t.total = 0
+    t.ageless = !rows.is_empty() && (for r in rows { if r.created != 0 { break false } } else { true })
     let line = ""
     let starts: Vec<u64> = []
     for i in 0..rows.len() {
@@ -354,13 +357,10 @@ pub struct Frame {
     pub problem: str
     pub now: i64
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
+    pub limits: ekg.settings.Limits = ekg.settings.Limits {}
 }
 
 priv const GAP: u64 = 2
-
-/// How full something may get before it is coloured, in percent, as in K9s.
-priv const WARM_AT: f64 = 70.0
-priv const HOT_AT: f64 = 90.0
 
 /// A cell whose text is the time since a moment, or a number of seconds, reads as an age.
 priv fn readable(s: str, sense: ekg.kube.Sense, now: i64) -> str {
@@ -503,7 +503,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
             let w = widths[k]
             if w == 0 || at >= g.cols { continue }
             let s = cells[i][k].clone()
-            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
+            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.columns[k - 2], s, f.limits, p) }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
             if k == 1 && !r.branch.is_empty() && r.branch.str_width() < w {
@@ -532,10 +532,10 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     }
 }
 
-priv fn heat(sense: ekg.kube.Sense, s: str, p: Palette) -> terminal.Color {
-    if sense != ekg.kube.Sense.Percent { return p.text }
-    let n = worth(sense, s, 0) ?? 0.0
-    if n >= HOT_AT { p.bad } else if n >= WARM_AT { p.busy } else { p.text }
+priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {
+    if c.sense != ekg.kube.Sense.Percent { return p.text }
+    let limit = match c.gauge { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
+    match ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit) { .Bad => p.bad, .Busy => p.busy, _ => p.text }
 }
 
 test "age reads like kubectl's" {

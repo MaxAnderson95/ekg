@@ -92,6 +92,7 @@ pub struct Feed {
     /// Lists this one is put together from, and how. The rows are behind them until `settle`.
     priv parts: Vec<Feed> = []
     priv blend: Blend = .Workloads
+    priv limits: ekg.settings.Limits = ekg.settings.Limits {}
     priv unsettled: bool = false
     /// The rows come in an order that means something.
     pub ordered: bool = false
@@ -111,17 +112,17 @@ pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Que
 }
 
 /// Rows put together from the lists of several kinds.
-pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, kinds: Vec<Kind>) -> Feed {
+pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, kinds: Vec<Kind>, limits: ekg.settings.Limits) -> Feed {
     let parts: Vec<Feed> = []
     for k in kinds { parts.push(Feed.new(k, if k.namespaced { namespace_name.clone() } else { "" }, "")) }
-    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: blend.columns() }, parts: move parts, blend, ordered: blend != Blend.Workloads }
+    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: blend.columns() }, parts: move parts, blend, limits, ordered: blend != Blend.Workloads }
 }
 
 /// Brings blended rows up to date. Runs once for a batch of events, since it goes through all.
 pub fn Feed.settle(mut f: Feed) {
     if !f.unsettled { return }
     f.unsettled = false
-    f.rows = f.blend.rows(f.parts)
+    f.rows = f.blend.rows(f.parts, f.limits)
     f.revision += 1
     f.state = .Live
     f.problem = ""

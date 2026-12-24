@@ -82,9 +82,9 @@ pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: 
     let table = Table.new(title)
     table.show_namespace = kind.namespaced && place.is_empty()
     table.filter = filter.clone()
-    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), base: selector.clone() })
+    let narrower = if has_labels(kind) { ekg.kube.narrowed(selector, table.labels()) } else { selector.clone() }
+    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: narrower, base: selector.clone() })
     a.use_feed()
-    narrow(mut a)
 }
 
 /// Makes the top page's feed exist and marks it as the latest used.
@@ -108,7 +108,7 @@ pub fn App.use_feed(mut a: App) {
 }
 
 /// What the program around the app has to do.
-pub enum Wish { Nothing, Repaint, Quit, Context { name: str }, Copy { text: str }, Save { name: str, text: str }, Folder { path: str }, File { path: str } }
+pub enum Wish { Nothing, Repaint, Quit, Context { name: str, line: str }, Copy { text: str }, Save { name: str, text: str }, Folder { path: str }, File { path: str } }
 
 /// Asks for whatever the pages need and nobody has asked for yet. Runs before every wait, so a
 /// new page's request leaves at once.
@@ -257,10 +257,12 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     let pods = a.catalog.find("pods") ?? context_kind()
     a.open(pods, namespace_name, "", "")
     if view.is_empty() || view == "pods" || view == "v1/pods" { return }
-    // The pods page stays underneath until the view's kind is known, then gives way to it.
-    a.pages.clear()
-    a.open(pods, namespace_name, "", "")
     let _ = a.run(view)
+    // The pods page stays only while the view's kind is not known yet.
+    if a.pages.len() > 1 {
+        let _ = try a.pages.remove(0)
+        if a.feeds.len() > 1 { let _ = try a.feeds.remove(0) }
+    }
 }
 
 /// Runs what the user typed or pressed a hotkey for, and remembers it for `[`, `]` and `-`.
@@ -280,26 +282,21 @@ priv fn App.revisit(mut a: App, code: u32) -> Wish {
     a.run(line)
 }
 
-/// Runs a command line: `kind [namespace] [/filter]`, `ns name`, or one of our own words.
+/// Runs a command line: a kind narrowed in any of the ways `Order` knows, `ns name`, or one of our
+/// own words.
 pub fn App.run(mut a: App, line: str) -> Wish {
-    let filter = ""
-    let words: Vec<str> = []
-    for w in line.split(" ") {
-        if w.is_empty() { continue }
-        if !filter.is_empty() { filter.push(" "); filter.push(w) }
-        else if w.starts_with("/") { filter = w[1..w.len()].clone() }
-        else { words.push(w.clone()) }
-    }
-    if words.is_empty() { return .Repaint }
-    let head = std.text.ascii_lower_str(words[0])
+    let o = read_order(line)
+    if o.words.is_empty() { return .Repaint }
+    let head = std.text.ascii_lower_str(o.words[0])
+    let own = own_word(head)
+    if !o.context.is_empty() && o.context != a.context { return go_to_context(mut a, o.context, if own == "contexts" { "" } else { line }) }
     if a.settings.aliases.get_cloned(head) is .Some(meaning) && meaning != head {
         // An alias may be a whole command line; what was typed after it still applies.
         let rest = line.trim()
-        return a.run("$meaning${rest[words[0].len()..rest.len()]}")
+        return a.run("$meaning${rest[head.len()..rest.len()]}")
     }
-    let arg = if words.len() > 1 { words[1].clone() } else { "" }
-    let own = own_word(head)
-    if !own.is_empty() { return run_own(mut a, own, words[1..words.len()].to_vec(), filter, line) }
+    if !own.is_empty() { return run_own(mut a, own, o.words[1..o.words.len()].to_vec(), o.filter, line) }
+    let arg = place_in(o)
     if (head == "ns" || head == "namespace" || head == "namespaces") && !arg.is_empty() {
         a.go_to_namespace(arg)
         return .Repaint
@@ -311,7 +308,15 @@ pub fn App.run(mut a: App, line: str) -> Wish {
     }
     if !arg.is_empty() { a.namespace_name = if arg == "all" { "" } else { arg.clone() } }
     let place = a.namespace_name.clone()
-    a.open(kind, place, "", filter)
+    a.open(kind, place, if o.labels.is_empty() { "" } else { ekg.kube.by_labels(o.labels) }, o.filter)
+    if !o.labels.is_empty() { let top = a.pages.len() - 1; a.pages[top].table.title.push(" with ${o.labels}") }
+    .Repaint
+}
+
+/// Leaves for another cluster, to run `line` there.
+priv fn go_to_context(mut a: App, name: str, line: str) -> Wish {
+    for c in a.contexts { if c.name == name { return .Context { name: name.clone(), line: line.clone() } } }
+    a.note = "no context named $name"
     .Repaint
 }
 
@@ -344,7 +349,7 @@ priv fn App.enter(mut a: App) -> Wish {
     if enter_own(mut a, kind, row, a.feeds[i].cell(r, "ROLE")) is .Some(w) { return w }
     match kind.plural {
         "pods" => { let place = a.feeds[i].rows[r].namespace_name.clone(); a.open_containers(place, name) }
-        "contexts" => return .Context { name }
+        "contexts" => return .Context { name, line: "" }
         "namespaces" => { a.namespace_name = name.clone(); let pods = a.catalog.find("pods") ?? kind; a.open(pods, name, "", "") }
         "nodes" => { let pods = a.catalog.find("pods") ?? kind; a.open(pods, "", ekg.kube.by_field("spec.nodeName", name), "") }
         "customresourcedefinitions" => {
@@ -602,11 +607,11 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     let _ = a.refresh()
     let said = if trouble.is_empty() { a.note.clone() } else { trouble.clone() }
     if !a.pages[top].reader.is_empty() {
-        a.pages[top].reader[0].paint(mut g, Frame { context: context.clone(), state: .Live, problem: said, now, colors: a.colors })
+        a.pages[top].reader[0].paint(mut g, Frame { context: context.clone(), state: .Live, problem: said, now, colors: a.colors, limits: a.settings.limits })
     } else {
         let .Some(i) = find_feed(a, a.pages[top]) else { return }
         let problem = if said.is_empty() { a.feeds[i].problem.clone() } else { said }
-        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now, colors: a.colors })
+        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now, colors: a.colors, limits: a.settings.limits })
     }
     a.actions.now = now
     a.actions.paint(mut g)

@@ -1,0 +1,79 @@
+/// What a command line asks for, read as K9s reads it: a kind or a word of ours, then in any order
+/// a namespace, `/filter`, `-f letters`, labels (`app=web`, `-l app=web`, or quoted when they hold
+/// spaces) and `@context`.
+namespace ekg.view
+
+priv struct Order {
+    /// The command, and whatever follows it that is none of the below.
+    words: Vec<str> = []
+    /// As it is typed after `/` on a table.
+    filter: str = ""
+    labels: str = ""
+    context: str = ""
+}
+
+/// The parts of a line, with what single quotes hold kept in one piece.
+priv fn parts_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = line.find(" '") catch { _ => return line.split(" ") }
+    let rest: view str = line[from + 2..line.len()]
+    let len = rest.find("'") catch { _ => return line.split(" ") }
+    for w in line[0..from].clone().split(" ") { out.push(w.clone()) }
+    out.push(rest[0..len].clone())
+    for w in rest[len + 1..rest.len()].clone().split(" ") { out.push(w.clone()) }
+    out
+}
+
+priv fn read_order(line: str) -> Order {
+    let o = Order {}
+    let parts = parts_of(line.trim())
+    let own = own_word(std.text.ascii_lower_str(parts[0]))
+    if own == "dir" {
+        // A path may hold anything that means something elsewhere.
+        o.words.push(own)
+        for i in 1..parts.len() { if !parts[i].is_empty() { o.words.push(parts[i].clone()) } }
+        return o
+    }
+    let wanted = ""
+    for w in parts {
+        if w.is_empty() { continue }
+        if wanted == "-f" { o.filter = "-f $w"; wanted = ""; continue }
+        if w == "-f" || w == "-l" { wanted = w.clone(); continue }
+        wanted = ""
+        if o.words.is_empty() { o.words.push(w.clone()) }
+        else if w.starts_with("-f") { o.filter = "-f ${w[2..w.len()]}" }
+        else if w.starts_with("/") { o.filter = w[1..w.len()].clone() }
+        else if w.starts_with("@") { o.context = w[1..w.len()].clone() }
+        else if w.contains("=") || w.contains(" ") { o.labels = if w.starts_with("-l") { w[2..w.len()].clone() } else { w.clone() } }
+        else { o.words.push(w.clone()) }
+    }
+    // Labels alone read like something typed after `/`, so that Esc takes them off again.
+    if o.filter.is_empty() && !o.labels.is_empty() { o.filter = "-l ${o.labels}"; o.labels = "" }
+    o
+}
+
+/// The namespace asked for: the last word, so that one typed after an alias beats the alias's own.
+priv fn place_in(o: Order) -> str { if o.words.len() > 1 { std.text.ascii_lower_str(o.words[o.words.len() - 1]) } else { "" } }
+
+test "command lines read like K9s's" {
+    let k: Vec<(str, str, str, str, str)> = [
+        ("pods", "", "", "", "")
+        ("pods web", "web", "", "", "")
+        ("pods -n Web", "web", "", "", "")
+        ("po /api web", "web", "api", "", "")
+        ("pods /api web=x @prod", "", "api", "web=x", "prod")
+        ("pods app=web", "", "-l app=web", "", "")
+        ("pods -l app=web kube-system", "kube-system", "-l app=web", "", "")
+        ("pods -lapp!=web", "", "-l app!=web", "", "")
+        ("pods 'app in (a, b)' web", "web", "-l app in (a, b)", "", "")
+        ("pods -l 'app in (a, b)' /x", "", "x", "app in (a, b)", "")
+        ("pods -f shp @admin@prod", "", "-f shp", "", "admin@prod")
+        ("pods -fshp web", "web", "-f shp", "", "")
+        ("ctx admin@prod", "admin@prod", "", "", "")
+        ("dir /tmp/a=b", "/tmp/a=b", "", "", "")
+    ]
+    for (line, place, filter, labels, context) in k {
+        let o = read_order(line)
+        assert place_in(o) == place && o.filter == filter && o.labels == labels && o.context == context
+    }
+}

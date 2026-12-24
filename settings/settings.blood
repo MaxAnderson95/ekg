@@ -36,6 +36,13 @@ pub struct Colors {
     pub bad: i32 = 0xFB8585
 }
 
+/// From how many percent on usage is worth a look, and from how many it is bad.
+@derive(Copy)
+pub struct Limit { pub warn: f64 = 70.0, pub critical: f64 = 90.0 }
+
+@derive(Copy)
+pub struct Limits { pub cpu: Limit = Limit {}, pub memory: Limit = Limit {} }
+
 pub struct Settings {
     pub dirs: Vec<str> = []
     pub read_only: bool = false
@@ -49,11 +56,7 @@ pub struct Settings {
     pub log_time: bool = false
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
-    /// Percent: warn and critical, for CPU and for memory.
-    pub cpu_warn: u64 = 70
-    pub cpu_critical: u64 = 90
-    pub memory_warn: u64 = 70
-    pub memory_critical: u64 = 90
+    pub limits: Limits = Limits {}
     /// Typed word to `group/version/plural`, `version/plural`, or another command line.
     pub aliases: Map<str, str> = Map.new()
     pub hotkeys: Vec<Hotkey> = []
@@ -117,10 +120,7 @@ pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
         s.shell_namespace = ekg.doc.text(d, shell, "namespace", s.shell_namespace)
         let cpu = ekg.doc.child(d, limits, "cpu")
         let memory = ekg.doc.child(d, limits, "memory")
-        s.cpu_warn = ekg.doc.number(d, cpu, "warn", s.cpu_warn.to_i64()).to_u64()
-        s.cpu_critical = ekg.doc.number(d, cpu, "critical", s.cpu_critical.to_i64()).to_u64()
-        s.memory_warn = ekg.doc.number(d, memory, "warn", s.memory_warn.to_i64()).to_u64()
-        s.memory_critical = ekg.doc.number(d, memory, "critical", s.memory_critical.to_i64()).to_u64()
+        s.limits = Limits { cpu: read_limit(d, cpu), memory: read_limit(d, memory) }
     }
     for d in documents(mut s, "aliases.yaml") {
         for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "aliases")) { s.aliases.insert(e.0.clone(), ekg.doc.scalar(d, e.1)) }
@@ -135,6 +135,14 @@ pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
         for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "plugins")) { s.plugins.push(read_plugin(d, e.0, e.1)) }
     }
     s
+}
+
+/// As in K9s, a number that is no percentage gives way to the usual one.
+priv fn read_limit(d: yaml.Doc, at: Option<yaml.NodeId>) -> Limit {
+    let usual = Limit {}
+    let warn = ekg.doc.number(d, at, "warn", 0)
+    let critical = ekg.doc.number(d, at, "critical", 0)
+    Limit { warn: if warn > 0 && warn <= 100 { warn.to_f64() } else { usual.warn }, critical: if critical > 0 && critical <= 100 { critical.to_f64() } else { usual.critical } }
 }
 
 priv fn read_plugin(d: yaml.Doc, name: str, node: yaml.NodeId) -> Plugin {
@@ -228,7 +236,7 @@ priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError }
 
 test "reads K9s's own files, anchors included" {
     provide { std.sys.MemFs() } {
-        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}}\n")?
+        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}, memory: {critical: 950}}\n")?
         put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
         put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
         put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
@@ -237,7 +245,7 @@ test "reads K9s's own files, anchors included" {
         assert s.read_only
         assert s.skin == "v"
         assert s.log_tail == 250
-        assert s.cpu_warn == 60 && s.memory_warn == 70
+        assert s.limits.cpu.warn == 60.0 && s.limits.cpu.critical == 95.0 && s.limits.memory.warn == 70.0 && s.limits.memory.critical == 90.0
         assert (s.aliases.get_cloned("sec") ?? "") == "v1/secrets"
         let c = s.colors(s.skin)
         assert c.ground == 0x102030 && c.text == 0xFFFFFF && s.problems.is_empty()
