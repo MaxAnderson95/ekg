@@ -1,0 +1,96 @@
+/// Enter where the user's `jumps.yaml` has it lead to objects of another kind. The rules are
+/// templates over the object, which is fetched only when they ask for more than its name.
+namespace ekg.view
+
+/// A jump that waits for its object.
+priv struct Leap { jump: ekg.settings.Jump, about: Subject, fetch: ekg.kube.Fetch = ekg.kube.Fetch.none(), generation: u64 = 0 }
+
+/// What a field selector asks of one field.
+priv struct Demand { field: str, value: str, same: bool }
+
+priv fn read_demands(fields: str) -> Vec<Demand> {
+    let out: Vec<Demand> = []
+    for part in fields.split(",") {
+        for how in ["!=", "==", "="] {
+            let cut = part.find(how) catch { _ => continue }
+            out.push(Demand { field: part[0..cut].trim().clone(), value: part[cut + how.len()..part.len()].trim().clone(), same: how != "!=" })
+            break
+        }
+    }
+    out
+}
+
+/// Whether the server can select objects of this kind by a field.
+priv fn is_selectable(k: ekg.kube.Kind, field: str) -> bool {
+    if field == "metadata.name" || field == "metadata.namespace" { return true }
+    if k.whole() != "v1/pods" { return false }
+    for f in ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName", "spec.serviceAccountName", "status.phase", "status.podIP"] { if f == field { return true } }
+    false
+}
+
+/// The kind a rule names, in another version when the server prefers one.
+priv fn kind_named(a: App, whole: str) -> Option<ekg.kube.Kind> {
+    if a.catalog.find(whole) is .Some(k) { return .Some(k) }
+    let parts = whole.split("/")
+    if parts.len() == 3 { a.catalog.find("${parts[2]}.${parts[0]}") } else { .None }
+}
+
+/// Opens what a rule leads to from an object.
+priv fn land(mut a: App, j: ekg.settings.Jump, about: Subject, object: std.json.Cursor) fails { ekg.doc.BadPath } {
+    let labels = ekg.doc.fill(j.labels, object)?
+    let demands = read_demands(ekg.doc.fill(j.fields, object)?)
+    let place = if j.place.is_empty() { about.namespace_name.clone() } else if j.place == "all" { "" } else { ekg.doc.fill(j.place, object)? }
+    let .Some(kind) = kind_named(a, j.to) else { a.note = "the server has no ${j.to}"; return }
+    let asked: Vec<str> = []
+    let paths: Vec<ekg.doc.Path> = []
+    let ours: Vec<Demand> = []
+    for d in demands {
+        if is_selectable(kind, d.field) { asked.push("${d.field}${if d.same { "=" } else { "!=" }}${d.value}") }
+        else { paths.push(ekg.doc.read_path(d.field, false)?); ours.push(d.clone()) }
+    }
+    let fields = if asked.is_empty() { "" } else { "fieldSelector=${ekg.kube.escape(std.text.join(asked, ","))}" }
+    let p = page_of(a, kind, place, ekg.kube.narrowed(fields, labels), "", "")
+    p.table.title.push(" of ${about.title()}")
+    let cells: Vec<Wanted> = []
+    for i in 0..ours.len() { cells.push(Wanted { back: ours.len() - i, text: if ours[i].value.is_empty() { "<none>" } else { ours[i].value.clone() }, same: ours[i].same }) }
+    for path in paths { p.paths.push(path.clone()) }
+    if !cells.is_empty() { p.table.within = .Having { cells: move cells } }
+    show(mut a, move p)
+}
+
+/// Enter on an object: whether a rule of the user's takes it.
+priv fn leap_from(mut a: App, kind: ekg.kube.Kind, row: ekg.kube.Row) -> bool {
+    let .Some(j) = a.settings.jump_from(kind.whole()) else { return false }
+    let about = Subject { kind: kind.clone(), namespace_name: row.namespace_name.clone(), name: row.name.clone() }
+    let place = if row.namespace_name.is_empty() { "" } else { ",\"namespace\":\"${row.namespace_name}\"" }
+    let known: str = "{\"metadata\":{\"name\":\"${row.name}\"$place}}"
+    let raw: [u8] = known
+    try { land(mut a, j, about, std.json.Cursor.new(raw))? } catch { _ => a.leap.push(Leap { jump: j, about }) }
+    true
+}
+
+/// Asks for the object a jump waits for.
+priv fn keep_leaping(mut a: App, mut l: ekg.kube.Link) {
+    for p in mut a.leap {
+        if p.generation == l.generation { continue }
+        p.generation = l.generation
+        p.fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: p.about.path(), accept: "application/json", gzip: true })
+    }
+}
+
+/// Takes an event if it is about that object, and jumps once it is here.
+priv fn take_leap(mut a: App, e: ekg.net.Event) -> bool {
+    if a.leap.is_empty() || !a.leap[0].fetch.on_event(e) { return false }
+    if !a.leap[0].fetch.ended { return true }
+    let p = a.leap.pop() ?? return true
+    if !p.fetch.is_ok() { a.note = "cannot read ${p.about.title()}: the server answered ${p.fetch.status}"; return true }
+    let body = p.fetch.take_body()
+    try { land(mut a, p.jump, p.about, std.json.Cursor.new(body))? } catch { ekg.doc.BadPath { why } => a.note = "cannot jump from ${p.about.title()}: $why" }
+    true
+}
+
+test "field selectors" {
+    let d = read_demands("spec.planRef=a,status.x!=b, metadata.name==c")
+    assert d.len() == 3 && d[0].field == "spec.planRef" && d[0].same && d[1].value == "b" && !d[1].same && d[2].field == "metadata.name" && d[2].value == "c"
+    assert read_demands("").is_empty()
+}

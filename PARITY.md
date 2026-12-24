@@ -17,7 +17,8 @@ vulnerability scans, the charts view, and the browser for saved screens.
       --as --as-group --token --insecure-skip-tls-verify --request-timeout; `info`, `version`, `completion`
 
 ## Command bar
-- [ ] `:resource [namespace] [/filter] [-f fuzzy] [label=value] [@context]`, with completion
+- [x] `:resource [namespace] [/filter] [-f fuzzy] [label=value] [@context]`
+- [ ] Completion: kinds and our own words done; namespaces and contexts not
 - [ ] ctx, ns, alias, workload, can, dir, quit, help, portforward, xray, pulse
 - [ ] History: `-` last, `[` back, `]` forward
 
@@ -25,7 +26,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Columns as K9s for pods, nodes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs,
       services, endpoints, endpointslices, configmaps, secrets, namespaces, events, pv, pvc, storageclasses,
       serviceaccounts, roles, bindings, networkpolicies, pdb, crds, containers; server columns for the rest
-- [x] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds
+- [x] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds from config.yaml
 - [x] Sort: shift-n/a/p/s and per-kind keys, shift-left/right column select
 - [x] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
 - [x] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark
@@ -35,7 +36,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [ ] Copy name `c`, copy namespace `n`, used by `u`
 
 ## Drill-down
-- [x] Enter: workload to pods, service to pods, cronjob to jobs to pods, claim to the pods using it, node to
+- [x] Enter: workload to pods, service and network policy to pods, cronjob to jobs to pods, claim to the pods using it, node to
       pods, namespace to pods, crd to its objects; replicasets `z`, node `o`
 - [ ] Enter: pod to containers to logs, role to rules, context to pods
 
@@ -62,4 +63,5 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [ ] Last: xray, pulse
 
 ## Configuration (reads K9s's own files)
-- [ ] config.yaml, aliases, hotkeys, plugins with inputs, custom views, jumps, skins, per-context files
+- [ ] config.yaml, aliases, hotkeys, plugins with inputs, skins, per-context files
+- [x] Custom views (columns by JSONPath, not jq) and jumps

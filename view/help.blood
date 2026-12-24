@@ -59,7 +59,8 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
         "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings" => "the rules", "serviceaccounts" => "what it may do", "persistentvolumeclaims" => "pods using it"
         _ => if ekg.kube.picks_pods(k) { "its pods" } else { "" }
     }
-    if !enter.is_empty() { out.push(("Enter", enter)) }
+    if a.settings.jump_from(k.whole()) is .Some(j) { let parts = j.to.split("/"); out.push(("Enter", "its ${parts[parts.len() - 1]}")) }
+    else if !enter.is_empty() { out.push(("Enter", enter)) }
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
     if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }

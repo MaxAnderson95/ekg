@@ -52,6 +52,8 @@ pub struct App {
     /// Command lines run so far, and how many of them lie at or before where we are.
     priv past: Vec<str> = []
     priv present: u64 = 0
+    /// None, or the jump under way.
+    priv leap: Vec<Leap> = []
     /// The port-forwards as rows, whichever cluster they lead to.
     priv forwards: Vec<ekg.kube.Row> = []
 }
@@ -136,6 +138,7 @@ pub enum Wish { Nothing, Repaint, Quit, Context { name: str, line: str }, Copy {
 pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     a.catalog.keep_up(mut l)
     a.actions.keep_up(mut l)
+    keep_leaping(mut a, mut l)
     while a.feeds.len() > WARM {
         a.feeds[0].stop(mut l)
         let _ = try a.feeds.remove(0)
@@ -232,7 +235,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let i = a.feeds.len()
         let taken = false
         while i > 0 && !taken { i -= 1; taken = a.feeds[i].on_event(mut l, e) }
-        if !taken && a.actions.on_network(mut l, e) { taken = true; changed = true }
+        if !taken && (a.actions.on_network(mut l, e) || take_leap(mut a, e)) { taken = true; changed = true }
         if !taken { let _ = a.catalog.on_event(e) }
     }
     if a.catalog.revision != known && !a.waiting.is_empty() {
@@ -269,6 +272,7 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     a.actions.colors = colors
     a.catalog = ekg.kube.Catalog.new()
     a.actions.entered_context()
+    a.leap.clear()
     a.feeds.clear()
     a.pages.clear()
     a.namespace_name = namespace_name.clone()
@@ -377,6 +381,7 @@ priv fn App.enter(mut a: App) -> Wish {
         a.pages[top + 1].seen = 0
         return .Repaint
     }
+    if leap_from(mut a, kind, row) { return .Repaint }
     if enter_own(mut a, kind, row, a.feeds[i].cell(r, "ROLE")) is .Some(w) { return w }
     match kind.plural {
         "pods" => { let place = a.feeds[i].rows[r].namespace_name.clone(); a.open_containers(place, name) }
@@ -475,6 +480,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     if a.actions.is_open() { return match a.actions.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         let ctrl = (mods & terminal.MOD_CTRL) != 0
+        // Whoever presses a key has moved on.
+        a.leap.clear()
         if a.command is .Some(_) && !(ctrl && code == 'c') { return a.command_key(code, ctrl) }
         let reading = !a.pages[top].reader.is_empty()
         if reading && !a.pages[top].reader[0].is_typing() {

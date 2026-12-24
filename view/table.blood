@@ -677,3 +677,30 @@ test "marks pick rows one by one or as a range, outlive a filter, and leave with
     tap(mut t, rows, '\\', terminal.MOD_CTRL)
     assert t.targets(rows).0.len() == 1
 }
+
+test "a view orders the columns, and what it leaves out waits for the wide view" {
+    let t = Table.new("pods")
+    let columns: Vec<ekg.settings.ViewColumn> = [
+        ekg.settings.ViewColumn { title: "AGE" }, ekg.settings.ViewColumn { title: "NAMESPACE", wide: true, side: .Right }, ekg.settings.ViewColumn { title: "ZORG", path: .Some(ekg.doc.read_path(".x", false)?) }
+        ekg.settings.ViewColumn { title: "NAME" }, ekg.settings.ViewColumn { title: "NOPE" }, ekg.settings.ViewColumn { title: "QOS", narrow: true }
+    ]
+    t.view = ekg.settings.View { columns: move columns, sort: "ZORG", falling: true }
+    t.within = .Having { cells: [Wanted { back: 1, text: "yes", same: true }] }
+    t.lay_out([ekg.kube.Column { title: "STATUS" }, ekg.kube.Column { title: "QOS", wide: true }])
+    let rows: Vec<ekg.kube.Row> = []
+    for (name, zorg, mine) in [("a", "1", "yes"), ("b", "2", "yes"), ("c", "3", "no"), ("d", "", "")] { rows.push(ekg.kube.Row { name: name.clone(), uid: name.clone(), created: 5, cells: ["Up", "Best", zorg.clone(), mine.clone()] }) }
+    t.arrange(rows)
+    assert t.order == [1, 0]
+    let narrow: Vec<str> = []
+    for k in t.across() { if t.is_shown(k) { narrow.push(if k == 6 + 1 { "AGE" } else { t.cell_text(rows[1], k, 9) }) } }
+    assert narrow == ["AGE", "2", "b", "n/a", "Best"]
+    t.wide = true
+    let wide: u64 = 0
+    for k in t.across() { if t.is_shown(k) { wide += 1 } }
+    assert wide == 7 && t.is_right(0) && t.elastic() == 1
+    t.lay_out([])
+    t.view = ekg.settings.View {}
+    t.within = .Every
+    t.lay_out([ekg.kube.Column { title: "STATUS" }])
+    assert t.across() == [0, 1, 2, 3] && t.sorting() == (0, false)
+}
