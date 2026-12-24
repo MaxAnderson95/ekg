@@ -1,3 +1,45 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# ekg
+
+A Kubernetes terminal UI in Blood. It covers what K9s users do every day (`PARITY.md` is the
+checklist) and has to stay far faster than K9s. It is a reimagining, so K9s's keys and behaviour are
+the guide and its internals are not.
+
+## Map
+
+- `net/`: `tls.blood` (OpenSSL), `client.blood` (one non-blocking HTTP/2 connection; every request is a stream on it).
+- `kube/link.blood`: `Link` signs in, dials, renews and reconnects. `Link.send` never blocks or fails; it answers 0 when there is no connection.
+- `kube/fetch.blood`: `Fetch`, one answer being put together. Use it for any one-off request.
+- `kube/feed.blood`: `Feed`, a list kept live by a watch. Pods come as protobuf (`pods.blood`), everything else as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
+- `kube/catalog.blood`: what the server offers, and which kind a word means.
+- `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
+- `view/app.blood`: pages, the command line, and who gets which key.
+- `main.blood`: the event loop.
+
+## Rules
+
+- Nothing on the main thread waits: no blocking read, no DNS, no child process. Slow work goes to the helper thread the way `sign_in_desk` does it.
+- `App.tend` runs before every sleep and is the only place that starts requests for pages. A request started anywhere else waits up to a second.
+- After a reconnect (`Link.generation` changed) old streams are gone: ask again, keep what is on screen.
+- Never poll the server for something a watch can tell us.
+- Say what went wrong in the header, in words; never swallow a failure.
+- Comments explain why. No em dashes.
+
+## Checking a change
+
+`blood check`, `blood test`, then `blood build -o /tmp/opencode/ekg-NAME` and
+`dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
+seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
+times launch and keypresses.
+
+The test cluster is `KUBECONFIG=/tmp/opencode/kind/kubeconfig` (kind, two nodes, about 5,000 pods). It is
+shared: make your own namespace for anything you change or delete.
+
+## Blood traps met here
+
+- `if x is .Some(v)` binds a copy: to change it, `let y = v` and store it back. A list element changes in place, an option's payload does not.
+- `str` has `push`, not `push_str`; bytes are `let raw: [u8] = s`.
+- `Vec.pop` and `remove` fail on empty: write `try v.pop()`.
+- Siblings need full paths: `ekg.kube.Row` inside `ekg.view`.
+- A task can capture a bare `Channel`, not a struct holding one.
+- `gzip.Decoder.push_bounded` may leave input unread; feed the rest back.
+- The API server pretty-prints for curl; pass `-A ekg` to see what ekg gets.
