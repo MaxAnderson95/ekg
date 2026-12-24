@@ -22,8 +22,8 @@ pub shareable extern service Native {
     priv fn client_method() -> std.ffi.Ptr<u8> = "TLS_client_method"
     priv fn ctx_new(method: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SSL_CTX_new"
     priv fn ctx_free(ctx: std.ffi.MutPtr<u8>) = "SSL_CTX_free"
-    priv fn ctx_ctrl(ctx: std.ffi.MutPtr<u8>, cmd: i32, larg: i64, parg: std.ffi.MutPtr<u8>) -> i64 = "SSL_CTX_ctrl"
-    priv fn ctx_set_verify(ctx: std.ffi.MutPtr<u8>, mode: i32, callback: std.ffi.Ptr<u8>) = "SSL_CTX_set_verify"
+    priv fn ctx_ctrl(ctx: std.ffi.MutPtr<u8>, cmd: i32, larg: i64, parg: Option<std.ffi.MutPtr<u8>>) -> i64 = "SSL_CTX_ctrl"
+    priv fn ctx_set_verify(ctx: std.ffi.MutPtr<u8>, mode: i32, callback: Option<std.ffi.Ptr<u8>>) = "SSL_CTX_set_verify"
     priv fn ctx_default_paths(ctx: std.ffi.MutPtr<u8>) -> i32 = "SSL_CTX_set_default_verify_paths"
     priv fn ctx_store(ctx: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> = "SSL_CTX_get_cert_store"
     priv fn ctx_alpn(ctx: std.ffi.MutPtr<u8>, @ptr protos: [u8], len: u32) -> i32 = "SSL_CTX_set_alpn_protos"
@@ -32,8 +32,8 @@ pub shareable extern service Native {
     priv fn store_add(store: std.ffi.MutPtr<u8>, cert: std.ffi.MutPtr<u8>) -> i32 = "X509_STORE_add_cert"
     priv fn bio_from(@ptr bytes: [u8], len: i32) -> Option<std.ffi.MutPtr<u8>> = "BIO_new_mem_buf"
     priv fn bio_free(bio: std.ffi.MutPtr<u8>) -> i32 = "BIO_free"
-    priv fn pem_cert(bio: std.ffi.MutPtr<u8>, out: std.ffi.Ptr<u8>, callback: std.ffi.Ptr<u8>, arg: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_X509"
-    priv fn pem_key(bio: std.ffi.MutPtr<u8>, out: std.ffi.Ptr<u8>, callback: std.ffi.Ptr<u8>, arg: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_PrivateKey"
+    priv fn pem_cert(bio: std.ffi.MutPtr<u8>, out: Option<std.ffi.Ptr<u8>>, callback: Option<std.ffi.Ptr<u8>>, arg: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_X509"
+    priv fn pem_key(bio: std.ffi.MutPtr<u8>, out: Option<std.ffi.Ptr<u8>>, callback: Option<std.ffi.Ptr<u8>>, arg: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_PrivateKey"
     priv fn cert_free(cert: std.ffi.MutPtr<u8>) = "X509_free"
     priv fn key_free(key: std.ffi.MutPtr<u8>) = "EVP_PKEY_free"
     priv fn ssl_new(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SSL_new"
@@ -107,7 +107,7 @@ priv fn add_authorities(ctx: std.ffi.MutPtr<u8>, pem: str) needs { Native } fail
     defer { let _ = Native.bio_free(bio) }
     let store = Native.ctx_store(ctx)
     let count: u64 = 0
-    let none = std.ffi.Ptr.null<u8>()
+    let none: Option<std.ffi.Ptr<u8>> = .None
     while Native.pem_cert(bio, none, none, none) is .Some(cert) {
         let _ = Native.store_add(store, cert)
         Native.cert_free(cert)
@@ -118,7 +118,7 @@ priv fn add_authorities(ctx: std.ffi.MutPtr<u8>, pem: str) needs { Native } fail
 }
 
 priv fn use_identity(ctx: std.ffi.MutPtr<u8>, cert_pem: str, key_pem: str) needs { Native } fails { Error } {
-    let none = std.ffi.Ptr.null<u8>()
+    let none: Option<std.ffi.Ptr<u8>> = .None
     let cert_bytes: [u8] = cert_pem
     let .Some(cert_bio) = Native.bio_from(cert_bytes, cert_bytes.len().to_i32()) else { fail last_error("client certificate") }
     defer { let _ = Native.bio_free(cert_bio) }
@@ -128,7 +128,7 @@ priv fn use_identity(ctx: std.ffi.MutPtr<u8>, cert_pem: str, key_pem: str) needs
     if used != 1 { fail last_error("client certificate") }
     while Native.pem_cert(cert_bio, none, none, none) is .Some(link) {
         // The context takes ownership of a chain certificate it accepts.
-        if Native.ctx_ctrl(ctx, CTRL_EXTRA_CHAIN_CERT, 0, link) != 1 { Native.cert_free(link) }
+        if Native.ctx_ctrl(ctx, CTRL_EXTRA_CHAIN_CERT, 0, .Some(link)) != 1 { Native.cert_free(link) }
     }
     Native.err_clear()
     let key_bytes: [u8] = key_pem
@@ -141,9 +141,9 @@ priv fn use_identity(ctx: std.ffi.MutPtr<u8>, cert_pem: str, key_pem: str) needs
 }
 
 priv fn configure(ctx: std.ffi.MutPtr<u8>, config: Config) needs { Native } fails { Error } {
-    let _ = Native.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_2, std.ffi.MutPtr.null<u8>())
-    let _ = Native.ctx_ctrl(ctx, CTRL_MODE, MODE_PARTIAL_AND_MOVING, std.ffi.MutPtr.null<u8>())
-    Native.ctx_set_verify(ctx, if config.insecure { VERIFY_NONE } else { VERIFY_PEER }, std.ffi.Ptr.null<u8>())
+    let _ = Native.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_2, .None)
+    let _ = Native.ctx_ctrl(ctx, CTRL_MODE, MODE_PARTIAL_AND_MOVING, .None)
+    Native.ctx_set_verify(ctx, if config.insecure { VERIFY_NONE } else { VERIFY_PEER }, .None)
     if config.ca.is_empty() {
         let _ = Native.ctx_default_paths(ctx)
     } else {
