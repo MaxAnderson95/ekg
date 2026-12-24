@@ -65,4 +65,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 ## Configuration (reads K9s's own files)
 - [x] Aliases, hotkeys and plugins with inputs, each also from the per-context files; plugin folders
 - [x] Custom views (columns by JSONPath, not jq) and jumps
-- [ ] config.yaml, skins
+- [x] Skins
+- [x] config.yaml: readOnly, noExitOnCtrlC, defaultView, screenDumpDir, portForwardAddress, thresholds, shellPod image and
+      namespace, ui headless, crumbsless, skin and defaultsToFullScreen, logger settings except columnLock
+- [ ] config.yaml: apiServerTimeout, enableMouse, useFullGVRTitle, logger columnLock, the rest of shellPod
