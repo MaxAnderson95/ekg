@@ -18,6 +18,8 @@ pub struct Table {
     pub filter: str = ""
     pub typing: bool = false
     pub within: Within = .Every
+    /// The rows come in an order that means something, kept until the user sorts.
+    pub ordered: bool = false
     /// Only rows that need a look.
     priv troubled: bool = false
     priv sieve: Sieve = Sieve {}
@@ -75,14 +77,14 @@ priv fn sort_step(mut t: Table, right: bool) {
 /// Whether column `k` counts at all: 0 namespace, 1 name, then `columns`, then age.
 priv fn Table.is_shown(t: Table, k: u64) -> bool {
     if k == 0 { return t.show_namespace }
-    if k == 1 { return t.wide || t.elastic() == 1 }
+    if k == 1 { return t.wide || (for c in t.columns { if c.flex { break false } } else { true }) }
     if k == t.columns.len() + 2 { return true }
     !t.columns[k - 2].hidden && (t.wide || !t.columns[k - 2].wide)
 }
 
 /// The column that takes the width the others leave.
 priv fn Table.elastic(t: Table) -> u64 {
-    for k in 0..t.columns.len() { if t.columns[k].flex { return k + 2 } }
+    for k in 0..t.columns.len() { if t.columns[k].flex || t.columns[k].roomy { return k + 2 } }
     1
 }
 
@@ -211,7 +213,7 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
         t.order.push(i)
     }
     let (key, falling) = t.sorting()
-    let by: By = if key == 0 { .Place } else if key == 1 { .Namespace } else if key == 2 { .Name } else if key == t.columns.len() + 3 { .Age }
+    let by: By = if key == 0 { if t.ordered { .Given } else { .Place } } else if key == 1 { .Namespace } else if key == 2 { .Name } else if key == t.columns.len() + 3 { .Age }
         else { .Cell { at: key - 3, sense: t.columns[key - 3].sense } }
     sort_rows(mut t.order, rows, by, falling, t.now)
     if t.held.is_empty() { t.cursor = 0 } else {
@@ -233,6 +235,24 @@ priv fn move_to(mut t: Table, rows: Vec<ekg.kube.Row>, to: i64) {
     t.cursor = if to < 0 || last < 0 { 0 } else if to > last { last.to_u64() } else { to.to_u64() }
     follow(mut t)
     if t.cursor == 0 { t.held = "" } else { hold(mut t, rows) }
+}
+
+/// What is shown, as comma-separated values with every column.
+pub fn Table.to_csv(t: Table, rows: Vec<ekg.kube.Row>) -> str {
+    let count = t.columns.len() + 3
+    let titles: Vec<str> = ["NAMESPACE", "NAME"]
+    for c in t.columns { titles.push(c.title.clone()) }
+    titles.push("AGE")
+    let out = "${std.text.join(titles, ",")}\n"
+    for i in t.order {
+        let line: Vec<str> = []
+        for k in 0..count {
+            let s = readable(cell_text(rows[i], k, count, t.now), t.sense(k), t.now)
+            line.push(if s.contains(",") || s.contains("\"") { "\"${s.replace("\"", "\"\"")}\"" } else { s })
+        }
+        out.push("${std.text.join(line, ",")}\n")
+    }
+    out
 }
 
 pub fn Table.selected(t: Table, rows: Vec<ekg.kube.Row>) -> Option<u64> {
@@ -424,7 +444,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         let line: Vec<str> = []
         for k in 0..count {
             let s = readable(cell_text(rows[t.order[i]], k, count, f.now), t.sense(k), f.now)
-            let w = s.str_width()
+            let w = s.str_width() + if k == 1 { rows[t.order[i]].branch.str_width() } else { 0 }
             if w > widths[k] { widths[k] = w }
             line.push(move s)
         }
@@ -486,6 +506,10 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
             let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
+            if k == 1 && !r.branch.is_empty() && r.branch.str_width() < w {
+                shift = r.branch.str_width()
+                let _ = terminal.put_str(mut g, at, y, r.branch, terminal.style_fg_bg(p.muted, ground))
+            }
             let shown = ui.tokens.fit(s, w - shift, .Middle)
             let _ = terminal.put_str(mut g, at + shift, y, shown, terminal.style_fg_bg(ink, ground))
             if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], terminal.style_full(p.accent, ground, terminal.ATTR_BOLD)) }

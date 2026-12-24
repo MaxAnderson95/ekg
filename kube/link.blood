@@ -44,6 +44,9 @@ pub fn Link.new(config: Config, context: str) -> Link {
     }
 }
 
+/// Takes a changed kubeconfig, for the next time we sign in.
+pub fn Link.know(mut l: Link, config: Config) { l.config = config.clone() }
+
 pub fn Link.is_up(l: Link) -> bool { !l.client.is_empty() && l.tries == 0 }
 
 /// 0 at first, then half a second doubling to ten.

@@ -2,7 +2,11 @@
 namespace ekg.view
 
 @derive(Copy, Eq, Show)
-pub enum Style { Yaml, Described }
+pub enum Style {
+    Yaml, Described
+    /// Parts of the release Helm keeps in a secret.
+    Values, Manifest, Notes
+}
 
 /// The object a page is about.
 pub struct Subject { pub kind: ekg.kube.Kind, pub namespace_name: str, pub name: str }
@@ -46,7 +50,7 @@ pub struct Doc {
 }
 
 pub fn Doc.new(subject: Subject, style: Style, decoded: bool) -> Doc {
-    Doc { subject: subject.clone(), style, decoded, text: Text { title: subject.title(), dress: if style is .Yaml { .Yaml } else { .Plain } } }
+    Doc { subject: subject.clone(), style, decoded, text: Text { title: subject.title(), dress: if style is .Yaml | .Values | .Manifest { .Yaml } else { .Plain } } }
 }
 
 /// The YAML without the bookkeeping nobody reads.
@@ -83,12 +87,26 @@ priv fn with_data_decoded(yaml: str) -> str {
 }
 
 priv fn version_in(style: Style, body: str) -> str {
-    if style is .Described {
+    if !(style is .Yaml) {
         let raw: [u8] = body
         return try { std.json.Cursor.new(raw).field("metadata")?.str_or("resourceVersion", "")? } catch { _ => "" }
     }
     for line in body.split("\n") { if line.starts_with("  resourceVersion: ") { return line[19..line.len()].clone().replace("\"", "") } }
     ""
+}
+
+/// Whether the page can show a secret's own values.
+priv fn Doc.is_secret(d: Doc) -> bool { d.subject.kind.plural == "secrets" && (d.style is .Yaml | .Described) }
+
+priv fn release_text(secret: std.json.Value, style: Style) -> str {
+    let .Some(data) = secret.get_view("data") else { return "# this secret holds no release" }
+    let .Some(field) = data.get_view("release") else { return "# this secret holds no release" }
+    let r = std.json.Value.parse_bytes(ekg.kube.helm.unpack((field.as_str_view() ?? "").to_owned())) catch { _ => return "# unreadable" }
+    match style {
+        .Manifest => if r.get_view("manifest") is .Some(m) { (m.as_str_view() ?? "").to_owned() } else { "" }
+        .Notes => if r.get_view("info") is .Some(info) && info.get_view("notes") is .Some(n) { (n.as_str_view() ?? "").to_owned() } else { "This chart has no notes." }
+        _ => if r.get_view("config") is .Some(c) && c.len() > 0 { ekg.doc.to_yaml(c) } else { "# installed with the chart's own values" }
+    }
 }
 
 priv fn Doc.dress(mut d: Doc, now: i64) {
@@ -103,6 +121,7 @@ priv fn Doc.dress(mut d: Doc, now: i64) {
     }
     let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
     let .Ok(o) = object else { d.problem = "the server sent something unreadable"; return }
+    if !(d.style is .Described) { d.text.set(release_text(o, d.style)); return }
     if !d.beside.is_empty() && d.beside[0].revision != d.beside_seen {
         d.beside_seen = d.beside[0].revision
         d.related = read_related(o, d.beside[0].rows)
@@ -127,7 +146,7 @@ pub fn Doc.tend(mut d: Doc, mut l: ekg.kube.Link) {
     if !d.live { return }
     if d.watch.is_empty() { d.watch.push(ekg.kube.Feed.new(d.subject.kind, d.subject.namespace_name, ekg.kube.only_named(d.subject.name))) }
     d.watch[0].keep_up(mut l)
-    if d.style is .Yaml { return }
+    if !(d.style is .Described) { return }
     if d.events.is_empty() {
         let about = ekg.kube.escape("involvedObject.name=${d.subject.name},involvedObject.kind=${d.subject.kind.name}")
         // Events about things outside any namespace are kept in one all the same, so look in all.
@@ -174,7 +193,7 @@ priv fn Doc.take_answer(mut d: Doc, mut l: ekg.kube.Link) {
     d.body = std.text.from_utf8_lossy(body)
     d.version = version_in(d.style, d.body)
     d.behind = true
-    if d.style is .Yaml { return }
+    if !(d.style is .Described) { return }
     if !d.beside.is_empty() || !d.live { return }
     let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
     if object is .Ok(o) && related_list(o) is .Some(f) { d.beside.push(f); d.beside_seen = 0 }
@@ -199,7 +218,7 @@ pub fn Doc.on_key(mut d: Doc, code: u32) -> Act {
         return .Repaint
     }
     if d.style is .Yaml && code == 'm' { d.managed = !d.managed; d.behind = true; return .Repaint }
-    if d.subject.kind.plural == "secrets" && code == 'x' { d.decoded = !d.decoded; d.behind = true; return .Repaint }
+    if d.is_secret() && code == 'x' { d.decoded = !d.decoded; d.behind = true; return .Repaint }
     .Nothing
 }
 
@@ -215,7 +234,7 @@ pub fn Doc.paint(mut d: Doc, mut g: terminal.Grid, move f: Frame) {
     if d.body.is_empty() && f.problem.is_empty() { f.state = .Loading }
     let hints: Vec<Hint> = [Hint { text: "/ search" }, Hint { text: "n N next" }, Hint { text: "w wrap", on: d.text.wrap }, Hint { text: "r live", on: d.live }]
     if d.style is .Yaml { hints.push(Hint { text: "m managed fields", on: d.managed }) }
-    if d.subject.kind.plural == "secrets" { hints.push(Hint { text: "x decode", on: d.decoded }) }
+    if d.is_secret() { hints.push(Hint { text: "x decode", on: d.decoded }) }
     for h in ["c copy", "^S save", "f full"] { hints.push(Hint { text: h.clone() }) }
     d.text.hints = move hints
     d.text.paint(mut g, f)

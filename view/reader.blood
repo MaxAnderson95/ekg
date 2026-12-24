@@ -3,9 +3,10 @@
 namespace ekg.view
 
 pub struct Reader {
-    /// Exactly one of the two has exactly one.
+    /// Exactly one of these has exactly one. A plain text never changes.
     priv docs: Vec<Doc> = []
     priv logs: Vec<Logs> = []
+    priv texts: Vec<Text> = []
     priv running: bool = false
 }
 
@@ -16,9 +17,12 @@ pub fn Reader.of_logs(move v: Logs) -> Reader { Reader { logs: [move v] } }
 pub fn Reader.wear(mut r: Reader, c: ekg.settings.Colors) {
     for d in mut r.docs { d.text.colors = c }
     for v in mut r.logs { v.text.colors = c }
+    for t in mut r.texts { t.colors = c }
 }
 
-priv fn Reader.text(r: Reader) -> view Text { if r.logs.is_empty() { r.docs[0].text } else { r.logs[0].text } }
+pub fn Reader.of_text(move t: Text) -> Reader { Reader { texts: [move t] } }
+
+priv fn Reader.text(r: Reader) -> view Text { if !r.texts.is_empty() { r.texts[0] } else if r.logs.is_empty() { r.docs[0].text } else { r.logs[0].text } }
 
 /// Whether a key press belongs to a line being typed, and whether Escape has a search to end.
 pub fn Reader.is_typing(r: Reader) -> bool { r.text().is_typing() }
@@ -48,6 +52,7 @@ pub fn Reader.take(mut r: Reader, mut l: ekg.kube.Link, e: ekg.net.Event) -> boo
 
 pub fn Reader.on_event(mut r: Reader, e: terminal.Event) -> Act {
     for v in mut r.logs { return v.on_event(e) }
+    for t in mut r.texts { return t.on_event(e) }
     if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE && mods & terminal.MOD_CTRL == 0 && !r.is_typing() {
         let done = r.docs[0].on_key(code)
         if done != .Nothing { return done }
@@ -69,4 +74,5 @@ pub fn Reader.container(r: Reader) -> Option<(str, str)> { if r.logs.is_empty() 
 pub fn Reader.paint(mut r: Reader, mut g: terminal.Grid, f: Frame) {
     for d in mut r.docs { d.paint(mut g, f.clone()) }
     for v in mut r.logs { v.paint(mut g, f.clone()) }
+    for t in mut r.texts { t.paint(mut g, f.clone()) }
 }

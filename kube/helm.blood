@@ -6,7 +6,7 @@ pub fn secrets_path(namespace_name: str) -> str { if namespace_name.is_empty() {
 pub fn release_columns() -> Vec<ekg.kube.Column> {
     [
         ekg.kube.Column { title: "REVISION", right: true }, ekg.kube.Column { title: "STATUS", tone: true }, ekg.kube.Column { title: "CHART" }
-        ekg.kube.Column { title: "APP VERSION" }, ekg.kube.Column { title: "DESCRIPTION", optional: true }
+        ekg.kube.Column { title: "APP VERSION" }, ekg.kube.Column { title: "DESCRIPTION", optional: true, roomy: true }
     ]
 }
 

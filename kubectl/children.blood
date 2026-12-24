@@ -8,6 +8,9 @@ priv const LEASH: str = r#"exec 3<&0; kubectl "$@" </dev/null & p=$!; { read _ <
 
 priv struct Running { id: u64, child: std.sys.IoChild }
 
+/// A quiet command on its way.
+priv struct Chore { id: u64, ending: Ending }
+
 /// A tunnel as the list shows it, kept after it died so that the reason can be read.
 priv struct Record {
     id: u64
@@ -25,13 +28,14 @@ pub linear struct Children {
     priv env: Vec<str>
     priv running: Vec<Running>
     priv records: Vec<Record>
+    priv chores: Vec<Chore>
     priv next_id: u64
 }
 
 pub fn Children.new(config: ekg.kube.Config) -> Children {
     let env = config.child_env()
     env.push("KUBE_EDITOR=${editor_of(env)}")
-    Children { config: config.clone(), env: move env, running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
+    Children { config: config.clone(), env: move env, running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
 }
 
 pub fn Children.close(move c: Children) needs { std.sys.Process } {
@@ -52,7 +56,39 @@ priv fn end(mut c: Children, id: u64) needs { std.sys.Process } {
     std.Vec.drain_with<Running>(move kept) { move r => std.Vec.push_linear<Running>(mut c.running, move r) }
 }
 
-priv fn why_not(e: std.sys.IoError) -> str { if e.kind is .NotFound { "kubectl is not on the PATH" } else { "kubectl: ${e.kind}" } }
+priv fn why_not(program: str, e: std.sys.IoError) -> str { if e.kind is .NotFound { "$program is not on the PATH" } else { "$program: ${e.kind}" } }
+
+/// The command line of a session, pointed at the context we are on when it is one that takes one.
+priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Command {
+    let cmd = std.sys.command(s.program)
+    // `kubectl config` edits the file and has nothing to connect to.
+    if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
+    if s.program == "helm" { for a in ["--kube-context", context.clone()] { std.sys.arg(mut cmd, a) } }
+    for a in s.args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(c.env.clone())
+    cmd
+}
+
+/// Runs a command out of sight. `listen` tells how it ended.
+pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.sys.Process } {
+    let cmd = c.command(context, s)
+    let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "" } }
+    c.next_id += 1
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match move made {
+        .Ok(child) => std.Vec.push_linear<Running>(mut c.running, Running { id: chore.id, child: move child })
+        .Err(e) => { chore.ending.said = why_not(s.program, e); chore.id = 0 }
+    }
+    c.chores.push(move chore)
+}
+
+/// The quiet commands that are over.
+pub fn Children.endings(mut c: Children) -> Vec<Ending> {
+    let out: Vec<Ending> = []
+    for x in c.chores { if x.id == 0 { out.push(x.ending.clone()) } }
+    c.chores.retain { x => x.id != 0 }
+    out
+}
 
 pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
@@ -66,7 +102,7 @@ pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs {
     let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
     match move made {
         .Ok(child) => std.Vec.push_linear<Running>(mut c.running, Running { id: record.id, child: move child })
-        .Err(e) => { record.ended = true; record.why = why_not(e) }
+        .Err(e) => { record.ended = true; record.why = why_not("kubectl", e) }
     }
     c.records.push(move record)
 }
@@ -99,7 +135,8 @@ pub fn Children.listen(mut c: Children, mut died: Vec<str>) -> bool needs { std.
         let err = std.bytes.Bytes.new()
         let _ = c.running[i].child.read_stdout_within(mut out, 0) catch { _ => 0 }
         let _ = c.running[i].child.read_stderr_within(mut err, 0) catch { _ => 0 }
-        let ended = (c.running[i].child.try_wait() catch { _ => .None }) is .Some(_)
+        let exit = c.running[i].child.try_wait() catch { _ => .None }
+        let ended = exit is .Some(_)
         if ended {
             // What it said on its way out may not have been there a moment ago.
             while (c.running[i].child.read_stderr_within(mut err, 0) catch { _ => 0 }) > 0 {}
@@ -107,6 +144,12 @@ pub fn Children.listen(mut c: Children, mut died: Vec<str>) -> bool needs { std.
         }
         if out.is_empty() && err.is_empty() && !ended { continue }
         changed = true
+        for x in mut c.chores {
+            if x.id != c.running[i].id { continue }
+            x.ending.printed.push(std.text.from_utf8_lossy(out))
+            x.ending.said.push(std.text.from_utf8_lossy(err))
+            if ended { x.ending.code = code_of(exit); x.id = 0 }
+        }
         for k in 0..c.records.len() {
             if c.records[k].id != c.running[i].id { continue }
             hear(mut c.records[k], std.text.from_utf8_lossy(out), std.text.from_utf8_lossy(err))
@@ -142,30 +185,31 @@ pub fn Children.rows(c: Children) -> Vec<ekg.kube.Row> {
     out
 }
 
+priv fn code_of(exit: Option<std.sys.Exit>) -> i32 { match exit { .Some(.Code { code }) => code.to_i32(), .Some(.Signal { number }) => 128 + number.to_i32(), _ => 1 } }
+
 /// Gives the terminal to a session and waits for it to end, calling `meanwhile` a few times a
 /// second so that the connection stays alive. The caller has already left the screen.
 pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ()) -> Ending needs { std.sys.Process, std.sys.Stdio, std.sys.ProcSys } {
-    let cmd = std.sys.command("kubectl")
-    for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) }
-    for a in s.args { std.sys.arg(mut cmd, a) }
-    cmd.env = .Some(c.env.clone())
+    let cmd = c.command(context, s)
     let ending = Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "" }
     if !s.banner.is_empty() {
         let line: str = "${s.banner}\n"
         std.sys.Stdio.write_out(line) catch { _ => {} }
     }
     let started = std.perf.now_ns()
-    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    // Whatever a plugin runs may draw its prompts there.
+    let listening = s.visit != Visit.Run
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: if listening { .Capture } else { .Inherit }, own_group: false, reset_sigpipe: true }
     let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
     let child = match move made {
         .Ok(ok) => move ok
-        .Err(e) => { ending.said = why_not(e); return ending }
+        .Err(e) => { ending.said = why_not(s.program, e); return ending }
     }
     // The child shares our terminal, so its Ctrl-C reaches us too. Only it should act on it; it
     // started before this, so it still does.
     let was_int = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
     let was_quit = std.sys.ProcSys.signal(std.os.SIGQUIT, std.sys.SIG_IGN)
-    let open = true
+    let open = listening
     let exit: Option<std.sys.Exit> = .None
     loop {
         let heard = std.bytes.Bytes.new()
@@ -185,13 +229,13 @@ pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ())
     let _ = std.sys.ProcSys.signal(std.os.SIGINT, was_int)
     let _ = std.sys.ProcSys.signal(std.os.SIGQUIT, was_quit)
     std.sys.IoChild.abort(move child)
-    ending.code = match exit { .Some(.Code { code }) => code.to_i32(), .Some(.Signal { number }) => 128 + number.to_i32(), _ => 1 }
+    ending.code = code_of(exit)
     ending.seconds = (std.perf.now_ns() - started) / 1_000_000_000
     ending
 }
 
 test "a tunnel's row shows where it listens, then why it died" {
-    let c = Children { config: ekg.kube.Config.empty(), env: [], running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
+    let c = Children { config: ekg.kube.Config.empty(), env: [], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
     c.records.push(Record { id: 7, context: "k", tunnel: Tunnel { namespace_name: "web", object: "pods/a", about: "pod/a", pairs: [":80"], address: "localhost" }, since: 0 })
     assert c.rows()[0].cells[4] == "Opening" && c.rows()[0].cells[1] == ":80"
     hear(mut c.records[0], "Forwarding from 127.0.0.1:4001 -> 80\nForwarding from [::1]:4001 -> 80\n", "")

@@ -46,6 +46,8 @@ pub struct Column {
     /// What a row is about, when its name says little: it gets the spare width, and the name is
     /// left for the wide view.
     pub flex: bool = false
+    /// Gets the spare width in the name's place.
+    pub roomy: bool = false
     pub gauge: Gauge = .None
     /// Nothing to show in it for now.
     pub hidden: bool = false
@@ -166,6 +168,14 @@ pub fn Feed.fixed(plural: str, move columns: Vec<Column>, move rows: Vec<Row>) -
     let f = Feed { kind: Kind { plural: plural.clone(), namespaced: false }, namespace_name: "", selector: "", state: .Live, revision: 1 }
     f.layout.columns = move columns
     f.rows = move rows
+    f
+}
+
+/// The same for a page whose kind and selector say more.
+pub fn Feed.fixed_as(kind: Kind, selector: str, move columns: Vec<Column>, move rows: Vec<Row>) -> Feed {
+    let f = Feed.fixed("", move columns, move rows)
+    f.kind = kind.clone()
+    f.selector = selector.clone()
     f
 }
 

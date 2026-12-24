@@ -4,7 +4,7 @@
 namespace ekg.view
 
 @derive(Copy, Eq, Show)
-priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, Shell, Attach, NodeShell, Forward, CloseForward, Edit }
+priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, Shell, Attach, NodeShell, Forward, CloseForward, Edit, Run }
 
 /// A container of the chosen objects whose image can be set. The same name in several objects is
 /// one field.
@@ -53,6 +53,8 @@ pub struct Actions {
     priv panel: str = ""
     priv halt: bool = false
     priv visits: Vec<Visit> = []
+    /// The command being offered. None or one.
+    priv offers: Vec<Offer> = []
     priv errands: Vec<ekg.kubectl.Errand> = []
     priv said: str = ""
     priv good: bool = true
@@ -157,6 +159,21 @@ pub fn Actions.begin(mut s: Actions, k: ekg.kube.Kind, marked: Vec<ekg.kube.Row>
     }
 }
 
+/// Asks what an offer wants asked, then runs it.
+pub fn Actions.offer(mut s: Actions, o: Offer) {
+    if s.read_only && o.changes { s.say("read-only: nothing here can be changed", false); return }
+    s.plan = .Run
+    s.targets = []
+    s.offers = [o.clone()]
+    if o.verb.is_empty() { s.launch() } else { s.dialog = [o.dialog()] }
+}
+
+priv fn Actions.launch(mut s: Actions) {
+    let o = s.offers[0].clone()
+    s.offers = []
+    if o.quiet { s.say("running ${o.session.program}", true); s.errands.push(.Quiet(o.session)) } else { s.errands.push(.Hand(o.session)) }
+}
+
 priv fn target_of(k: ekg.kube.Kind, r: ekg.kube.Row) -> ekg.kube.Target {
     ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid: r.uid.clone() }
 }
@@ -253,7 +270,7 @@ priv fn Actions.ask(mut s: Actions) {
             d
         }
         .CloseForward => Dialog.warn("Stop ${if many { what } else { "forwarding to ${s.targets[0].name}" }}?", move names, "Stop")
-        .Edit => return
+        .Edit | .Run => return
     }
     s.dialog = [move d]
 }
@@ -426,6 +443,12 @@ priv fn Actions.accept(mut s: Actions) {
             let ids: Vec<str> = []
             for t in s.targets { ids.push(t.uid.clone()) }
             s.errands.push(.Close(move ids))
+            return
+        }
+        .Run => {
+            if s.offers.is_empty() { return }
+            if s.offers[0].fill(d) is .Some(wrong) { d.reject(wrong.0, wrong.1); s.dialog = [move d]; return }
+            s.launch()
             return
         }
         .Edit => return

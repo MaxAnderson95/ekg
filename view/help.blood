@@ -1,0 +1,119 @@
+/// `?`: the keys that work on the page it was asked from. What a key does to a kind is asked of
+/// the code that acts on it, so the two cannot disagree.
+namespace ekg.view
+
+priv fn plan_words(p: Plan) -> str {
+    match p {
+        .Delete => "delete", .Kill => "delete without a grace period", .Scale => "scale", .Restart => "restart", .Image => "set images", .Rollback => "roll back"
+        .Cordon => "cordon", .Uncordon => "uncordon", .Drain => "drain", .Trigger => "run now", .Suspend => "suspend or resume", .Resume => "resume"
+        .Shell => "shell", .Attach => "attach", .NodeShell => "shell on the node", .Forward => "port-forward", .CloseForward => "stop", .Edit => "edit", .Run => "run"
+    }
+}
+
+priv struct Help { p: Palette, lines: Vec<Styled> = [] }
+
+priv fn Help.heading(mut h: Help, words: str) {
+    if !h.lines.is_empty() { h.lines.push(Styled {}) }
+    let s = Styled {}
+    s.push_ink(words, h.p.accent, true)
+    h.lines.push(move s)
+}
+
+/// Pairs of a key and what it does, two to a line.
+priv fn Help.keys(mut h: Help, pairs: Vec<(str, str)>, wide: bool) {
+    let step: u64 = if wide { 1 } else { 2 }
+    let i: u64 = 0
+    while i < pairs.len() {
+        let s = Styled {}
+        for k in i..std.num.min<u64>(i + step, pairs.len()) {
+            let key: view str = pairs[k].0
+            let what: view str = pairs[k].1
+            let room: u64 = if wide { 26 } else { 14 }
+            s.push_ink("  $key${" ".repeat(if key.str_width() + 2 < room { room - key.str_width() } else { 2 })}", h.p.strong, false)
+            s.push_ink("$what${if k + 1 < pairs.len() && !wide { " ".repeat(if what.str_width() < 34 { 34 - what.str_width() } else { 2 }) } else { "" }}", h.p.text, false)
+        }
+        h.lines.push(move s)
+        i += step
+    }
+}
+
+/// The keys that do something to objects of this kind.
+priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if k.group == OWN {
+        match k.plural {
+            "releases" => return [("Enter", "revisions"), ("v", "values"), ("y", "manifest"), ("d", "notes"), ("Ctrl-D", "uninstall")]
+            "revisions" => return [("Enter v", "values"), ("y", "manifest"), ("d", "notes"), ("r", "roll back to it")]
+            "dir" => return [("Enter", "open"), ("a", "apply"), ("d", "delete what it describes"), ("e", "edit")]
+            "users" | "groups" => return [("Enter", "what they may do")]
+            "aliases" | "pulse" | "usedby" => return [("Enter", "go there")]
+            "workloads" | "xray" => return [("", "the keys of each row's own kind work on it")]
+            _ => return out
+        }
+    }
+    if k.plural == "contexts" && k.verbs.is_empty() { return [("Enter", "switch to it"), ("r", "rename"), ("Ctrl-D", "delete")] }
+    if k.plural == "portforwards" && k.verbs.is_empty() { return [("Ctrl-D", "stop it")] }
+    let pods = k.plural == "pods" || k.plural == "containers"
+    let enter: str = match k.plural {
+        "pods" => "containers", "containers" => "logs", "namespaces" | "nodes" | "services" => "its pods", "cronjobs" => "its jobs", "customresourcedefinitions" => "its objects"
+        "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings" => "the rules", "serviceaccounts" => "what it may do", "persistentvolumeclaims" => "pods using it"
+        _ => if ekg.kube.picks_pods(k) { "its pods" } else { "" }
+    }
+    if !enter.is_empty() { out.push(("Enter", enter)) }
+    out.push(("d", "describe"))
+    out.push(("y", "YAML"))
+    if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }
+    if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("F", "port-forward")) }
+    for code in "esaritcuF".chars() {
+        if plan_for(k, code, false) is .Some(p) { let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
+    }
+    for code in "dkl".chars() {
+        if plan_for(k, code, true) is .Some(p) { let key = "Ctrl-"; std.text.push_scalar(mut key, code - 32); out.push((key, plan_words(p))) }
+    }
+    if k.plural == "secrets" { out.push(("x", "decode")) }
+    if k.plural == "pods" { out.push(("o", "its node")) }
+    if k.plural == "deployments" { out.push(("z", "replica sets")) }
+    if k.plural == "namespaces" { out.push(("u", "work in it")) }
+    if has_users(k) { out.push(("u", "what uses it")) }
+    out.push(("J", "its owner"))
+    out
+}
+
+priv fn open_help(mut a: App) -> Wish {
+    let top = a.pages.len() - 1
+    let kind = a.pages[top].kind.clone()
+    let reading = !a.pages[top].reader.is_empty()
+    let h = Help { p: palette(a.colors) }
+    if !reading {
+        let here = keys_of(a, kind)
+        if !here.is_empty() { h.heading(if kind.plural == "usedby" { "Here" } else { "On ${kind.plural}" }); h.keys(here, false) }
+        let sorts: Vec<(str, str)> = [("N", "name"), ("P", "namespace"), ("A", "age")]
+        for c in a.pages[top].table.columns { if c.key != 0 && !c.hidden { let key = ""; std.text.push_scalar(mut key, c.key); sorts.push((key, std.text.ascii_lower_str(c.title))) } }
+        sorts.push(("Shift-←/→", "the column beside"))
+        h.heading("Sort by")
+        h.keys(sorts, false)
+        h.heading("Table")
+        h.keys([
+            ("/", "filter: words, !not, ~fuzzy, -l app=x"), ("Esc", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
+            ("Ctrl-W", "every column"), ("Ctrl-Z", "only what has problems"), ("w", "the same kind in its namespace"), ("0", "all namespaces"), ("1-9", "favourite namespaces")
+            ("c n", "copy the name, the namespace"), ("Ctrl-S", "save as CSV"), ("Ctrl-R", "ask again")
+        ], false)
+    }
+    h.heading("Everywhere")
+    h.keys([
+        (":", "command"), ("?", "this page"), ("j k ↑ ↓", "move"), ("g G", "first, last"), ("Ctrl-F Ctrl-B", "page down, up"), ("[ ]", "earlier, later command"), ("-", "last command"), ("f", "port-forwards")
+        ("Ctrl-A", "every kind and its short names"), ("Ctrl-C", "quit")
+    ], false)
+    let mine: Vec<(str, str)> = []
+    for i in 0..a.favorites.len() { if i < 9 { mine.push(("${i + 1}", "namespace ${a.favorites[i]}")) } }
+    for k in a.settings.hotkeys { mine.push((k.key.clone(), k.description.clone())) }
+    for p in a.settings.plugins { if !reading && fits_scope(p, kind) { mine.push((p.key.clone(), p.description.clone())) } }
+    if !mine.is_empty() { h.heading("Yours"); h.keys(mine, false) }
+    h.heading("Commands")
+    let commands: Vec<(str, str)> = [(":pods web /api", "a kind, in a namespace, with a filter"), (":ns web", "go to a namespace")]
+    for w in words() { commands.push((":${w.word}${if w.short.is_empty() { "" } else { " ${std.text.join(w.short, " ")}" }}", w.about.clone())) }
+    h.keys(commands, true)
+    let text = Text { title: "help", dress: .Plain }
+    text.set_lines(std.mem.take(mut h.lines))
+    a.read(Subject { kind: own_kind("help", "help", false), namespace_name: "", name: "help" }, Reader.of_text(text))
+}

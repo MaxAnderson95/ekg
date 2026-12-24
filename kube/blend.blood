@@ -10,7 +10,7 @@ pub fn Blend.columns(b: Blend) -> Vec<Column> {
         .Workloads => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
         .Tree => [Column { title: "KIND" }, Column { title: "STATUS", tone: true }, Column { title: "READY", right: true }]
         .Pulse => [
-            Column { title: "HEALTH", tone: true }, Column { title: "OK", right: true, sense: .Number }, Column { title: "BUSY", right: true, sense: .Number }
+            Column { title: "HEALTH", tone: true, roomy: true }, Column { title: "OK", right: true, sense: .Number }, Column { title: "BUSY", right: true, sense: .Number }
             Column { title: "BAD", right: true, sense: .Number }, Column { title: "ALL", right: true, sense: .Number }
         ]
     }
@@ -118,7 +118,7 @@ priv fn pulse_rows(parts: Vec<Feed>) -> Vec<Row> {
 priv fn footing(pods: Feed, r: u64) -> Vec<Row> {
     let pod: view Row = pods.rows[r]
     let out: Vec<Row> = []
-    let account = pods.cell(r, "SERVICE ACCOUNT")
+    let account = pods.cell(r, "SERVICE-ACCOUNT")
     if !account.is_empty() { out.push(Row { namespace_name: pod.namespace_name.clone(), name: account, what: "v1/serviceaccounts", cells: ["ServiceAccount", "", ""] }) }
     for c in pod.claims { out.push(Row { namespace_name: pod.namespace_name.clone(), name: c.clone(), what: "v1/persistentvolumeclaims", cells: ["PersistentVolumeClaim", "", ""] }) }
     let node = pods.cell(r, "NODE")

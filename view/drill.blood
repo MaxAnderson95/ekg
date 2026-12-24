@@ -23,7 +23,7 @@ priv fn open_related(mut a: App, word: str, place: str, selector: str, move with
 /// Enter on something that runs or reaches pods, makes jobs, or holds a volume.
 priv fn open_inside(mut a: App) -> Wish {
     let .Some((i, r)) = under_cursor(a) else { return .Nothing }
-    let kind = a.feeds[i].kind.clone()
+    let kind = kind_of(a, i, r)
     let row = a.feeds[i].rows[r].clone()
     let about = "of ${kind.singular} ${row.name}"
     if kind.plural == "cronjobs" { return open_related(mut a, "jobs", row.namespace_name, "", .OwnedBy { uid: row.uid.clone() }, about) }
@@ -37,7 +37,7 @@ priv fn open_inside(mut a: App) -> Wish {
 /// `z`: the replica sets of a deployment.
 priv fn open_replica_sets(mut a: App) -> Wish {
     let .Some((i, r)) = under_cursor(a) else { return .Nothing }
-    if a.feeds[i].kind.plural != "deployments" { return .Nothing }
+    if kind_of(a, i, r).plural != "deployments" { return .Nothing }
     let row = a.feeds[i].rows[r].clone()
     open_related(mut a, "replicasets", row.namespace_name, ekg.kube.by_labels(row.pods), .OwnedBy { uid: row.uid.clone() }, "of deployment ${row.name}")
 }

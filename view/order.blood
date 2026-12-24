@@ -86,7 +86,7 @@ pub fn starts_high(sense: ekg.kube.Sense) -> bool {
 
 /// What a list is sorted by; `Place` is by namespace, then name.
 @derive(Copy)
-pub enum By { Place, Namespace, Name, Age, Cell { at: u64, sense: ekg.kube.Sense } }
+pub enum By { Given, Place, Namespace, Name, Age, Cell { at: u64, sense: ekg.kube.Sense } }
 
 priv fn by_place(x: ekg.kube.Row, y: ekg.kube.Row) -> Ordering {
     let place = std.text.cmp(x.namespace_name, y.namespace_name)
@@ -96,6 +96,7 @@ priv fn by_place(x: ekg.kube.Row, y: ekg.kube.Row) -> Ordering {
 /// Puts row numbers in order. Rows that are equal go by place, and those that say nothing go last
 /// whichever way the rest runs.
 pub fn sort_rows(mut order: Vec<u64>, rows: Vec<ekg.kube.Row>, by: By, falling: bool, now: i64) {
+    if by is .Given { return }
     let worths: Vec<Option<f64>> = []
     let numbers = match by {
         .Age => true

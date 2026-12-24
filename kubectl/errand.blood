@@ -3,14 +3,15 @@
 namespace ekg.kubectl
 
 @derive(Copy, Eq, Show)
-pub enum Visit { Shell, Attach, Edit }
+pub enum Visit { Shell, Attach, Edit, Run }
 
 /// bash where there is one, else sh.
 priv const SHELL: str = "command -v bash >/dev/null && exec bash || exec sh"
 
-/// A kubectl that gets the whole terminal until it ends.
+/// A command, kubectl unless it says otherwise.
 pub struct Session {
     pub visit: Visit
+    pub program: str = "kubectl"
     pub args: Vec<str>
     /// What the user reads above it.
     pub banner: str
@@ -25,8 +26,9 @@ pub struct Ending {
     /// -1 when kubectl never ran.
     pub code: i32
     pub seconds: u64
-    /// Everything kubectl wrote to stderr.
+    /// Everything it wrote to stderr, and when it ran quietly to stdout.
     pub said: str
+    pub printed: str = ""
 }
 
 pub struct Tunnel {
@@ -42,7 +44,10 @@ pub struct Tunnel {
 
 pub enum Errand {
     Nothing
+    /// Gets the whole terminal until it ends.
     Hand { session: Session }
+    /// Runs out of sight.
+    Quiet { session: Session }
     Open { tunnel: Tunnel }
     /// Ends tunnels, by the `uid` of their rows.
     Close { ids: Vec<str> }
@@ -93,8 +98,9 @@ pub fn useful_lines(said: str) -> Vec<str> {
 /// or nothing.
 pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     let lines = useful_lines(e.said)
-    if e.code < 0 { return ("kubectl did not run", lines) }
+    if e.code < 0 { return ("Could not start ${e.about}", lines) }
     match e.visit {
+        .Run => if e.code == 0 { ("", [e.about.clone()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
         .Edit => {
             if e.said.contains("stored to") { return ("Not applied: ${e.about}", lines) }
             if e.said.contains("cancelled") || e.said.contains("no changes") { return ("", ["nothing changed in ${e.about}"]) }

@@ -1,0 +1,232 @@
+/// Pages of our own that no kind on the server stands behind: the pulse, workloads, trees, Helm,
+/// who may do what, aliases and local folders. Their `Kind` has the group `ekg` and no verbs.
+namespace ekg.view
+
+priv const OWN: str = "ekg"
+
+/// A word that is a command of ours: what it is called, its short forms, and what it shows.
+priv struct Word { word: str, short: Vec<str>, about: str }
+
+priv fn words() -> Vec<Word> {
+    [
+        Word { word: "aliases", short: ["alias", "a"], about: "every kind and every word for it" }
+        Word { word: "can", short: [], about: "what a user (bob), group (g:devs) or service account (s:web/bot) may do" }
+        Word { word: "contexts", short: ["context", "ctx"], about: "the clusters in your kubeconfig, or go to one by name" }
+        Word { word: "dir", short: ["d"], about: "manifests in a local folder" }
+        Word { word: "groups", short: ["group", "grp"], about: "groups that role bindings mention" }
+        Word { word: "help", short: ["h", "?"], about: "the keys that work here" }
+        Word { word: "portforwards", short: ["portforward", "pf"], about: "open port-forwards" }
+        Word { word: "pulse", short: ["pulses", "pu", "hz"], about: "how every kind is doing at a glance" }
+        Word { word: "quit", short: ["q", "q!", "qa", "exit"], about: "leave" }
+        Word { word: "releases", short: ["helm", "hm", "charts", "chart"], about: "what Helm has installed" }
+        Word { word: "users", short: ["user", "usr"], about: "users that role bindings mention" }
+        Word { word: "workloads", short: ["workload", "wk"], about: "everything that runs, in one table" }
+        Word { word: "xray", short: ["x"], about: "a kind as a tree, down to volumes and nodes" }
+    ]
+}
+
+/// The command a word means, or nothing when it is not one of ours.
+priv fn own_word(typed: str) -> str {
+    for w in words() {
+        if w.word == typed { return w.word.clone() }
+        for s in w.short { if s == typed { return w.word.clone() } }
+    }
+    ""
+}
+
+/// The shortest of our words that starts with what was typed.
+priv fn complete_own(typed: str) -> str {
+    let best = ""
+    for w in words() { if w.word.starts_with(typed) && (best.is_empty() || w.word.len() < best.len()) { best = w.word.clone() } }
+    best
+}
+
+priv fn own_kind(plural: str, singular: str, namespaced: bool) -> ekg.kube.Kind {
+    ekg.kube.Kind { group: OWN, plural: plural.clone(), singular: singular.clone(), name: singular.clone(), namespaced }
+}
+
+/// Opens a page of ours. `about` is what its selector says, for the feed to read.
+priv fn open_own(mut a: App, plural: str, singular: str, namespaced: bool, place: str, about: str, title: str, filter: str) {
+    a.open(own_kind(plural, singular, namespaced), place, about, filter)
+    if title.is_empty() { return }
+    a.pages[a.pages.len() - 1].table.title = title.clone()
+}
+
+/// The feed behind a page of ours.
+priv fn own_feed(a: App, p: Page) -> ekg.kube.Feed {
+    let about = p.selector.split(" ")
+    let place = p.namespace_name.clone()
+    match p.kind.plural {
+        "pulse" => blend_of(a, p, .Pulse)
+        "workloads" => blend_of(a, p, .Workloads)
+        "xray" => blend_of(a, p, .Tree)
+        "releases" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Releases { namespace_name: place.clone() })
+        "revisions" => ekg.kube.Feed.asking(p.kind, place, p.selector, .History { namespace_name: place.clone(), name: p.selector.clone() })
+        "users" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Subjects { kind: "User" })
+        "groups" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Subjects { kind: "Group" })
+        "rules" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Rules { namespace_name: place.clone(), name: p.selector.clone() })
+        "permissions" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Can { kind: about[0].clone(), namespace_name: about[1].clone(), name: std.text.join(about[2..about.len()].to_vec(), " ") })
+        "usedby" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Users { plural: about[0].clone(), namespace_name: place.clone(), name: about[1].clone() })
+        "aliases" => ekg.kube.Feed.fixed_as(p.kind, "", alias_columns(), alias_rows(a))
+        "dir" => ekg.kube.Feed.fixed_as(p.kind, p.selector, [ekg.kube.Column { title: "WHAT" }], a.folder.clone())
+        _ => ekg.kube.Feed.fixed_as(p.kind, p.selector, [], [])
+    }
+}
+
+priv fn blend_of(a: App, p: Page, blend: ekg.kube.Blend) -> ekg.kube.Feed {
+    let kinds: Vec<ekg.kube.Kind> = []
+    for word in blend.kinds(p.selector) { if a.catalog.find(word) is .Some(k) { kinds.push(k) } }
+    ekg.kube.Feed.blended(p.kind, p.namespace_name, p.selector, blend, kinds)
+}
+
+priv fn alias_columns() -> Vec<ekg.kube.Column> {
+    [ekg.kube.Column { title: "WORDS" }, ekg.kube.Column { title: "GROUP" }, ekg.kube.Column { title: "MEANS", optional: true, roomy: true }]
+}
+
+priv fn alias_rows(a: App) -> Vec<ekg.kube.Row> {
+    let out: Vec<ekg.kube.Row> = []
+    for w in words() { out.push(ekg.kube.Row { name: w.word.clone(), uid: "own/${w.word}", cells: [std.text.join(w.short, " "), OWN, w.about.clone()] }) }
+    for word in a.settings.aliases.keys() {
+        let meaning = a.settings.aliases.get_cloned(word) ?? ""
+        out.push(ekg.kube.Row { name: word.clone(), uid: "yours/$word", cells: ["", "yours", ":$meaning"] })
+    }
+    for k in a.catalog.kinds {
+        let short = k.short.clone()
+        for n in ekg.kube.nicknames(k.plural) { if !short.contains(n) { short.push(n.clone()) } }
+        if !k.singular.is_empty() { short.push(k.singular.clone()) }
+        out.push(ekg.kube.Row { name: k.plural.clone(), uid: k.whole(), cells: [std.text.join(short, " "), if k.group.is_empty() { k.version.clone() } else { "${k.group}/${k.version}" }, if k.namespaced { "in namespaces" } else { "cluster-wide" }] })
+    }
+    out
+}
+
+/// Runs a command of ours. `args` are the words after it.
+priv fn run_own(mut a: App, word: str, args: Vec<str>, filter: str, line: str) -> Wish {
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    // These are made from the server's kinds, so those have to be known.
+    if (word == "pulse" || word == "workloads" || word == "xray" || word == "aliases") && !a.catalog.is_complete() {
+        a.waiting = line.clone()
+        a.note = "asking the server what it has"
+        return .Repaint
+    }
+    match word {
+        "quit" => return .Quit
+        "help" => return open_help(mut a)
+        "contexts" => {
+            if first.is_empty() { a.open(context_kind(), "", "", filter); return .Repaint }
+            for c in a.contexts { if c.name == first { return .Context { name: first } } }
+            a.note = "no context named $first"
+        }
+        "portforwards" => a.open(forward_kind(), "", "", filter)
+        "aliases" => open_own(mut a, "aliases", "alias", false, "", "", "", filter)
+        "users" => open_own(mut a, "users", "user", false, "", "", "", filter)
+        "groups" => open_own(mut a, "groups", "group", false, "", "", "", filter)
+        "dir" => return .Folder { path: if first.is_empty() { "." } else { first } }
+        "can" => {
+            if first.is_empty() { a.note = "can who? bob, g:devs or s:web/bot"; return .Repaint }
+            let rest = if first.len() > 2 && first[1..2] == ":" { first[2..first.len()].clone() } else { first.clone() }
+            if first.starts_with("s:") {
+                let cut = rest.find("/") ?? rest.find(":") ?? 0
+                if cut == 0 { open_permissions(mut a, "ServiceAccount", if a.namespace_name.is_empty() { "default" } else { a.namespace_name.clone() }, rest) }
+                else { open_permissions(mut a, "ServiceAccount", rest[0..cut].clone(), rest[cut + 1..rest.len()].clone()) }
+            } else { open_permissions(mut a, if first.starts_with("g:") { "Group" } else { "User" }, "", if first.starts_with("g:") || first.starts_with("u:") { rest } else { first }) }
+        }
+        "xray" => {
+            let root = if first.is_empty() { "deployments" } else { first }
+            let .Some(k) = a.catalog.find(root) else { a.note = "no kind called $root"; return .Repaint }
+            if !is_root(k) { a.note = "xray takes deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs or pods"; return .Repaint }
+            if args.len() > 1 { a.namespace_name = if args[1] == "all" { "" } else { args[1].clone() } }
+            let place = a.namespace_name.clone()
+            open_own(mut a, "xray", "xray", true, place, k.whole(), "xray of ${k.plural} ${if place.is_empty() { "in all namespaces" } else { "in $place" }}", filter)
+        }
+        _ => {
+            if !first.is_empty() { a.namespace_name = if first == "all" { "" } else { first } }
+            let place = a.namespace_name.clone()
+            open_own(mut a, word, word[0..word.len() - 1].clone(), true, place, "", "", filter)
+        }
+    }
+    .Repaint
+}
+
+priv fn is_root(k: ekg.kube.Kind) -> bool {
+    for w in ["deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs", "pods"] { if k.plural == w { return true } }
+    false
+}
+
+priv fn open_permissions(mut a: App, kind: str, place: str, name: str) {
+    let who = match kind { "User" => "user $name", "Group" => "group $name", _ => "service account $place/$name" }
+    open_own(mut a, "permissions", "permission", true, "", "$kind $place $name", "what $who may do", "")
+}
+
+/// Whether `u` can say who uses objects of this kind.
+priv fn has_users(k: ekg.kube.Kind) -> bool {
+    for w in ["configmaps", "secrets", "serviceaccounts", "persistentvolumeclaims", "priorityclasses"] { if k.plural == w { return true } }
+    false
+}
+
+/// `u`: the objects that mention the one under the cursor.
+priv fn open_users(mut a: App) -> Wish {
+    let .Some(s) = a.under_cursor() else { return .Nothing }
+    if !has_users(s.kind) { return .Nothing }
+    open_own(mut a, "usedby", "user", true, s.namespace_name, "${s.kind.plural} ${s.name}", "using ${s.title()}", "")
+    .Repaint
+}
+
+/// Enter on a page of ours, or on a kind whose inside is one.
+priv fn enter_own(mut a: App, kind: ekg.kube.Kind, row: ekg.kube.Row, at_role: str) -> Option<Wish> {
+    if kind.group == OWN {
+        match kind.plural {
+            "releases" => open_own(mut a, "revisions", "revision", true, row.namespace_name, row.name, "revisions of ${row.namespace_name}/${row.name}", "")
+            "revisions" => return .Some(open_release(mut a, .Values))
+            "users" => open_permissions(mut a, "User", "", row.name)
+            "groups" => open_permissions(mut a, "Group", "", row.name)
+            "aliases" => { let name = row.name.clone(); return .Some(if name == "can" { .Repaint } else { a.run(if row.uid.starts_with("own/") || row.uid.starts_with("yours/") { name } else { row.uid.clone() }) }) }
+            "dir" => return .Some(if row.cells[0] == "folder" { .Folder { path: row.uid.clone() } } else { .File { path: row.uid.clone() } })
+            _ => return .None
+        }
+        return .Some(.Repaint)
+    }
+    match kind.plural {
+        "clusterroles" => open_own(mut a, "rules", "rule", false, "", row.name, "rules of cluster role ${row.name}", "")
+        "roles" => open_own(mut a, "rules", "rule", true, row.namespace_name, row.name, "rules of role ${row.namespace_name}/${row.name}", "")
+        "clusterrolebindings" | "rolebindings" => {
+            let cut = at_role.find("/") ?? 0
+            let name = at_role[cut + 1..at_role.len()].clone()
+            let place = if at_role.starts_with("ClusterRole/") { "" } else { row.namespace_name.clone() }
+            open_own(mut a, "rules", "rule", !place.is_empty(), place, name, "rules of ${if place.is_empty() { "cluster role" } else { "role" }} $name", "")
+        }
+        "serviceaccounts" => open_permissions(mut a, "ServiceAccount", row.namespace_name, row.name)
+        _ => return .None
+    }
+    .Some(.Repaint)
+}
+
+/// What Helm stored in the release or revision under the cursor.
+priv fn open_release(mut a: App, style: Style) -> Wish {
+    let top = a.pages.len() - 1
+    let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
+    let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return .Nothing }
+    let row = a.feeds[i].rows[r].clone()
+    let secrets = ekg.kube.Kind { plural: "secrets", singular: "release", name: "Secret", verbs: ["list", "watch"] }
+    let what: str = match style { .Manifest => "manifest", .Notes => "notes", _ => "values" }
+    let doc = Doc.new(Subject { kind: secrets, namespace_name: row.namespace_name.clone(), name: row.version.clone() }, style, false)
+    doc.text.title = "$what of release ${row.namespace_name}/${row.name} revision ${row.cells[0]}"
+    a.read(Subject { kind: own_kind("release", "release", true), namespace_name: row.namespace_name, name: row.name }, Reader.of_doc(doc))
+}
+
+/// Shows a local folder; `rows` hold paths as uids. A folder opened from another takes its place.
+pub fn App.show_folder(mut a: App, path: str, move rows: Vec<ekg.kube.Row>) {
+    a.folder = move rows
+    if a.pages[a.pages.len() - 1].kind.plural == "dir" { let _ = a.back() }
+    a.feeds.retain { f => f.kind.plural != "dir" }
+    open_own(mut a, "dir", "manifest", false, "", path, path, "")
+}
+
+pub fn App.show_file(mut a: App, path: str, body: str) {
+    let text = Text { title: path.clone(), dress: .Yaml }
+    text.set(body)
+    let _ = a.read(Subject { kind: own_kind("file", "file", false), namespace_name: "", name: path.clone() }, Reader.of_text(text))
+}
+
+test "our words, long and short" {
+    assert own_word("wk") == "workloads" && own_word("ctx") == "contexts" && own_word("pods") == "" && complete_own("pul") == "pulse"
+}

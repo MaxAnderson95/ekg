@@ -97,18 +97,19 @@ pub fn Catalog.on_event(mut c: Catalog, e: ekg.net.Event) -> bool {
 }
 
 /// Short names K9s adds to the server's own.
+priv const NICKNAMES: [(str, str); 8] = [
+    ("dp", "deployments"), ("sec", "secrets"), ("jo", "jobs"), ("cr", "clusterroles"), ("crb", "clusterrolebindings"), ("ro", "roles"), ("rb", "rolebindings"), ("np", "networkpolicies")
+]
+
 priv fn nickname(word: str) -> str {
-    match word {
-        "dp" => "deployments"
-        "sec" => "secrets"
-        "jo" => "jobs"
-        "cr" => "clusterroles"
-        "crb" => "clusterrolebindings"
-        "ro" => "roles"
-        "rb" => "rolebindings"
-        "np" => "networkpolicies"
-        _ => word.clone()
-    }
+    for n in NICKNAMES { if n.0 == word { return n.1.clone() } }
+    word.clone()
+}
+
+pub fn nicknames(plural: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in NICKNAMES { if n.1 == plural { out.push(n.0.clone()) } }
+    out
 }
 
 /// The kind a word names: plural, singular, short name or kind, alone or as `plural.group`.

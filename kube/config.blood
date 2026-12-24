@@ -145,6 +145,16 @@ pub fn Config.namespace_of(c: Config, name: str) -> str {
     c.contexts[i].namespace_name.clone()
 }
 
+/// The files behind it, the way `$KUBECONFIG` lists them.
+pub fn Config.source_files(c: Config) -> str { c.source.clone() }
+
+/// Reads the same files again. Keeps what it knows when they cannot be read.
+pub fn Config.reload(mut c: Config) needs { std.sys.Fs, std.sys.Env } {
+    let fresh = load_config(c.source) catch { _ => return }
+    fresh.overrides = c.overrides.clone()
+    c = move fresh
+}
+
 pub fn Config.empty() -> Config { Config {} }
 
 /// What a kubectl needs on its command line to go where we are, as whom we are.
