@@ -1,0 +1,115 @@
+/// Rows for who may do what, and for the policies that keep workloads up.
+namespace ekg.kube
+
+pub fn service_account_columns() -> Vec<Column> { [Column { title: "SECRETS", right: true, sense: .Number }, labels_column()] }
+
+pub fn service_account_row(src: [u8]) -> Row { row_of(read_meta(wire.first(src, 1)), ["${wire.count(src, 2)}"], .Good) }
+
+/// Roles and cluster roles.
+pub fn role_columns() -> Vec<Column> { [Column { title: "RULES", right: true, sense: .Number }, labels_column()] }
+
+pub fn role_row(src: [u8]) -> Row { row_of(read_meta(wire.first(src, 1)), ["${wire.count(src, 2)}"], .Good) }
+
+/// Role bindings and cluster role bindings.
+pub fn binding_columns() -> Vec<Column> { [Column { title: "ROLE", key: 'R' }, Column { title: "KIND", key: 'K' }, Column { title: "SUBJECTS" }, labels_column()] }
+
+pub fn binding_row(src: [u8]) -> Row {
+    let role = wire.first(src, 3)
+    let kinds: Vec<str> = []
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num != 2 { continue }
+        let kind = match wire.text(wire.first(f.bytes, 1)) { "ServiceAccount" => "SvcAcct", other => other }
+        if !kinds.contains(kind) { kinds.push(kind) }
+        let place = wire.text(wire.first(f.bytes, 4))
+        let name = wire.text(wire.first(f.bytes, 3))
+        names.push(if place.is_empty() { name } else { "$place/$name" })
+    }
+    row_of(read_meta(wire.first(src, 1)), [
+        "${wire.text(wire.first(role, 2))}/${wire.text(wire.first(role, 3))}", std.text.join(kinds, ","), std.text.join(names, ",")
+    ], .Good)
+}
+
+pub fn disruption_budget_columns() -> Vec<Column> {
+    [
+        Column { title: "MIN-AVAILABLE", right: true }, Column { title: "MAX-UNAVAILABLE", right: true }, Column { title: "ALLOWED-DISRUPTIONS", right: true, tone: true, sense: .Number, key: 'D' }
+        number_column("CURRENT", 'C'), number_column("DESIRED", 0), number_column("EXPECTED", 0), Column { title: "SELECTOR", wide: true }, labels_column()
+    ]
+}
+
+pub fn disruption_budget_row(src: [u8]) -> Row {
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let least = int_or_text(wire.first(spec, 1))
+    let most = int_or_text(wire.first(spec, 3))
+    let allowed = wire.number(status, 3)
+    let current = wire.number(status, 4)
+    let desired = wire.number(status, 5)
+    let expected = wire.number(status, 6)
+    let pods = selector_text(wire.first(spec, 2))
+    // With nothing left to disrupt, draining a node hangs.
+    let health: Health = if current < desired { .Bad } else if allowed == 0 && expected > 0 { .Busy } else { .Good }
+    let row = row_of(read_meta(wire.first(src, 1)), [
+        if least.is_empty() { "N/A" } else { least }, if most.is_empty() { "N/A" } else { most }, "$allowed", "$current", "$desired", "$expected", pods.clone()
+    ], health)
+    row.pods = pods
+    row
+}
+
+pub fn autoscaler_columns() -> Vec<Column> {
+    [
+        Column { title: "REFERENCE" }, Column { title: "TARGETS" }, number_column("MINPODS", 0), number_column("MAXPODS", 0)
+        Column { title: "REPLICAS", right: true, tone: true, sense: .Number, key: 'R' }, labels_column()
+    ]
+}
+
+/// The part of a metric that names its numbers: field 7 wraps a container's resource, 4 a pod's.
+priv fn metric_part(metric: [u8]) -> (u32, [u8]) from { metric } {
+    for num in [2u32, 3, 4, 5, 7] {
+        let part = wire.first(metric, num)
+        if part.len() > 0 { return (num, part) }
+    }
+    (0, metric[0..0])
+}
+
+priv fn quantity_field(src: [u8], num: u32) -> str { wire.text(wire.first(wire.first(src, num), 1)) }
+
+/// `cpu: 80%/50%`: what a metric is, and what it should be.
+priv fn target_text(spec: [u8], status: [u8], nth: u64) -> str {
+    let (num, part) = metric_part(spec)
+    let target = wire.first(part, 2)
+    let current: [u8] = status[0..0]
+    let at: u64 = 0
+    let seen: u64 = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num != 5 { continue }
+        if seen == nth { let (_, found) = metric_part(f.bytes); current = wire.first(found, 2) }
+        seen += 1
+    }
+    let label = if num == 4 || num == 7 { "${wire.text(wire.first(part, 1))}: " } else { "" }
+    if wire.count(target, 4) > 0 {
+        let have = if wire.count(current, 3) > 0 { "${wire.number(current, 3)}%" } else { "<unknown>" }
+        return "$label$have/${wire.number(target, 4)}%"
+    }
+    let average = quantity_field(target, 3)
+    let have = if average.is_empty() { quantity_field(current, 1) } else { quantity_field(current, 2) }
+    let suffix = if !average.is_empty() && (num == 2 || num == 5) { " (avg)" } else { "" }
+    "$label${if have.is_empty() { "<unknown>" } else { have }}/${if average.is_empty() { quantity_field(target, 2) } else { average }}$suffix"
+}
+
+pub fn autoscaler_row(src: [u8]) -> Row {
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let goal = wire.first(spec, 1)
+    let targets: Vec<str> = []
+    let at: u64 = 0
+    while wire.next(spec, mut at) is .Some(f) { if f.num == 4 { targets.push(target_text(f.bytes, status, targets.len())) } }
+    let most = wire.number(spec, 3)
+    let now = wire.number(status, 3)
+    let stuck = condition(status, 6, "AbleToScale") == "False" || condition(status, 6, "ScalingActive") == "False"
+    row_of(read_meta(wire.first(src, 1)), [
+        "${wire.text(wire.first(goal, 1))}/${wire.text(wire.first(goal, 2))}", if targets.is_empty() { "<none>" } else { std.text.join(targets, ", ") }
+        if wire.count(spec, 2) > 0 { "${wire.number(spec, 2)}" } else { "<unset>" }, "$most", "$now"
+    ], if stuck { .Bad } else if now >= most { .Busy } else { .Good })
+}

@@ -113,6 +113,14 @@ pub fn Catalog.find(c: Catalog, typed: str) -> Option<Kind> {
     .None
 }
 
+/// The kind an object says it is, in the version the server prefers.
+pub fn Catalog.of_object(c: Catalog, name: str, api_version: str) -> Option<Kind> {
+    let cut = api_version.find("/") catch { _ => 0 }
+    let group: view str = api_version[0..cut]
+    for k in c.kinds { if k.name == name && k.group == group { return .Some(k.clone()) } }
+    .None
+}
+
 /// The shortest plural that starts with what was typed.
 pub fn Catalog.complete(c: Catalog, typed: str) -> str {
     let best = ""
@@ -132,5 +140,6 @@ test "reads discovery and finds kinds by any of their names" {
         let found = c.find(word)
         assert found is .Some(k) && k.version == "v1" && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
     }
+    assert c.of_object("Deployment", "apps/v1beta1") is .Some(_) && c.of_object("Deployment", "v1") is .None
     assert c.find("nolist") is .None && c.complete("dep") == "deployments"
 }

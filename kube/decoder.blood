@@ -1,0 +1,101 @@
+/// Which kinds ekg reads itself. Those come as protobuf, which is smaller and quicker, and get
+/// their own columns and health; every other kind is shown the way the server lays it out.
+///
+/// Config maps and secrets are left to the server on purpose: its table has every column there is
+/// to show, while their protobuf carries every value too, megabytes where Helm keeps releases.
+namespace ekg.kube
+
+@derive(Copy)
+pub enum Decoder {
+    Pod, Node, Namespace, Event, Service, ServiceAccount, Volume, Claim,
+    Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, EndpointSlice, Ingress,
+    NetworkPolicy, StorageClass, Role, Binding, DisruptionBudget, Autoscaler, Definition
+}
+
+/// The decoder for a kind, or none when the server's table is to be used.
+pub fn decoder_of(k: Kind) -> Option<Decoder> {
+    let d: Decoder = match "${k.group}/${k.version}/${k.plural}" {
+        "/v1/pods" => .Pod
+        "/v1/nodes" => .Node
+        "/v1/namespaces" => .Namespace
+        "/v1/events" => .Event
+        "/v1/services" => .Service
+        "/v1/serviceaccounts" => .ServiceAccount
+        "/v1/persistentvolumes" => .Volume
+        "/v1/persistentvolumeclaims" => .Claim
+        "apps/v1/deployments" => .Deployment
+        "apps/v1/statefulsets" => .StatefulSet
+        "apps/v1/daemonsets" => .DaemonSet
+        "apps/v1/replicasets" => .ReplicaSet
+        "batch/v1/jobs" => .Job
+        "batch/v1/cronjobs" => .CronJob
+        "discovery.k8s.io/v1/endpointslices" => .EndpointSlice
+        "networking.k8s.io/v1/ingresses" => .Ingress
+        "networking.k8s.io/v1/networkpolicies" => .NetworkPolicy
+        "storage.k8s.io/v1/storageclasses" => .StorageClass
+        "rbac.authorization.k8s.io/v1/roles" | "rbac.authorization.k8s.io/v1/clusterroles" => .Role
+        "rbac.authorization.k8s.io/v1/rolebindings" | "rbac.authorization.k8s.io/v1/clusterrolebindings" => .Binding
+        "policy/v1/poddisruptionbudgets" => .DisruptionBudget
+        "autoscaling/v2/horizontalpodautoscalers" => .Autoscaler
+        "apiextensions.k8s.io/v1/customresourcedefinitions" => .Definition
+        _ => return .None
+    }
+    .Some(d)
+}
+
+pub fn Decoder.columns(d: Decoder) -> Vec<Column> {
+    match d {
+        .Pod => pod_columns()
+        .Node => node_columns()
+        .Namespace => namespace_columns()
+        .Event => event_columns()
+        .Service => service_columns()
+        .ServiceAccount => service_account_columns()
+        .Volume => volume_columns()
+        .Claim => claim_columns()
+        .Deployment => deployment_columns()
+        .StatefulSet => stateful_set_columns()
+        .DaemonSet => daemon_set_columns()
+        .ReplicaSet => replica_set_columns()
+        .Job => job_columns()
+        .CronJob => cron_job_columns()
+        .EndpointSlice => endpoint_slice_columns()
+        .Ingress => ingress_columns()
+        .NetworkPolicy => network_policy_columns()
+        .StorageClass => storage_class_columns()
+        .Role => role_columns()
+        .Binding => binding_columns()
+        .DisruptionBudget => disruption_budget_columns()
+        .Autoscaler => autoscaler_columns()
+        .Definition => definition_columns()
+    }
+}
+
+/// The row of one encoded object.
+pub fn Decoder.row(d: Decoder, src: [u8]) -> Row {
+    match d {
+        .Pod => pod_row(src)
+        .Node => node_row(src)
+        .Namespace => namespace_row(src)
+        .Event => event_row(src)
+        .Service => service_row(src)
+        .ServiceAccount => service_account_row(src)
+        .Volume => volume_row(src)
+        .Claim => claim_row(src)
+        .Deployment => deployment_row(src)
+        .StatefulSet => stateful_set_row(src)
+        .DaemonSet => daemon_set_row(src)
+        .ReplicaSet => replica_set_row(src)
+        .Job => job_row(src)
+        .CronJob => cron_job_row(src)
+        .EndpointSlice => endpoint_slice_row(src)
+        .Ingress => ingress_row(src)
+        .NetworkPolicy => network_policy_row(src)
+        .StorageClass => storage_class_row(src)
+        .Role => role_row(src)
+        .Binding => binding_row(src)
+        .DisruptionBudget => disruption_budget_row(src)
+        .Autoscaler => autoscaler_row(src)
+        .Definition => definition_row(src)
+    }
+}
