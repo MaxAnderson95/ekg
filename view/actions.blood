@@ -688,6 +688,12 @@ pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward 
 /// Forgets questions and answers about a cluster we have left.
 pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
 
+/// Columns its news takes at the end of the bottom line.
+pub fn Actions.width(s: Actions) -> u64 {
+    let (line, _) = s.news(palette(s.colors))
+    if line.is_empty() { 0 } else { line.str_width() + 2 }
+}
+
 /// Paints the question, or on the last line how things are going.
 pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
     if g.rows < 5 || g.cols < 30 { return }
@@ -720,6 +726,5 @@ priv fn Actions.news(s: Actions, p: Palette) -> (str, terminal.Color) {
         let more = if s.chores.len() > 1 { ", and ${s.chores.len() - 1} more" } else { "" }
         return ("${if c.visit is .Copy { "copying ${c.about}" } else { "running ${c.program}" }}$more", p.busy)
     }
-    if s.read_only { return ("read-only", p.muted) }
     ("", p.muted)
 }

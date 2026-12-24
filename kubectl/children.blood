@@ -9,7 +9,7 @@ priv const LEASH: str = r#"exec 3<&0; kubectl "$@" </dev/null & p=$!; { read _ <
 priv struct Running { id: u64, child: std.sys.IoChild }
 
 /// A quiet command on its way.
-priv struct Chore { id: u64, ending: Ending }
+priv struct Chore { id: u64, ending: Ending, since: i64, into: str }
 
 /// A tunnel as the list shows it, kept after it died so that the reason can be read.
 priv struct Record {
@@ -66,7 +66,7 @@ priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Comma
     if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
     if s.program == "helm" { for a in ["--kube-context", context.clone()] { std.sys.arg(mut cmd, a) } }
     // No shell is there to do it for a path typed into a dialog.
-    for a in s.args { std.sys.arg(mut cmd, if s.visit is .Copy && a.starts_with("~/") { "${home_of(c.env)}${a[1..a.len()]}" } else { a.clone() }) }
+    for a in s.args { std.sys.arg(mut cmd, if s.visit is .Copy { c.at_home(a) } else { a.clone() }) }
     cmd.env = .Some(c.env.clone())
     cmd
 }
@@ -98,10 +98,12 @@ priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys
 
 priv fn home_of(env: Vec<str>) -> str { for e in env { if e.starts_with("HOME=") { return e[5..e.len()].clone() } } else { "" } }
 
+priv fn Children.at_home(c: Children, path: str) -> str { if path.starts_with("~/") { "${home_of(c.env)}${path[1..path.len()]}" } else { path.clone() } }
+
 /// Runs a command out of sight. `listen` tells how it ended.
-pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.sys.Process } {
+pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.sys.Process, std.sys.Clock } {
     let cmd = c.command(context, s)
-    let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "", command: s.line(), theirs: s.theirs, speaks: s.speaks } }
+    let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "", command: s.line(), theirs: s.theirs, speaks: s.speaks }, since: std.time.wall_ns(), into: c.at_home(s.into) }
     c.next_id += 1
     // Out of sight there is nobody to answer it.
     let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
@@ -113,9 +115,16 @@ pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.s
 }
 
 /// The quiet commands that are over.
-pub fn Children.endings(mut c: Children) -> Vec<Ending> {
+pub fn Children.endings(mut c: Children) -> Vec<Ending> needs { std.sys.Fs } {
     let out: Vec<Ending> = []
-    for x in c.chores { if x.id == 0 { out.push(x.ending.clone()) } }
+    for x in mut c.chores {
+        if x.id != 0 { continue }
+        if x.ending.code == 0 && !x.into.is_empty() && !has_arrived(x.into, x.since) {
+            x.ending.code = 1
+            x.ending.said.push("\nNothing arrived. Is that path in the container?")
+        }
+        out.push(x.ending.clone())
+    }
     c.chores.retain { x => x.id != 0 }
     out
 }

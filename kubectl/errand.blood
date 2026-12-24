@@ -23,6 +23,8 @@ pub struct Session {
     pub banner: str
     /// The object it is about, for the message afterwards.
     pub about: str
+    /// Where a download goes.
+    pub into: str = ""
 }
 
 /// The command as the user would type it, for reading only.
@@ -99,6 +101,7 @@ pub fn copy_session(pod: ekg.kube.Target, container: str, far: str, near: str, d
     Session {
         visit: .Copy, about: if down { "$far of ${pod.label()} to $near" } else { "$near to $far of ${pod.label()}" }, banner: ""
         // As many retries as K9s asks for: each goes on where the last one stopped.
+        into: if down { near.clone() } else { "" }
         args: ["cp", from, to, "-c", container.clone(), "--no-preserve=${!keep_owner}", "--retries=999"]
     }
 }

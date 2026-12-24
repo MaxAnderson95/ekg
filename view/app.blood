@@ -530,9 +530,8 @@ pub fn App.errand(mut a: App) -> ekg.kubectl.Errand { a.actions.errand() }
 /// A session that had the terminal is over.
 pub fn App.returned(mut a: App, e: ekg.kubectl.Ending) {
     a.actions.returned(e)
-    // What was worked out once may no longer hold.
-    let top = a.pages.len() - 1
-    if a.pages[top].kind.group == OWN && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].refresh() }
+    // What was worked out once may no longer hold, on the pages under this one either.
+    for f in mut a.feeds { if f.is_worked_out() { f.refresh() } }
 }
 
 /// The user's own keys, aliases and plugins as they are in the context about to be entered.
@@ -754,7 +753,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     if a.actions.read_only { about.push("read-only") }
     about.push(context.clone())
     if !a.catalog.server_version.is_empty() { about.push(a.catalog.server_version.clone()) }
-    let f = Frame { context: std.text.join(about, "  "), state: .Live, problem: said.clone(), now, colors: a.colors, limits: a.settings.limits, bare: a.bare, crumbs: if a.crumbs { crumbs_of(a.pages) } else { "" } }
+    let f = Frame { context: std.text.join(about, "  "), state: .Live, problem: said.clone(), now, colors: a.colors, limits: a.settings.limits, bare: a.bare, crumbs: if a.crumbs { crumbs_of(a.pages) } else { "" }, taken: a.actions.width() }
     if !a.pages[top].reader.is_empty() {
         a.pages[top].reader[0].paint(mut g, f)
     } else {

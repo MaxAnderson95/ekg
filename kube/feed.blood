@@ -173,6 +173,9 @@ pub fn Feed.settle(mut f: Feed) {
     }
 }
 
+/// Whether its rows are the outcome of a few answers, which nothing keeps up to date.
+pub fn Feed.is_worked_out(f: Feed) -> bool { !f.report.is_empty() }
+
 /// Asks everything again.
 pub fn Feed.refresh(mut f: Feed) {
     f.generation = 0

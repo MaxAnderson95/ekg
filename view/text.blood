@@ -404,11 +404,12 @@ priv fn paint_typed(mut g: terminal.Grid, typed: str, typing: bool, tally: str, 
     if next + tally.str_width() + 2 < g.cols { let _ = terminal.put_str(mut g, next + 2, foot, tally, terminal.style_fg(p.muted)) }
 }
 
-priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>, crumbs: str, p: Palette) {
+priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>, f: Frame, p: Palette) {
     let x: u64 = 1
-    let room = g.cols
+    let room = if f.taken < g.cols { g.cols - f.taken } else { 0 }
+    let crumbs: view str = f.crumbs
     let long = crumbs.str_width() + 2
-    if long > 2 && long * 2 < g.cols { room = g.cols - long; let _ = terminal.put_str(mut g, room, g.rows - 1, crumbs, terminal.style_fg(p.muted)) }
+    if f.taken == 0 && long > 2 && long * 2 < g.cols { room = g.cols - long; let _ = terminal.put_str(mut g, room, g.rows - 1, crumbs, terminal.style_fg(p.muted)) }
     for h in hints {
         if x + h.text.str_width() >= room { break }
         x = terminal.put_str(mut g, x, g.rows - 1, h.text, terminal.style_fg(if h.on { p.accent } else { p.muted })) + 2
@@ -452,7 +453,7 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
     }
     if t.typing || t.is_searching() && !t.full {
         paint_typed(mut g, t.needle.text, t.typing, if !t.tally.is_empty() { t.tally.clone() } else if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" }, p)
-    } else if !t.full && !bare { paint_hints(mut g, t.hints, f.crumbs, p) }
+    } else if !t.full && !bare { paint_hints(mut g, t.hints, f, p) }
 }
 
 priv fn press(mut t: Text, code: u32) { let _ = t.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
