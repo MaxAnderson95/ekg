@@ -434,6 +434,18 @@ priv fn Sheet.containers(mut s: Sheet, spec: std.json.Value, o: std.json.Value) 
     }
 }
 
+/// `of service account token, config map kube-root-ca.crt`.
+priv fn projected_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if look(v, "sources") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(source) = all.at_view(i) else { continue }
+            for key in keys(source) { out.push("${std.text.ascii_lower_str(spelled(key))} ${say(source, "$key.name")}".trim().clone()) }
+        }
+    }
+    "of ${std.text.join(out, ", ")}"
+}
+
 priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
     if look(spec, "volumes") is .Some(all) && all.len() > 0 {
         s.heading(0, "Volumes")
@@ -443,7 +455,7 @@ priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
                 let .Some(source) = v.get_view(key) else { continue }
                 if key == "name" { continue }
                 let what = say(v, "$key.${match key { "secret" => "secretName", "persistentVolumeClaim" => "claimName", "hostPath" => "path", "nfs" => "path", _ => "name" }}")
-                s.pair(1, say(v, "name"), "${spelled(key)} ${if what.is_empty() { brief(source) } else { what }}")
+                s.pair(1, say(v, "name"), "${spelled(key)} ${if key == "projected" { projected_text(source) } else if what.is_empty() { brief(source) } else { what }}")
             }
         }
         s.flush()

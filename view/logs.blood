@@ -80,10 +80,9 @@ priv fn Logs.count_shown(v: Logs, from: u64) -> u64 {
     n
 }
 
-/// Puts new lines where their time belongs, and forgets the oldest beyond the cap. Answers whether
-/// anything changed.
-pub fn Logs.settle(mut v: Logs) -> bool {
-    if v.follow.fresh.is_empty() { return false }
+/// Puts new lines where their time belongs, and forgets the oldest beyond the cap.
+priv fn Logs.settle(mut v: Logs) {
+    if v.follow.fresh.is_empty() { return }
     let fresh = std.mem.take(mut v.follow.fresh)
     let named = v.follow.is_wide() || v.follow.sources.len() > 1
     if named != v.named { v.named = named; v.show_all() }
@@ -123,7 +122,6 @@ pub fn Logs.settle(mut v: Logs) -> bool {
         v.kept.drop_front(extra)
         v.text.cut_front(shown)
     }
-    true
 }
 
 pub fn Logs.tend(mut v: Logs, mut l: ekg.kube.Link, now: u64) {
@@ -200,6 +198,7 @@ priv fn Logs.set_hints(mut v: Logs) {
 }
 
 pub fn Logs.paint(mut v: Logs, mut g: terminal.Grid, move f: Frame) {
+    v.settle()
     if f.problem.is_empty() { f.problem = v.follow.problem.clone() }
     if f.problem.is_empty() && v.follow.left_out > 0 { f.problem = "too many containers: ${v.follow.left_out} are left out" }
     if !v.follow.is_reading() && f.problem.is_empty() { f.state = .Loading }

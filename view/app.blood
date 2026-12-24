@@ -156,6 +156,8 @@ priv fn App.open_containers(mut a: App, namespace_name: str, pod: str) {
     a.open(ekg.kube.containers_kind(), namespace_name, ekg.kube.only_named(pod), "")
     let top = a.pages.len() - 1
     a.pages[top].pod = pod.clone()
+    // In the order they run.
+    a.pages[top].table.sort_by = 3
     a.pages[top].table.title = "containers of $namespace_name/$pod"
 }
 

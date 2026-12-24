@@ -216,14 +216,21 @@ priv fn log_path(f: Follow, s: LogSource, tail: u64) -> str {
 @derive(Eq, Show)
 priv enum Step { Leave, Say { what: str }, Read { run: str } }
 
+/// Whether this is the first container of its pod.
+priv fn is_first(f: Follow, s: LogSource) -> bool {
+    for other in f.sources { if other.uid == s.uid { return other.container == s.container } }
+    true
+}
+
 priv fn next_step(f: Follow, s: LogSource, now: u64) -> Step {
     let run: view str = if f.previous { s.state.run_before } else { s.state.run }
-    // A pod that is gone took its log with it.
-    if s.gone { return .Say { what: "the pod is gone" } }
+    // A pod that is gone took its log with it, all its containers' at once.
+    if s.gone { return if is_first(f, s) { .Say { what: "the pod is gone" } } else { .Leave } }
     if run.is_empty() { return if f.previous { .Leave } else { .Say { what: "nothing to read yet: ${s.state.state}" } } }
     if run == s.reading {
         if s.done {
             if f.previous || f.since is .Head { return .Leave }
+            if s.state.role is .Init && s.state.state == "Completed" { return .Leave }
             if !s.state.running { return .Say { what: "ended: ${s.state.state}" } }
         }
         if s.retry_at > now { return .Leave }
