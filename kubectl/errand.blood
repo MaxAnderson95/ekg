@@ -1,9 +1,9 @@
 /// What the app asks of kubectl: the few things that need the user's own terminal or a tunnel of
-/// their own. The app only describes them; `Children` runs them.
+/// their own; and of the Mac's clipboard. The app only describes them; `Children` runs them.
 namespace ekg.kubectl
 
 @derive(Copy, Eq, Show)
-pub enum Visit { Shell, Attach, Edit, Copy, Run }
+pub enum Visit { Shell, Attach, Edit, Copy, Clip, Run }
 
 /// bash where there is one, else sh.
 priv const SHELL: str = "command -v bash >/dev/null && exec bash || exec sh"
@@ -25,6 +25,8 @@ pub struct Session {
     pub about: str
     /// Where a download goes.
     pub into: str = ""
+    /// What it reads from its stdin when it runs quietly.
+    pub input: str = ""
 }
 
 /// The command as the user would type it, for reading only.
@@ -108,6 +110,12 @@ pub fn copy_session(pod: ekg.kube.Target, container: str, far: str, near: str, d
     }
 }
 
+/// Puts text on the clipboard of the Mac we run on. `about` is what the user reads once it is there.
+pub fn clip_session(text: str, about: str) -> Session {
+    // Without a UTF-8 locale, which not every terminal sets, pbcopy takes the bytes for Mac Roman.
+    Session { visit: .Clip, program: "env", args: ["LC_ALL=en_US.UTF-8", "pbcopy"], banner: "", about: about.clone(), input: text.clone() }
+}
+
 /// The editor to use, as `$KUBE_EDITOR`. kubectl runs it, and we listen to kubectl's stderr, so
 /// the editor's own goes straight to the terminal. The quotes make kubectl use a shell for that.
 pub fn editor_of(env: Vec<str>) -> str {
@@ -152,6 +160,7 @@ pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
             for l in useful_lines("${e.printed}\n${e.said}") { if !l.contains("removing leading '/'") { bad.push(l.clone()) } }
             if e.code == 0 && bad.is_empty() { ("", ["copied ${e.about}"]) } else { ("Not copied: ${e.about}", if bad.is_empty() { ["It ended with code ${e.code}."] } else { bad }) }
         }
+        .Clip => if e.code == 0 { ("", [e.about.clone()]) } else { ("Not copied", if lines.is_empty() { ["pbcopy ended with code ${e.code}."] } else { lines }) }
         .Edit => {
             if e.said.contains("stored to") { return ("Not applied: ${e.about}", lines) }
             if e.said.contains("cancelled") || e.said.contains("no changes") { return ("", ["nothing changed in ${e.about}"]) }
@@ -184,6 +193,10 @@ test "only real failures are reported after a session" {
     assert copy.verdict() == ("", ["copied /x"])
     copy.printed = "tar: /x: No such file or directory\n"
     assert copy.verdict().0 == "Not copied: /x"
+    let clip = Ending { visit: .Clip, about: "copied", code: 0, seconds: 0, said: "" }
+    assert clip.verdict() == ("", ["copied"])
+    clip.code = 1
+    assert clip.verdict() == ("Not copied", ["pbcopy ended with code 1."])
 }
 
 test "the editor is found in K9s's order" {

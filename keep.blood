@@ -1,14 +1,23 @@
 /// Takes text out of the program: to the clipboard, or to a file.
 namespace ekg.keep
 
+/// Whether the clipboard is the one of the Mac we run on. Its own command then reaches it from any
+/// terminal, while a tmux with its usual settings drops the sequence `copy` sends.
+pub fn has_mac_clipboard() -> bool needs { std.sys.Env } { std.os.target() is .MacOs && !terminal.caps_from_env().remote }
+
+/// What to tell the user about text that is on the clipboard.
+pub fn copied(text: str) -> str {
+    let lines = text.count("\n")
+    if lines > 1 { "copied $lines lines" } else { "copied" }
+}
+
 /// Asks the terminal to put the text on the clipboard, which works over SSH too. Answers what to
 /// tell the user.
 pub fn copy(mut host: terminal.Host, text: str) -> str needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
     let bytes = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
     if bytes.len() == 0 { return "too much to copy: save it with Ctrl-S" }
     let _ = host.write(bytes)
-    let lines = text.count("\n")
-    if lines > 1 { "copied $lines lines" } else { "copied" }
+    copied(text)
 }
 
 /// `name-20261224-181500.yaml`.

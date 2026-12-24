@@ -6,7 +6,8 @@ namespace ekg.kubectl
 /// death closes it and the watcher kills kubectl.
 priv const LEASH: str = r#"exec 3<&0; kubectl "$@" </dev/null & p=$!; { read _ <&3; kill $p; } >/dev/null 2>&1 & exec 3<&-; wait $p"#
 
-priv struct Running { id: u64, child: std.sys.IoChild }
+/// `input` is what its stdin still has to get, from `fed` on.
+priv struct Running { id: u64, child: std.sys.IoChild, input: str = "", fed: u64 = 0 }
 
 /// A quiet command on its way.
 priv struct Chore { id: u64, ending: Ending, since: i64, into: str }
@@ -110,6 +111,19 @@ priv fn home_of(env: Vec<str>) -> str { for e in env { if e.starts_with("HOME=")
 
 priv fn Children.at_home(c: Children, path: str) -> str { if path.starts_with("~/") { "${home_of(c.env)}${path[1..path.len()]}" } else { path.clone() } }
 
+/// Gives a child as much of its input as it takes without waiting, and closes its stdin after the
+/// last of it.
+priv fn feed(mut r: Running) needs { std.sys.Process } {
+    if r.input.is_empty() { return }
+    let raw: [u8] = r.input
+    while r.fed < raw.len() {
+        // One that stopped reading is about to end, and its ending says why.
+        r.fed += r.child.write_some(raw[r.fed..raw.len()]) catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { return } else { break } }
+    }
+    r.child.close_stdin()
+    r.input = ""
+}
+
 /// Runs a command out of sight. `listen` tells how it ended.
 pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.sys.Process, std.sys.Clock } {
     let cmd = c.command(context, s)
@@ -118,9 +132,13 @@ pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.s
     let refusal = c.refusal(s)
     if !refusal.is_empty() { chore.ending.said = refusal; chore.id = 0; c.chores.push(move chore); return }
     // Out of sight there is nobody to answer it.
-    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: if s.input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
     match move made {
-        .Ok(child) => std.Vec.push_linear<Running>(mut c.running, Running { id: chore.id, child: move child })
+        .Ok(child) => {
+            let running = Running { id: chore.id, child: move child, input: s.input.clone() }
+            feed(mut running)
+            std.Vec.push_linear<Running>(mut c.running, move running)
+        }
         .Err(e) => { chore.ending.said = why_not(s.program, e); chore.id = 0 }
     }
     c.chores.push(move chore)
@@ -145,6 +163,12 @@ pub fn Children.endings(mut c: Children) -> Vec<Ending> needs { std.sys.Fs } {
 pub fn Children.is_busy(c: Children) -> bool {
     if !c.chores.is_empty() { return true }
     for r in c.records { if !r.ended && r.open.is_empty() { return true } }
+    false
+}
+
+/// Whether a process still waits for input of ours. It takes a pipe's worth at a time.
+pub fn Children.is_feeding(c: Children) -> bool {
+    for i in 0..c.running.len_linear() { if !c.running[i].input.is_empty() { return true } }
     false
 }
 
@@ -221,6 +245,7 @@ pub fn Children.listen(mut c: Children, mut opened: Vec<str>, mut died: Vec<str>
     let changed = false
     let gone: Vec<u64> = []
     for i in 0..c.running.len_linear() {
+        feed(mut c.running[i])
         let out = std.bytes.Bytes.new()
         let err = std.bytes.Bytes.new()
         let _ = c.running[i].child.read_stdout_within(mut out, 0) catch { _ => 0 }
@@ -341,6 +366,20 @@ test "a tunnel's row shows where it listens, then why it died" {
     assert c.rows()[0].cells[4] == "error: lost connection to pod" && c.rows()[0].uid == "7"
     let Children { running, .. } = move c
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
+}
+
+test "a quiet command gets all of its input, however much more than a pipe holds" {
+    provide { std.sys.Host } {
+        let c = Children { config: ekg.kube.Config.empty(), env: ["PATH=/usr/bin:/bin"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+        c.quietly("", Session { visit: .Clip, program: "wc", args: ["-c"], banner: "", about: "", input: "0123456789".repeat(100_000) })
+        assert c.is_feeding()
+        let over: Vec<Ending> = []
+        let give_up = std.perf.now_ns() + 10_000_000_000
+        while over.is_empty() && std.perf.now_ns() < give_up { let opened: Vec<str> = []; let died: Vec<str> = []; let _ = c.listen(mut opened, mut died); over = c.endings() }
+        assert over.len() == 1 && over[0].code == 0 && over[0].printed.trim() == "1000000"
+        assert !c.is_feeding()
+        c.close()
+    }
 }
 
 test "a command of the user's is steered to our cluster unless it names another" {
