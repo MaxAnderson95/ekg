@@ -220,17 +220,18 @@ pub fn Settings.colors(mut s: Settings, skin: str) -> Colors needs { std.sys.Fs 
     c
 }
 
-priv fn put(path: str, body: str) needs { std.sys.Fs } {
+priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw: [u8] = body
-    let _ = try std.sys.Fs.write(path, raw.to_vec())
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, raw.to_vec())?
 }
 
 test "reads K9s's own files, anchors included" {
     provide { std.sys.MemFs() } {
-        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}}\n")
-        put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")
-        put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")
-        put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")
+        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}}\n")?
+        put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
+        put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
+        put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
         let s = load(["/k", "/none"])
         assert s.problems.is_empty()
         assert s.read_only
