@@ -63,13 +63,16 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     else if !enter.is_empty() { out.push(("Enter", enter)) }
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
-    if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }
-    if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")); out.push(("F", "port-forward")) }
+    if pods || ekg.kube.picks_pods(k) || k.plural == "cronjobs" { out.push(("l", "logs")); out.push(("p", "previous logs")) }
+    if k.plural == "containers" {
+        if !a.actions.read_only { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")) }
+        out.push(("F", "port-forward"))
+    }
     for code in "esaritczuF".chars() {
-        if plan_for(k, code, false) is .Some(p) { let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
+        if plan_for(k, code, false) is .Some(p) { if a.actions.read_only && !(p is .Forward) { continue }; let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
     }
     for code in "dkl".chars() {
-        if plan_for(k, code, true) is .Some(p) { let key = "Ctrl-"; std.text.push_scalar(mut key, code - 32); out.push((key, plan_words(p))) }
+        if plan_for(k, code, true) is .Some(p) { if a.actions.read_only { continue }; let key = "Ctrl-"; std.text.push_scalar(mut key, code - 32); out.push((key, plan_words(p))) }
     }
     if k.plural == "secrets" { out.push(("x", "decode")) }
     if k.plural == "pods" { out.push(("o", "its node")) }

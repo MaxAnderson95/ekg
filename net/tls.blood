@@ -8,6 +8,7 @@ priv const VERIFY_NONE: i32 = 0
 priv const VERIFY_PEER: i32 = 1
 priv const CTRL_EXTRA_CHAIN_CERT: i32 = 14
 priv const CTRL_MODE: i32 = 33
+priv const CTRL_READ_AHEAD: i32 = 41
 priv const CTRL_SET_HOST_NAME: i32 = 55
 priv const CTRL_SET_MIN_PROTO: i32 = 123
 priv const TLS1_2: i64 = 0x0303
@@ -143,6 +144,9 @@ priv fn use_identity(ctx: std.ffi.MutPtr<u8>, cert_pem: str, key_pem: str) needs
 priv fn configure(ctx: std.ffi.MutPtr<u8>, config: Config) needs { Native } fails { Error } {
     let _ = Native.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_2, .None)
     let _ = Native.ctx_ctrl(ctx, CTRL_MODE, MODE_PARTIAL_AND_MOVING, .None)
+    // Without it OpenSSL makes two system calls for every record, and a followed log sends a record
+    // for every line. Whoever reads must go on until `WantRead`: what is held here wakes no poll.
+    let _ = Native.ctx_ctrl(ctx, CTRL_READ_AHEAD, 1, .None)
     Native.ctx_set_verify(ctx, if config.insecure { VERIFY_NONE } else { VERIFY_PEER }, .None)
     if config.ca.is_empty() {
         let _ = Native.ctx_default_paths(ctx)

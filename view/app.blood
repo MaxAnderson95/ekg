@@ -43,6 +43,7 @@ pub struct App {
     priv waiting: str = ""
     /// Closed pages whose streams still have to be stopped.
     priv leaving: Vec<Reader> = []
+    priv ahead: Ahead = Ahead {}
     pub actions: Actions = Actions {}
     /// The context we are on, and the kubeconfig files it came from.
     priv context: str = ""
@@ -173,8 +174,9 @@ pub fn App.memoirs(a: App, now: i64) -> Vec<(str, str)> {
 
 /// Starts on a list while its name is being typed, so that it is there on Enter.
 priv fn App.anticipate(mut a: App, line: str) {
-    let word = line.trim()
-    if word.contains(" ") || !own_word(word).is_empty() || a.settings.aliases.contains(word) { return }
+    // What comes after the first word is mostly a namespace, so their names are fetched to complete it.
+    let word = if line.contains(" ") { "namespaces" } else { line.trim() }
+    if !own_word(word).is_empty() || a.settings.aliases.contains(word) { return }
     let .Some(kind) = a.catalog.find(word) else { return }
     if !kind.can("list") { return }
     let p = page_of(a, kind, a.namespace_name, "", "", std.text.ascii_lower_str(word))
@@ -205,6 +207,27 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     if a.pages[top].reader.is_empty() && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].measure(mut l, std.perf.now_ns()) }
     for i in 0..top { for r in mut a.pages[i].reader { r.pause(mut l) } }
     for r in mut a.pages[top].reader { r.tend(mut l, now) }
+    let here = a.with_version()
+    a.ahead.look(mut l, here, now)
+}
+
+/// The longest the owner may sleep, in milliseconds, before calling `tend` again.
+pub fn App.patience(a: App, now: u64) -> i32 { a.ahead.patience(now) }
+
+/// The object under the cursor and the version the list shows.
+priv fn App.with_version(a: App) -> Option<(Subject, str)> {
+    if !a.pages[a.pages.len() - 1].reader.is_empty() { return .None }
+    let .Some((i, r)) = under_cursor(a) else { return .None }
+    // Rows from last time have none: they say nothing about what the server has now.
+    if a.feeds[i].rows[r].version.is_empty() { return .None }
+    let .Some(s) = a.under_cursor() else { return .None }
+    .Some((s, a.feeds[i].rows[r].version.clone()))
+}
+
+/// What was fetched ahead about the object under the cursor.
+priv fn App.early(mut a: App, form: Form) -> ekg.kube.Fetch {
+    let .Some((s, version)) = a.with_version() else { return ekg.kube.Fetch.none() }
+    a.ahead.take(s.path(), version, form)
 }
 
 /// The object under the cursor; for a container, its pod.
@@ -253,6 +276,7 @@ pub fn App.container_here(a: App) -> Option<ContainerPlace> {
 
 pub fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
     r.wear(a.colors)
+    if a.settings.full_screen { r.fill() }
     a.pages.push(Page { table: Table.new(""), kind: about.kind.clone(), namespace_name: about.namespace_name.clone(), selector: "", object: about.name.clone(), reader: [move r] })
     .Repaint
 }
@@ -260,17 +284,31 @@ pub fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
 /// YAML or a description of what is under the cursor; `decoded` shows a secret's values.
 priv fn App.open_doc(mut a: App, style: Style, decoded: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
-    a.read(s, Reader.of_doc(Doc.new(s, style, decoded)))
+    let d = Doc.new(s, style, decoded)
+    d.adopt(a.early(if style is .Yaml { .Yaml } else { .Json }), a.ahead.generation)
+    a.read(s, Reader.of_doc(move d))
 }
 
 priv fn App.open_logs(mut a: App, previous: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
     if a.container_here() is .Some(c) {
         let whose = if c.container.is_empty() { "${c.namespace_name}/${c.pod}" } else { "${c.namespace_name}/${c.pod} ${c.container}" }
-        return a.read(s, Reader.of_logs(Logs.new(whose, ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous))))
+        let follow = ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous)
+        let early = a.early(.Message)
+        if early.is_ok() { follow.know(early.take_body()) }
+        return a.read_logs(s, whose, move follow)
     }
+    let .Some((i, r)) = under_cursor(a) else { return .Nothing }
+    let row: view ekg.kube.Row = a.feeds[i].rows[r]
+    if s.kind.plural == "cronjobs" && s.kind.group == "batch" { return a.read_logs(s, s.title(), ekg.kube.Follow.jobs_of(s.path(), row.uid, s.namespace_name, previous)) }
     if !ekg.kube.picks_pods(s.kind) { a.note = "${s.kind.plural} have no logs"; return .Repaint }
-    a.read(s, Reader.of_logs(Logs.new(s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, previous))))
+    a.read_logs(s, s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, row.pods, previous))
+}
+
+priv fn App.read_logs(mut a: App, about: Subject, whose: str, move follow: ekg.kube.Follow) -> Wish {
+    let v = Logs.new(whose, move follow)
+    v.obey(a.settings)
+    a.read(about, Reader.of_logs(move v))
 }
 
 priv fn App.open_containers(mut a: App, namespace_name: str, pod: str) {
@@ -294,6 +332,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let i = a.feeds.len()
         let taken = false
         while i > 0 && !taken { i -= 1; taken = a.feeds[i].on_event(mut l, e) }
+        if !taken { taken = a.ahead.on_event(e) }
         if !taken && (a.actions.on_network(mut l, e) || take_leap(mut a, e)) { taken = true; changed = true }
         if !taken { let _ = a.catalog.on_event(e) }
     }
@@ -303,7 +342,8 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let _ = a.run(again)
         changed = true
     }
-    a.refresh() || changed
+    // Names that arrive may complete what is being typed.
+    a.refresh() || changed || a.command is .Some(_)
 }
 
 /// Brings the top table up to date with its feed.
@@ -330,6 +370,7 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     a.colors = colors
     a.actions.colors = colors
     a.catalog = ekg.kube.Catalog.new()
+    a.ahead = Ahead {}
     a.actions.entered_context()
     a.leap.clear()
     a.feeds.clear()
@@ -687,8 +728,24 @@ test "K9s key names" {
 /// The rest of the word being typed, when we can tell what it will be.
 priv fn App.hint(a: App) -> str {
     let line = a.command ?? ""
-    if line.is_empty() || line.contains(" ") { return "" }
-    a.rest_of(line)
+    if line.is_empty() { return "" }
+    let words = line.split(" ")
+    if words.len() == 1 { return a.rest_of(line) }
+    let last = words[words.len() - 1].clone()
+    let contexts = last.starts_with("@") || own_word(words[0]) == "contexts"
+    if last.starts_with("@") { last = last[1..last.len()].clone() }
+    if last.is_empty() || last.starts_with("/") || last.starts_with("-") { return "" }
+    if contexts { return rest_of_name(a.contexts, last) }
+    for f in a.feeds { if f.kind.whole() == "v1/namespaces" && f.selector.is_empty() { return rest_of_name(f.rows, last) } }
+    ""
+}
+
+/// How the first name in the alphabet that starts like this goes on.
+priv fn rest_of_name(rows: Vec<ekg.kube.Row>, typed: str) -> str {
+    let best: Option<str> = .None
+    for r in rows { if r.name.starts_with(typed) { if best is .Some(b) && b <= r.name { continue }; best = .Some(r.name.clone()) } }
+    let whole = best ?? ""
+    if whole.is_empty() { "" } else { whole[typed.len()..whole.len()].clone() }
 }
 
 /// How the shortest word that starts like this goes on; a word of ours before the server's.

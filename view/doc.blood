@@ -55,6 +55,15 @@ pub fn Doc.new(subject: Subject, style: Style, decoded: bool) -> Doc {
     Doc { subject: subject.clone(), style, decoded, text: Text { title: subject.title(), dress: if style is .Yaml | .Values | .Manifest { .Yaml } else { .Plain } } }
 }
 
+/// Starts with what was asked for before the page opened. The watch then tells whether it still
+/// holds, so nothing is fetched twice.
+pub fn Doc.adopt(mut d: Doc, move f: ekg.kube.Fetch, generation: u64) {
+    if f.stream == 0 || f.ended && !f.is_ok() { return }
+    d.fetch = move f
+    d.generation = generation
+    if d.fetch.ended { d.take_answer() }
+}
+
 /// The YAML without the bookkeeping nobody reads.
 priv fn without_managed(yaml: str) -> str {
     let out: Vec<str> = []

@@ -2,7 +2,7 @@ import os,pty,sys,time,select,struct,fcntl,termios,signal,re,statistics
 def run(argv,keys,marker,settle):
     pid,fd=pty.fork()
     if pid==0:
-        os.environ.update(TERM='xterm-256color',COLORTERM='truecolor',KUBECONFIG='/tmp/opencode/kind/kubeconfig'); os.execvp(argv[0],argv)
+        os.environ.update(TERM='xterm-256color',COLORTERM='truecolor'); os.execvp(argv[0],argv)
     fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',40,160,0,0)); os.kill(pid,signal.SIGWINCH)
     t0=time.time(); buf=b''; first=None
     def drain(sec):

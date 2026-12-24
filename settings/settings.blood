@@ -36,11 +36,16 @@ pub struct Settings {
     pub skin: str = ""
     pub default_view: str = ""
     pub dump_dir: str = ""
-    pub log_tail: u64 = 100
-    pub log_buffer: u64 = 5000
+    /// Lines asked for of each log at the start, and the most kept.
+    pub log_tail: u64 = 500
+    pub log_buffer: u64 = 20_000
+    /// Seconds to look back; without it, the last lines whatever their age.
     pub log_since: i64 = -1
     pub log_wrap: bool = false
     pub log_time: bool = false
+    pub log_scroll: bool = true
+    /// Text pages open without a frame.
+    pub full_screen: bool = false
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
     pub forward_address: str = "localhost"
@@ -105,8 +110,12 @@ pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.F
         s.skin = ekg.doc.text(d, ui, "skin", s.skin)
         s.default_view = ekg.doc.text(d, k, "defaultView", s.default_view)
         s.dump_dir = ekg.doc.text(d, k, "screenDumpDir", s.dump_dir)
-        s.log_tail = ekg.doc.number(d, logger, "tail", s.log_tail.to_i64()).to_u64()
-        s.log_buffer = ekg.doc.number(d, logger, "buffer", s.log_buffer.to_i64()).to_u64()
+        s.full_screen = ekg.doc.flag(d, ui, "defaultsToFullScreen", s.full_screen)
+        let tail = ekg.doc.number(d, logger, "tail", 0)
+        if tail > 0 { s.log_tail = tail.to_u64() }
+        let buffer = ekg.doc.number(d, logger, "buffer", 0)
+        if buffer > 0 { s.log_buffer = buffer.to_u64() }
+        s.log_scroll = !ekg.doc.flag(d, logger, "disableAutoscroll", !s.log_scroll)
         s.log_since = ekg.doc.number(d, logger, "sinceSeconds", s.log_since)
         s.log_wrap = ekg.doc.flag(d, logger, "textWrap", s.log_wrap)
         s.log_time = ekg.doc.flag(d, logger, "showTime", s.log_time)
@@ -161,7 +170,7 @@ pub fn Settings.in_context(s: Settings, cluster: str, context: str) -> Settings 
 }
 
 /// K9s replaces what a path cannot hold in cluster and context names.
-priv fn as_folder(name: str) -> str {
+pub fn as_folder(name: str) -> str {
     let out = ""
     for c in name.chars() { if c == ':' || c == '/' { out.push("-") } else { std.text.push_scalar(mut out, c) } }
     out
@@ -235,7 +244,7 @@ priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError }
 
 test "reads K9s's own files, anchors included" {
     provide { std.sys.MemFs() } {
-        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}, memory: {critical: 950}}\n")?
+        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250, buffer: -1, disableAutoscroll: true}\n  thresholds: {cpu: {critical: 95, warn: 60}, memory: {critical: 950}}\n")?
         put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
         put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
         put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
@@ -247,7 +256,7 @@ test "reads K9s's own files, anchors included" {
         assert s.problems.is_empty()
         assert s.read_only
         assert s.skin == "v"
-        assert s.log_tail == 250
+        assert s.log_tail == 250 && s.log_buffer == 20_000 && !s.log_scroll
         assert s.limits.cpu.warn == 60.0 && s.limits.cpu.critical == 95.0 && s.limits.memory.warn == 70.0 && s.limits.memory.critical == 90.0
         assert (s.aliases.get_cloned("sec") ?? "") == "v1/secrets"
         let c = s.colors(s.skin)

@@ -9,6 +9,8 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     let usual_place = pick(config.namespace_of(context), place.namespace_name)
     let usual_view = pick(place.view, settings.default_view)
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
+    // A namespace asked for on the command line beats the one K9s kept with the view.
+    if starting && (flags.all_namespaces || !(flags.r#namespace ?? "").is_empty()) { let words = usual_view.split(" "); usual_view = words[0].clone() }
     let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.in_context(config.cluster_of(context), context)
@@ -73,6 +75,10 @@ priv fn show_folder(mut app: view.App, path: str) needs { std.sys.Fs, std.sys.En
 /// How long leaving waits for the server's answer to a change.
 priv const LAST_WORDS: u64 = 2_000_000_000
 
+/// How soon after a paint the server's news may cause the next. A key never waits for this; without
+/// it a fast log paints the whole page for every line.
+priv const FRAME_NS: u64 = 10_000_000
+
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
 priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
@@ -91,10 +97,14 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let more = false
     // When to end even if the server still has not answered. 0 until the user wants to leave.
     let leave_by: u64 = 0
+    // News from the server not painted yet, and when the last paint was.
+    let news = false
+    let painted: u64 = 0
     loop {
         if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return }
         let name = app.wants_memory()
         if !name.is_empty() { app.recall(keep.recall(link.context, name)) }
+        if news && std.perf.now_ns() >= painted + FRAME_NS { dirty = true }
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
             let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
@@ -104,6 +114,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
             let bytes = screen.present(paints)
             if !host.show(mut screen, bytes) { return }
             dirty = false
+            news = false
+            painted = std.perf.now_ns()
         }
         app.tend(mut link, std.perf.now_ns())
         if run_errands(mut app, mut children, mut host, mut screen, mut link, mut config, asks, answers) { dirty = true; continue }
@@ -116,6 +128,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
         if (children.is_busy() || leave_by != 0) && wait > 50 { wait = 50 }
+        if news && wait > 10 { wait = 10 }
+        wait = std.num.min<i32>(wait, app.patience(std.perf.now_ns()))
         // A window-size signal interrupts the wait; the read below then reports the new size.
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), wait) catch { _ => -1 }
         if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
@@ -143,7 +157,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                         dirty = true
                     }
                     .Copy { text } => { app.say(keep.copy(mut host, text)); dirty = true }
-                    .Save { name, text } => { app.say(keep.save(link.context, name, text)); dirty = true }
+                    .Save { name, text } => { app.say(keep.save(keep.folders(settings.dump_dir, config.cluster_of(link.context), link.context), name, text)); dirty = true }
                     .Folder { path } => { show_folder(mut app, path); dirty = true }
                     .File { path } => {
                         app.show_file(path, std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, .. } => "cannot read it: $kind", _ => "cannot read it: it is not text" })
@@ -156,7 +170,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         if ready == 0 && !more && wait >= 1000 { dirty = true }
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
-        if app.on_network(mut link, events) { dirty = true }
+        if app.on_network(mut link, events) { news = true }
         events.clear()
         if link.problem != trouble { trouble = link.problem.clone(); dirty = true }
     }

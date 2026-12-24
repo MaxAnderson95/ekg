@@ -28,6 +28,9 @@ pub fn narrowed(selector: str, labels: str) -> str {
 /// `fieldSelector=metadata.name%3Dweb`: the one object with that name.
 pub fn only_named(name: str) -> str { by_field("metadata.name", name) }
 
+/// The name such a selector picks.
+priv fn name_in(selector: str) -> str { let parts = selector.split("%3D"); parts[parts.len() - 1].clone() }
+
 /// Whether objects of this kind say which pods are theirs.
 pub fn picks_pods(k: Kind) -> bool {
     for w in ["services", "deployments", "statefulsets", "daemonsets", "replicasets", "replicationcontrollers", "jobs"] { if w == k.plural { return true } }

@@ -291,6 +291,7 @@ priv fn drop_row(mut f: Feed, key: str) {
 priv fn put_object(mut f: Feed, object: [u8]) {
     if f.shape is .Containers {
         f.rows = container_rows(read_pod(object))
+        for r in mut f.rows { f.meter.fill(f.layout.columns, mut r) }
         f.problem = ""
         return
     }

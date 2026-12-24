@@ -7,6 +7,9 @@ pub struct Needle {
     priv against: bool = false
     /// None when nothing was typed, else one.
     priv matcher: Vec<regex.Matcher> = []
+    /// Typed after `-f`: letters to find in this order, whatever is between them.
+    priv letters: str = ""
+    priv guesser: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
 }
 
 priv fn literal(text: str) -> str {
@@ -19,8 +22,9 @@ priv fn literal(text: str) -> str {
 }
 
 /// A pattern in any letter case. What is no valid pattern, or not yet, means itself, so `f(` finds
-/// `f(`. Only a filter gives a leading `!` a meaning.
+/// `f(`. As in K9s `-f` takes letters in order. Only a filter gives a leading `!` a meaning.
 pub fn Needle.new(text: str, is_filter: bool) -> Needle {
+    if text == "-f" || text.starts_with("-f ") { return Needle { text: text.clone(), letters: text[2..text.len()].trim().clone() } }
     let n = Needle { text: text.clone(), against: is_filter && text.starts_with("!") }
     let want: view str = if n.against { text[1..text.len()] } else { text[0..text.len()] }
     if want.is_empty() { return n }
@@ -36,26 +40,45 @@ pub fn Needle.new(text: str, is_filter: bool) -> Needle {
     n
 }
 
-pub fn Needle.is_empty(n: Needle) -> bool { n.matcher.is_empty() }
+pub fn Needle.is_empty(n: Needle) -> bool { n.matcher.is_empty() && n.letters.is_empty() }
 
 /// Whether the line is one of those asked for. Everything is, when nothing was typed.
-pub fn Needle.takes(n: Needle, line: str) -> bool { n.matcher.is_empty() || regex.is_match(n.matcher[0], line) != n.against }
+pub fn Needle.takes(mut n: Needle, line: str) -> bool {
+    if !n.letters.is_empty() { return n.guesser.score_only(n.letters, line) is .Some(_) }
+    n.matcher.is_empty() || regex.is_match(n.matcher[0], line) != n.against
+}
 
 /// The parts of the line that match, to light up.
-pub fn Needle.spans(n: Needle, line: str) -> Vec<regex.Span> {
+pub fn Needle.spans(mut n: Needle, line: str) -> Vec<regex.Span> {
     let out: Vec<regex.Span> = []
+    if !n.letters.is_empty() {
+        let .Some(found) = n.guesser.match_indices(n.letters, line) else { return out }
+        for i in found.positions {
+            let last = out.len()
+            if last > 0 && out[last - 1].hi == i { out[last - 1].hi = i + 1 } else { out.push(regex.Span { lo: i, hi: i + 1 }) }
+        }
+        return out
+    }
     if n.matcher.is_empty() || n.against { return out }
     let found = regex.find_all(n.matcher[0], line)
     for i in 0..found.len() { out.push(found.get(i)) }
     out
 }
 
+priv fn finds(text: str, line: str) -> bool { let n = Needle.new(text, true); n.takes(line) }
+
 test "patterns, their opposite, and text that is no pattern" {
     let n = Needle.new("err|warn", true)
     assert n.takes("an ERROR") && !n.takes("fine") && n.spans("a warn")[0].lo == 2
     let not = Needle.new("!err", true)
     assert !not.takes("an ERROR") && not.takes("fine") && not.spans("fine").is_empty()
-    assert Needle.new("f(", true).takes("call f(x)") && !Needle.new("f(", true).takes("call f")
-    assert Needle.new("", true).takes("x") && Needle.new("!", true).takes("x")
-    assert Needle.new("!x", false).takes("a!x")
+    assert finds("f(", "call f(x)") && !finds("f(", "call f") && finds("", "x") && finds("!", "x")
+    let search = Needle.new("!x", false)
+    assert search.takes("a!x")
+}
+
+test "letters in order" {
+    let n = Needle.new("-f lvlerr", true)
+    assert n.takes("level=error") && !n.takes("level=info") && n.spans("level=error")[0].lo == 0
+    assert finds("-f", "x") && finds("-full", "x -FULL")
 }
