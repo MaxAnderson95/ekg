@@ -291,7 +291,8 @@ pub fn App.run(mut a: App, line: str) -> Wish {
     for w in line.split(" ") {
         if w.is_empty() { continue }
         if !filter.is_empty() { filter.push(" "); filter.push(w) }
-        else if w.starts_with("/") { filter = w[1..w.len()].clone() }
+        // A folder may start with a slash too.
+        else if w.starts_with("/") && !(words.len() == 1 && own_word(words[0]) == "dir") { filter = w[1..w.len()].clone() }
         else { words.push(w.clone()) }
     }
     if words.is_empty() { return .Repaint }

@@ -42,6 +42,9 @@ pub struct Ending {
     /// Everything it wrote to stderr, and when it ran quietly to stdout.
     pub said: str
     pub printed: str = ""
+    /// What to call it when it goes wrong, for one that ran out of sight or was the user's.
+    pub command: str = ""
+    pub theirs: bool = false
     /// Only what it printed is news.
     pub speaks: bool = false
 }
@@ -121,10 +124,11 @@ pub fn useful_lines(said: str) -> Vec<str> {
     out
 }
 
-/// One line about a command that went well: what it was, and the last thing it printed.
+/// One line about a command that went well: what it was, and the last thing one of the user's
+/// printed.
 priv fn Ending.outcome(e: Ending) -> str {
     let printed = useful_lines(e.printed)
-    if printed.is_empty() { return e.about.clone() }
+    if printed.is_empty() || !e.theirs { return e.about.clone() }
     let last = printed[printed.len() - 1].clone()
     if e.speaks { last } else { "${e.about}: $last" }
 }
@@ -135,7 +139,7 @@ pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     let lines = useful_lines(e.said)
     if e.code < 0 { return ("Could not start ${e.about}", lines) }
     match e.visit {
-        .Run => if e.code == 0 { ("", [e.outcome()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
+        .Run => if e.code == 0 { ("", [e.outcome()]) } else { ("Failed: ${if e.theirs || e.command.is_empty() { e.about } else { e.command }}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
         .Copy => {
             // tar says what it could not copy, which kubectl passes on to stdout and may still call
             // a success.
