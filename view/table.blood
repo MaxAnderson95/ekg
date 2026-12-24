@@ -1,0 +1,300 @@
+/// The table: which rows are shown, in what order, where the cursor is, and how that is painted.
+/// Pure state and drawing, so tests drive it without a terminal.
+namespace hound.view
+
+pub struct Column {
+    pub title: str
+    pub right: bool = false
+    /// Gives up its place first when the window is narrow.
+    pub optional: bool = false
+}
+
+pub struct Table {
+    pub title: str
+    pub columns: Vec<Column>
+    pub filter: str = ""
+    pub typing: bool = false
+    /// Row numbers in display order.
+    priv order: Vec<u64> = []
+    priv cursor: u64 = 0
+    priv scroll: u64 = 0
+    /// The object the cursor is on, which it follows when rows come, go and move. Empty until the
+    /// user moves, so a list that is still loading keeps the cursor on top.
+    priv held: str = ""
+    priv page: u64 = 20
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act { Nothing, Repaint, Quit }
+
+@derive(Copy)
+priv struct Palette {
+    text: terminal.Color, strong: terminal.Color, muted: terminal.Color, accent: terminal.Color, select: terminal.Color
+    good: terminal.Color, busy: terminal.Color, bad: terminal.Color
+}
+
+priv fn palette() -> Palette {
+    Palette {
+        text: terminal.hex_color(0xD1D5DB), strong: terminal.hex_color(0xF9FAFB), muted: terminal.hex_color(0x7C8594)
+        accent: terminal.hex_color(0x7DB4FF), select: terminal.hex_color(0x26324A)
+        good: terminal.hex_color(0x6EE7A8), busy: terminal.hex_color(0xFBCB5C), bad: terminal.hex_color(0xFB8585)
+    }
+}
+
+pub fn Table.new(title: str, move columns: Vec<Column>) -> Table { Table { title: title.clone(), columns } }
+
+priv fn matches(r: hound.kube.Row, words: Vec<str>) -> bool {
+    for w in words {
+        if r.name.contains(w) || r.namespace_name.contains(w) { continue }
+        let hit = for c in r.cells { if std.text.ascii_lower_str(c).contains(w) { break true } } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn follow(mut t: Table) {
+    let n = t.order.len()
+    if n == 0 { t.cursor = 0; t.scroll = 0; return }
+    if t.cursor >= n { t.cursor = n - 1 }
+    if t.cursor < t.scroll { t.scroll = t.cursor }
+    if t.cursor >= t.scroll + t.page { t.scroll = t.cursor + 1 - t.page }
+    if n <= t.page { t.scroll = 0 } else if t.scroll > n - t.page { t.scroll = n - t.page }
+}
+
+/// Works out the order again after rows or the filter changed.
+pub fn Table.arrange(mut t: Table, rows: Vec<hound.kube.Row>) {
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(t.filter).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    t.order.clear()
+    for i in 0..rows.len() { if words.is_empty() || matches(rows[i], words) { t.order.push(i) } }
+    t.order.sort_by { a, b =>
+        let x: view hound.kube.Row = rows[a]
+        let y: view hound.kube.Row = rows[b]
+        let by = std.text.cmp(x.namespace_name, y.namespace_name)
+        if by is .Equal { std.text.cmp(x.name, y.name) } else { by }
+    }
+    if t.held.is_empty() { t.cursor = 0 } else {
+        for k in 0..t.order.len() { if rows[t.order[k]].uid == t.held { t.cursor = k; break } }
+    }
+    follow(mut t)
+    if !t.held.is_empty() { hold(mut t, rows) }
+}
+
+priv fn hold(mut t: Table, rows: Vec<hound.kube.Row>) {
+    if t.cursor < t.order.len() { t.held = rows[t.order[t.cursor]].uid.clone() }
+}
+
+priv fn move_to(mut t: Table, rows: Vec<hound.kube.Row>, to: i64) {
+    let last = t.order.len().to_i64() - 1
+    t.cursor = if to < 0 || last < 0 { 0 } else if to > last { last.to_u64() } else { to.to_u64() }
+    follow(mut t)
+    if t.cursor == 0 { t.held = "" } else { hold(mut t, rows) }
+}
+
+pub fn Table.selected(t: Table, rows: Vec<hound.kube.Row>) -> Option<u64> {
+    if t.cursor < t.order.len() && t.order[t.cursor] < rows.len() { .Some(t.order[t.cursor]) } else { .None }
+}
+
+pub fn Table.on_event(mut t: Table, rows: Vec<hound.kube.Row>, e: terminal.Event) -> Act {
+    let at = t.cursor.to_i64()
+    let page = t.page.to_i64()
+    if e is .Mouse { kind, row, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { move_to(mut t, rows, at - 3) }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { move_to(mut t, rows, at + 3) }
+        else if kind == terminal.MOUSE_PRESS && row >= 2 { move_to(mut t, rows, (t.scroll + row.to_u64() - 2).to_i64()) }
+        else { return .Nothing }
+        return .Repaint
+    }
+    let .Key { code, mods, kind, .. } = e else { return .Nothing }
+    if kind == terminal.KEY_RELEASE { return .Nothing }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'c' { return .Quit }
+    if code == terminal.KEY_UP { move_to(mut t, rows, at - 1); return .Repaint }
+    if code == terminal.KEY_DOWN { move_to(mut t, rows, at + 1); return .Repaint }
+    if code == terminal.KEY_PAGE_UP || ctrl && code == 'b' { move_to(mut t, rows, at - page); return .Repaint }
+    if code == terminal.KEY_PAGE_DOWN || ctrl && code == 'f' { move_to(mut t, rows, at + page); return .Repaint }
+    if t.typing { return filter_key(mut t, rows, code, ctrl) }
+    if code == terminal.KEY_ESCAPE {
+        if t.filter.is_empty() { return .Nothing }
+        t.filter = ""
+        t.arrange(rows)
+        return .Repaint
+    }
+    match code {
+        'q' => return .Quit
+        'j' => move_to(mut t, rows, at + 1)
+        'k' => move_to(mut t, rows, at - 1)
+        'g' => move_to(mut t, rows, 0)
+        'G' => move_to(mut t, rows, t.order.len().to_i64())
+        '/' => t.typing = true
+        _ => {
+            if code == terminal.KEY_HOME { move_to(mut t, rows, 0) }
+            else if code == terminal.KEY_END { move_to(mut t, rows, t.order.len().to_i64()) }
+            else { return .Nothing }
+        }
+    }
+    .Repaint
+}
+
+priv fn filter_key(mut t: Table, rows: Vec<hound.kube.Row>, code: u32, ctrl: bool) -> Act {
+    if code == terminal.KEY_ENTER { t.typing = false; return .Repaint }
+    if code == terminal.KEY_ESCAPE { t.typing = false; t.filter = "" }
+    else if ctrl && code == 'u' { t.filter = "" }
+    else if code == terminal.KEY_BACKSPACE {
+        if t.filter.is_empty() { t.typing = false; return .Repaint }
+        let end = t.filter.floor_char_boundary(t.filter.len() - 1)
+        t.filter = t.filter[0..end].clone()
+    }
+    else if !ctrl && code >= 0x20 && code != 0x7f && code < 0xd800 { std.text.push_scalar(mut t.filter, code) }
+    else { return .Nothing }
+    t.arrange(rows)
+    .Repaint
+}
+
+/// `4m16s`, `3h2m`, `12d`: the largest units that matter, as kubectl writes them.
+pub fn age_text(seconds: i64) -> str {
+    let s = if seconds < 0 { 0 } else { seconds }
+    if s < 120 { return "${s}s" }
+    let m = s / 60
+    if m < 10 { return if s % 60 == 0 { "${m}m" } else { "${m}m${s % 60}s" } }
+    if m < 180 { return "${m}m" }
+    let h = m / 60
+    if h < 8 { return if m % 60 == 0 { "${h}h" } else { "${h}h${m % 60}m" } }
+    if h < 48 { return "${h}h" }
+    let d = h / 24
+    if d < 8 { return if h % 24 == 0 { "${d}d" } else { "${d}d${h % 24}h" } }
+    if d < 730 { return "${d}d" }
+    "${d / 365}y${d % 365}d"
+}
+
+/// Everything a frame needs that the table does not own.
+pub struct Frame {
+    pub context: str
+    pub state: hound.kube.FeedState
+    pub problem: str
+    pub now: i64
+}
+
+priv const GAP: u64 = 2
+
+priv fn cell_text(r: hound.kube.Row, k: u64, columns: u64, now: i64) -> str {
+    if k == 0 { return r.namespace_name.clone() }
+    if k == 1 { return r.name.clone() }
+    if k == columns - 1 { return if r.created == 0 { "" } else { age_text(now - r.created) } }
+    if k - 2 < r.cells.len() { r.cells[k - 2].clone() } else { "" }
+}
+
+pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<hound.kube.Row>, f: Frame) {
+    let p = palette()
+    let none: terminal.Color = .Default
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    if g.rows < 5 || g.cols < 20 { return }
+    t.page = g.rows - 3
+    follow(mut t)
+    let muted = terminal.style_fg(p.muted)
+    let end = t.scroll + t.page
+    if end > t.order.len() { end = t.order.len() }
+
+    // Sized to what is on screen, never narrower than the title.
+    let count = t.columns.len()
+    let cells: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for c in t.columns { widths.push(c.title.len()) }
+    for i in t.scroll..end {
+        let line: Vec<str> = []
+        for k in 0..count {
+            let s = cell_text(rows[t.order[i]], k, count, f.now)
+            let w = s.str_width()
+            if w > widths[k] { widths[k] = w }
+            line.push(move s)
+        }
+        cells.push(move line)
+    }
+    let total: u64 = 1
+    for w in widths { total += w + GAP }
+    for k in 0..count {
+        let i = count - 1 - k
+        if total > g.cols && t.columns[i].optional { total -= widths[i] + GAP; widths[i] = 0 }
+    }
+    // The name takes what is spare, and gives what is missing.
+    if total < g.cols { widths[1] += g.cols - total } else {
+        let over = total - g.cols
+        widths[1] = if widths[1] > over + 8 { widths[1] - over } else { 8 }
+    }
+
+    let x = terminal.put_str(mut g, 1, 0, t.title, terminal.style_full(p.strong, none, terminal.ATTR_BOLD))
+    let tally = if t.filter.is_empty() { "${rows.len()}" } else { "${t.order.len()} of ${rows.len()}" }
+    x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
+    let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
+        match f.state { .Live => ("", p.muted), .Loading => ("loading", p.busy), .Stale => ("disconnected", p.bad) }
+    }
+    let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone))
+    let where_len = f.context.str_width()
+    if x + note.str_width() + where_len + 5 < g.cols { let _ = terminal.put_str(mut g, g.cols - where_len - 1, 0, f.context, muted) }
+
+    let col: u64 = 1
+    for k in 0..count {
+        if widths[k] == 0 { continue }
+        let title: view str = t.columns[k].title
+        let shift: u64 = if t.columns[k].right { widths[k] - title.len() } else { 0 }
+        let _ = terminal.put_str_clipped(mut g, col + shift, 1, widths[k], title, muted)
+        col += widths[k] + GAP
+    }
+
+    for i in 0..cells.len() {
+        let y = i + 2
+        let r: view hound.kube.Row = rows[t.order[t.scroll + i]]
+        let on = t.scroll + i == t.cursor
+        let ground = if on { p.select } else { none }
+        if on { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
+        let tone = match r.health { .Good => p.good, .Busy => p.busy, .Bad => p.bad, .Done => p.muted }
+        let at: u64 = 1
+        for k in 0..count {
+            let w = widths[k]
+            if w == 0 { continue }
+            let s: view str = cells[i][k]
+            let ink = if k == 1 { p.strong } else if k == 3 { tone } else if k == 0 || k == count - 1 { p.muted } else { p.text }
+            let len = s.str_width()
+            let shift: u64 = if t.columns[k].right && len < w { w - len } else { 0 }
+            let _ = terminal.put_str_fit(mut g, at + shift, y, w - shift, s, terminal.style_fg_bg(ink, ground), .Middle)
+            at += w + GAP
+        }
+    }
+    if t.order.is_empty() && f.state is .Live {
+        let _ = terminal.put_str(mut g, 1, 3, if t.filter.is_empty() { "Nothing here." } else { "No matches. Esc clears the filter." }, muted)
+    }
+
+    let foot = g.rows - 1
+    if t.typing || !t.filter.is_empty() {
+        let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
+        next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
+        if t.typing { terminal.set_cursor(mut g, next, foot, true) }
+    } else {
+        let _ = terminal.put_str_clipped(mut g, 1, foot, g.cols - 1, "/ filter   j k move   g G ends   q quit", muted)
+    }
+}
+
+test "age reads like kubectl's" {
+    assert age_text(5) == "5s" && age_text(256) == "4m16s" && age_text(3600 * 5 + 120) == "5h2m"
+    assert age_text(86400 * 12) == "12d" && age_text(0 - 3) == "0s"
+}
+
+priv fn sample(name: str) -> hound.kube.Row { hound.kube.Row { namespace_name: "a", name: name.clone(), uid: name.clone(), cells: ["1/1", "Running", "0", "", ""] } }
+
+test "the cursor stays on its object while rows arrive and leave" {
+    let t = Table.new("pods", [])
+    let rows: Vec<hound.kube.Row> = [sample("m"), sample("c")]
+    t.arrange(rows)
+    let _ = t.on_event(rows, .Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS })
+    assert t.selected(rows) == .Some(0)
+    rows.push(sample("a"))
+    t.arrange(rows)
+    assert t.cursor == 2 && t.selected(rows) == .Some(0)
+    t.filter = "RUN a/"
+    t.arrange(rows)
+    assert t.order.is_empty()
+    t.filter = "run c"
+    t.arrange(rows)
+    assert t.order.len() == 1
+}

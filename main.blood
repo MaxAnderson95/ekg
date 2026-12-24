@@ -1,48 +1,92 @@
 namespace hound
 
-/// Prints every pod after following the cluster for `seconds`, for comparing with kubectl.
-priv fn dump(seconds: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, net.tls.Native, std.os.Libc } fails { kube.Error, net.Error } {
-    let started = std.sys.Clock.now()
+priv const TICK_MS: i32 = 1000
+
+priv fn pod_columns() -> Vec<view.Column> {
+    [
+        view.Column { title: "NAMESPACE" }, view.Column { title: "NAME" }, view.Column { title: "READY", right: true }
+        view.Column { title: "STATUS" }, view.Column { title: "RESTARTS", right: true, optional: true }, view.Column { title: "IP", optional: true }
+        view.Column { title: "NODE", optional: true }, view.Column { title: "AGE", right: true }
+    ]
+}
+
+/// The program: waits on the keyboard and the server together, and answers the keyboard first.
+priv fn run(mut host: terminal.Host) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
+} fails { kube.Error, net.Error } {
     let config = kube.load_config()?
     let access = config.access(config.current)?
     let client = net.Client.dial(access.target)?
     defer net.Client.close(move client)
     let feed = kube.Feed.new("/api/v1/pods")
     feed.start(mut client)?
+    let table = view.Table.new("pods", pod_columns())
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
-    let first: u64 = 0
-    let live: u64 = 0
+    let keys: [u8; 4096] = [0; 4096]
     let seen: u64 = 0
-    while live == 0 || std.sys.Clock.now() - started < seconds * 1_000_000_000 {
-        let more = client.pump(mut events)?
+    let paints: u64 = 0
+    let dirty = true
+    let more = true
+    loop {
+        if dirty {
+            let now = std.time.wall_ns() / 1_000_000_000
+            table.paint(mut screen.grid, feed.rows, view.Frame { context: config.current.clone(), state: feed.state, problem: feed.problem.clone(), now })
+            paints += 1
+            let bytes = screen.present(paints)
+            if !host.show(mut screen, bytes) { return }
+            dirty = false
+        }
+        let fds = std.os.poll_batch(0, std.os.POLLIN)
+        let want: i16 = if client.wants_write() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+        fds.items[1] = std.os.PollFd { fd: client.raw_fd(), events: want, revents: 0 }
+        let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { TICK_MS }
+        // A window-size signal interrupts the wait; the read below then reports the new size.
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), wait) catch { _ => -1 }
+        if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
+            let got = host.read(host.now() + 1, mut keys)
+            if got < 0 { return }
+            let input: [u8] = keys[0..got.to_u64()]
+            screen.keys_from_host(host)
+            loop {
+                let e = screen.read_event_at(input, host.now())
+                if e is .None { break }
+                if e is .Resize { .. } { dirty = true; continue }
+                match table.on_event(feed.rows, e) {
+                    .Quit => return
+                    .Repaint => dirty = true
+                    .Nothing => {}
+                }
+            }
+            if dirty { continue }
+        }
+        if ready == 0 && !more { dirty = true }
+        more = client.pump(mut events)?
         for e in events { let _ = feed.on_event(mut client, e)? }
         events.clear()
         if feed.revision != seen {
             seen = feed.revision
-            if first == 0 { first = std.sys.Clock.now() - started }
-            if live == 0 && feed.state is .Live { live = std.sys.Clock.now() - started }
-        }
-        if !feed.problem.is_empty() { fail net.Error { detail: feed.problem.clone() } }
-        if !more {
-            let want: i16 = if client.wants_write() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
-            let fds = std.os.poll_batch(client.raw_fd(), want)
-            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 100) catch { _ => 0 }
+            table.arrange(feed.rows)
+            dirty = true
         }
     }
-    let out = std.bytes.Bytes.new()
-    for r in feed.rows { out.push_str("${r.namespace_name} ${r.name} ${std.text.join(r.cells, " ")}\n") }
-    std.sys.Stdio.write_out(out) catch { _ => {} }
-    std.sys.Stdio.eprintln("first rows ${first / 1000}us, live ${live / 1000}us, ${feed.rows.len()} rows, revision ${feed.revision}")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, net.tls.Native, std.os.Libc } {
+    provide { std.sys.Host, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup } {
         std.sys.Process.ignore_sigpipe()
-        let args = std.os.args()
-        let seconds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
-        try { dump(seconds)?; 0 } catch {
-            kube.Error { detail } => { std.sys.Stdio.eprintln("hound: $detail"); 1 }
-            net.Error { detail } => { std.sys.Stdio.eprintln("hound: $detail"); 1 }
+        let host = terminal.Host.open()
+        if !host.is_tty() {
+            let _ = terminal.Host.close(move host)
+            std.sys.Stdio.eprintln("hound: needs a terminal")
+            return 2
         }
+        let problem = try { run(mut host)?; "" } catch {
+            kube.Error { detail } => detail.clone()
+            net.Error { detail } => detail.clone()
+        }
+        let _ = terminal.Host.close(move host)
+        if problem.is_empty() { 0 } else { std.sys.Stdio.eprintln("hound: $problem"); 1 }
     }
 }
