@@ -81,6 +81,11 @@ pub struct Feed {
     /// Counts changes, so a view knows when to look again.
     pub revision: u64 = 0
     pub problem: str = ""
+    /// The rows are not the server's yet: from a file written at this Unix second, or, when
+    /// negative, from another list. 0 once they are.
+    pub as_of: i64 = 0
+    /// Somebody has looked for a file of rows.
+    pub recalled: bool = false
     priv version: str = ""
     /// The connection our streams belong to.
     priv generation: u64 = 0
@@ -371,6 +376,7 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         let body = f.full.take_body()
         f.rows.clear()
         f.index.clear()
+        f.as_of = 0
         f.problem = ""
         f.version = take_list(mut f, body)
         // Watching without a version would replay every object and hide that the list was bad.

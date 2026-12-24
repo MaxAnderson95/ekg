@@ -352,6 +352,8 @@ pub struct Frame {
     pub context: str
     pub state: ekg.kube.FeedState
     pub problem: str
+    /// When these rows were true, as `Feed.as_of` says it.
+    pub as_of: i64 = 0
     pub now: i64
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
     /// The keys worth knowing on a table, for the bottom line; a text brings its own.
@@ -416,7 +418,7 @@ priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f
     let x = terminal.put_str(mut g, 1, 0, title, terminal.style_full(p.strong, .Default, terminal.ATTR_BOLD))
     x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
     let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
-        match f.state { .Live => ("", p.muted), .Loading => ("loading", p.busy), .Stale => ("disconnected", p.bad) }
+        match f.state { .Live => ("", p.muted), .Loading => (if f.as_of > 0 { "as of ${age_text(f.now - f.as_of)} ago, loading" } else { "loading" }, p.busy), .Stale => ("disconnected", p.bad) }
     }
     if x + 2 < g.cols { let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone)) }
     let where_len = f.context.str_width()

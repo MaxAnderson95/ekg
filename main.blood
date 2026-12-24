@@ -85,6 +85,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let dirty = true
     let more = false
     loop {
+        let name = app.wants_memory()
+        if !name.is_empty() { app.recall(keep.recall(link.context, name)) }
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
             let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
@@ -116,9 +118,10 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
                 match app.on_event(e) {
-                    .Quit => return
+                    .Quit => { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)); return }
                     .Repaint => dirty = true
                     .Context { name } => {
+                        keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000))
                         link.switch_to(name)
                         arrive(mut app, config, settings, flags, name, false)
                         events.clear()

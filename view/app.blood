@@ -118,9 +118,47 @@ pub fn App.use_feed(mut a: App) {
         } else if p.kind.plural == "portforwards" && p.kind.verbs.is_empty() {
             ekg.kube.Feed.fixed("portforwards", ekg.kubectl.tunnel_columns(), a.forwards.clone())
         } else { ekg.kube.Feed.new(p.kind, p.namespace_name, p.selector) }
+        for i in 0..a.feeds.len() { if feed.borrow_from(a.feeds[a.feeds.len() - 1 - i]) { break } }
         a.feeds.push(move feed)
     }
     a.pages[top].seen = 0
+}
+
+/// The file that may hold rows for the page on screen, asked for once; empty for none.
+pub fn App.wants_memory(mut a: App) -> str {
+    let top = a.pages.len() - 1
+    if !a.pages[top].reader.is_empty() { return "" }
+    let .Some(i) = find_feed(a, a.pages[top]) else { return "" }
+    if a.feeds[i].recalled { return "" }
+    a.feeds[i].recalled = true
+    if a.feeds[i].rows.is_empty() && a.feeds[i].as_of == 0 { a.feeds[i].memory_name() } else { "" }
+}
+
+pub fn App.recall(mut a: App, text: str) {
+    let top = a.pages.len() - 1
+    if find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].recall(text) }
+}
+
+/// Files worth keeping for the next start: their names and texts.
+pub fn App.memoirs(a: App, now: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in a.feeds { let text = f.memoir(now); if !text.is_empty() { out.push((f.memory_name(), text)) } }
+    out
+}
+
+/// Starts on a list while its name is being typed, so that it is there on Enter.
+priv fn App.anticipate(mut a: App, line: str) {
+    let word = line.trim()
+    if word.contains(" ") || !own_word(word).is_empty() || a.settings.aliases.contains(word) { return }
+    let .Some(kind) = a.catalog.find(word) else { return }
+    if !kind.can("list") { return }
+    let place = if kind.namespaced { a.namespace_name.clone() } else { "" }
+    for f in a.feeds { if f.shows(kind, place, "") { return } }
+    let feed = ekg.kube.Feed.new(kind, place, "")
+    for i in 0..a.feeds.len() { if feed.borrow_from(a.feeds[a.feeds.len() - 1 - i]) { break } }
+    a.feeds.push(move feed)
+    // The page on screen stays the latest used.
+    a.use_feed()
 }
 
 /// What the program around the app has to do.
@@ -412,6 +450,7 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
     let .Some(at) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }
     let kind = kind_of(a, i, at)
     if !a.actions.wants(kind, code, ctrl) { return false }
+    if a.feeds[i].as_of != 0 { a.note = "these rows are from earlier: wait for the server's"; return true }
     let (which, hidden) = a.pages[top].table.targets(a.feeds[i].rows)
     let marked: Vec<ekg.kube.Row> = []
     for r in which {
@@ -517,9 +556,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
                 if means_key(h.key, code, mods) { let command = h.command.clone(); return a.command_line(command) }
             }
             if code == terminal.KEY_ENTER { return a.enter() }
-            if code == terminal.KEY_ESCAPE && a.pages[top].table.filter.is_empty() {
-                return a.back()
-            }
+            if code == 'q' && !a.pages[top].table.filter.is_empty() { a.pages[top].table.filter = ""; a.pages[top].seen = 0; narrow(mut a); return .Repaint }
+            if (code == terminal.KEY_ESCAPE || code == 'q') && a.pages[top].table.filter.is_empty() { return a.back() }
         }
     }
     for r in mut a.pages[top].reader { return match r.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
@@ -620,6 +658,7 @@ priv fn App.command_key(mut a: App, code: u32, ctrl: bool) -> Wish {
     }
     else if !ctrl && code >= 0x20 && code != 0x7f && code < 0xd800 { std.text.push_scalar(mut line, code) }
     else { return .Nothing }
+    a.anticipate(line)
     a.command = .Some(line)
     .Repaint
 }
@@ -650,6 +689,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
         let .Some(i) = find_feed(a, a.pages[top]) else { return }
         if said.is_empty() { f.problem = a.feeds[i].problem.clone() }
         f.state = a.feeds[i].state
+        f.as_of = a.feeds[i].as_of
         if !a.bare { f.hints = table_hints(a, a.pages[top].kind) }
         a.pages[top].table.paint(mut g, a.feeds[i].rows, f)
     }
