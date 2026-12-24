@@ -61,6 +61,8 @@ pub struct Settings {
     pub aliases: Map<str, str> = Map.new()
     pub hotkeys: Vec<Hotkey> = []
     pub plugins: Vec<Plugin> = []
+    pub views: Vec<View> = []
+    pub jumps: Vec<Jump> = []
     pub problems: Vec<str> = []
 }
 
@@ -135,6 +137,8 @@ pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
     for d in documents(mut s, "plugins.yaml") {
         for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "plugins")) { s.plugins.push(read_plugin(d, e.0, e.1)) }
     }
+    for d in documents(mut s, "views.yaml") { s.views = read_views(d, mut s.problems) }
+    for d in documents(mut s, "jumps.yaml") { s.jumps = read_jumps(d) }
     s
 }
 

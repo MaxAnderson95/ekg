@@ -1,0 +1,148 @@
+/// How the user wants the tables of some kinds, from K9s's `views.yaml`, and where Enter leads from
+/// some kinds, from its `jumps.yaml`.
+namespace ekg.settings
+
+@derive(Copy, Eq)
+pub enum Side { Usual, Left, Right }
+
+/// `TITLE:path|flags`. Without a path it is one of the kind's own columns.
+pub struct ViewColumn {
+    pub title: str
+    pub path: Option<ekg.doc.Path> = .None
+    /// Only in the wide view.
+    pub wide: bool = false
+    /// In the narrow view even when the kind keeps it for the wide one.
+    pub narrow: bool = false
+    pub hidden: bool = false
+    pub number: bool = false
+    pub time: bool = false
+    pub side: Side = .Usual
+}
+
+pub struct View {
+    /// The kind (`v1/pods`), alone or with a pattern for namespaces (`v1/pods@kube-.*`), or a word
+    /// typed for one.
+    pub key: str = ""
+    pub columns: Vec<ViewColumn> = []
+    /// The title of the column to sort by; empty for the usual.
+    pub sort: str = ""
+    pub falling: bool = false
+}
+
+/// Enter on a `from` shows the `to` that the selectors, templates over the object, pick.
+pub struct Jump {
+    pub from: str
+    pub to: str
+    pub labels: str
+    pub fields: str
+    /// Empty for the object's own namespace, `all`, a name or a template.
+    pub place: str
+}
+
+priv fn is_flags(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw { if !(b == 'N' || b == 'T' || b == 'W' || b == 'S' || b == 'L' || b == 'R' || b == 'H') { return false } }
+    raw.len() <= 3
+}
+
+priv fn read_column(text: str) -> ViewColumn fails { ekg.doc.BadPath } {
+    let cut = text.rfind("|") ?? text.len()
+    let flags = if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" }
+    if !is_flags(flags) { flags = ""; cut = text.len() }
+    let body = text[0..cut].clone()
+    let colon = body.find(":") ?? body.len()
+    let c = ViewColumn { title: body[0..colon].trim().clone() }
+    let raw: [u8] = flags
+    for b in raw {
+        match b {
+            'W' => { c.wide = true; c.narrow = false }
+            'S' => { c.narrow = true; c.wide = false }
+            'H' => c.hidden = true
+            'N' => { c.number = true; c.side = .Right }
+            'T' => c.time = true
+            'R' => c.side = .Right
+            _ => c.side = .Left
+        }
+    }
+    if colon + 1 < body.len() { c.path = .Some(ekg.doc.read_path(body[colon + 1..body.len()].clone(), c.time)?) }
+    c
+}
+
+/// Reads the views, adding to `problems` what is wrong with them.
+priv fn read_views(d: yaml.Doc, mut problems: Vec<str>) -> Vec<View> {
+    let out: Vec<View> = []
+    for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "views")) {
+        let v = View { key: e.0.clone() }
+        for text in ekg.doc.texts(d, .Some(e.1), "columns") {
+            v.columns.push(read_column(text) catch { ekg.doc.BadPath { why } => { problems.push("views.yaml, ${v.key}, $text: $why"); continue } })
+        }
+        let sort = ekg.doc.text(d, .Some(e.1), "sortColumn", "").split(":")
+        if sort.len() > 1 { v.sort = sort[0].trim().clone(); v.falling = sort[1].trim() != "asc" }
+        out.push(move v)
+    }
+    // Where several fit, K9s takes the last by name.
+    out.sort_by { a, b => std.text.cmp(b.key, a.key) }
+    out
+}
+
+priv fn read_jumps(d: yaml.Doc) -> Vec<Jump> {
+    let out: Vec<Jump> = []
+    for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "jumps")) {
+        let at: Option<yaml.NodeId> = .Some(e.1)
+        out.push(Jump {
+            from: e.0.clone(), to: ekg.doc.text(d, at, "targetGVR", ""), labels: ekg.doc.text(d, at, "labelSelector", ""), fields: ekg.doc.text(d, at, "fieldSelector", "")
+            place: ekg.doc.text(d, at, "targetNamespace", "")
+        })
+    }
+    out
+}
+
+/// The view for a kind in a namespace, reached by typing `word`, which counts for more.
+pub fn Settings.view_of(s: Settings, kind: str, word: str, namespace_name: str) -> Option<View> {
+    if s.views.is_empty() { return .None }
+    for name in [word, kind] {
+        if name.is_empty() { continue }
+        // K9s holds the pattern against the kind and the namespace together.
+        let whole = if namespace_name.is_empty() { name.clone() } else { "$name@$namespace_name" }
+        for v in s.views {
+            if v.key == name { return .Some(v.clone()) }
+            if !v.key.starts_with("$name@") { continue }
+            let pattern = regex.Matcher.compile(v.key[name.len() + 1..v.key.len()], regex.CompileOptions { budget: .Runtime }) catch { _ => continue }
+            let raw: [u8] = whole
+            let scratch = regex.Scratch.new()
+            if pattern.is_match_bytes_at_scratch(raw, 0, mut scratch) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Settings.jump_from(s: Settings, kind: str) -> Option<Jump> {
+    for j in s.jumps { if j.from == kind { return .Some(j.clone()) } }
+    .None
+}
+
+test "columns read as K9s's" {
+    let c = read_column("NAMESPACE|WR")?
+    assert c.title == "NAMESPACE" && c.wide && c.side == Side.Right && c.path is .None
+    let d = read_column("%MEM/R|")?
+    assert d.title == "%MEM/R" && !d.wide && d.side == Side.Usual
+    let e = read_column("ZORG:.metadata.labels.fred\\.io/x")?
+    assert e.title == "ZORG" && e.path is .Some(p) && p.text == ".metadata.labels.fred\\.io/x"
+    let f = read_column("BORN:.metadata.creationTimestamp|TS")?
+    assert f.path is .Some(q) && q.time && f.narrow
+    let g = try { let _ = read_column("X:.a | b | c|W")?; true } catch { _ => false }
+    assert !g
+}
+
+test "the view that fits a kind, a namespace or a word" {
+    let d = yaml.parse("views:\n  v1/pods: {columns: [AGE]}\n  v1/pods@fred: {columns: [AGE, NAME|WR]}\n  v1/pods@kube*: {columns: [NAME, AGE, 'B:.x[']}\n  cool: {sortColumn: 'NAME:desc'}\n")?
+    let problems: Vec<str> = []
+    let s = Settings { views: read_views(d, mut problems) }
+    assert problems.len() == 1
+    let k: Vec<(str, str, str)> = [("", "", "v1/pods"), ("", "fred", "v1/pods@fred"), ("", "kube-system", "v1/pods@kube*"), ("cool", "fred", "cool"), ("po", "web", "v1/pods")]
+    for (word, place, want) in k {
+        let found = s.view_of("v1/pods", word, place)
+        assert found is .Some(v) && v.key == want
+    }
+    assert s.view_of("v1/nodes", "", "") is .None && s.view_of("v1/pod", "", "fred") is .None
+}
