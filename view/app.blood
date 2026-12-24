@@ -39,6 +39,7 @@ pub struct App {
     priv waiting: str = ""
     /// Closed pages whose streams still have to be stopped.
     priv leaving: Vec<Reader> = []
+    priv ahead: Ahead = Ahead {}
     pub actions: Actions = Actions {}
     /// The context we are on, and the kubeconfig files it came from.
     priv context: str = ""
@@ -126,6 +127,25 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     if a.pages[top].reader.is_empty() && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].measure(mut l, std.perf.now_ns()) }
     for i in 0..top { for r in mut a.pages[i].reader { r.pause(mut l) } }
     for r in mut a.pages[top].reader { r.tend(mut l, now) }
+    let here = a.with_version()
+    a.ahead.look(mut l, here, now)
+}
+
+/// The longest the owner may sleep, in milliseconds, before calling `tend` again.
+pub fn App.patience(a: App, now: u64) -> i32 { a.ahead.patience(now) }
+
+/// The object under the cursor and the version the list shows.
+priv fn App.with_version(a: App) -> Option<(Subject, str)> {
+    if !a.pages[a.pages.len() - 1].reader.is_empty() { return .None }
+    let .Some((i, r)) = under_cursor(a) else { return .None }
+    let .Some(s) = a.under_cursor() else { return .None }
+    .Some((s, a.feeds[i].rows[r].version.clone()))
+}
+
+/// What was fetched ahead about the object under the cursor.
+priv fn App.early(mut a: App, form: Form) -> ekg.kube.Fetch {
+    let .Some((s, version)) = a.with_version() else { return ekg.kube.Fetch.none() }
+    a.ahead.take(s.path(), version, form)
 }
 
 /// The object under the cursor; for a container, its pod.
@@ -170,6 +190,7 @@ pub fn App.container_here(a: App) -> Option<ContainerPlace> {
 
 pub fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
     r.wear(a.colors)
+    if a.settings.full_screen { r.fill() }
     a.pages.push(Page { table: Table.new(""), kind: about.kind.clone(), namespace_name: about.namespace_name.clone(), selector: "", object: about.name.clone(), reader: [move r] })
     .Repaint
 }
@@ -177,17 +198,31 @@ pub fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
 /// YAML or a description of what is under the cursor; `decoded` shows a secret's values.
 priv fn App.open_doc(mut a: App, style: Style, decoded: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
-    a.read(s, Reader.of_doc(Doc.new(s, style, decoded)))
+    let d = Doc.new(s, style, decoded)
+    d.adopt(a.early(if style is .Yaml { .Yaml } else { .Json }), a.ahead.generation)
+    a.read(s, Reader.of_doc(move d))
 }
 
 priv fn App.open_logs(mut a: App, previous: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
     if a.container_here() is .Some(c) {
         let whose = if c.container.is_empty() { "${c.namespace_name}/${c.pod}" } else { "${c.namespace_name}/${c.pod} ${c.container}" }
-        return a.read(s, Reader.of_logs(Logs.new(whose, ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous))))
+        let follow = ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous)
+        let early = a.early(.Message)
+        if early.is_ok() { follow.know(early.take_body()) }
+        return a.read_logs(s, whose, move follow)
     }
+    let .Some((i, r)) = under_cursor(a) else { return .Nothing }
+    let row: view ekg.kube.Row = a.feeds[i].rows[r]
+    if s.kind.plural == "cronjobs" && s.kind.group == "batch" { return a.read_logs(s, s.title(), ekg.kube.Follow.jobs_of(s.path(), row.uid, s.namespace_name, previous)) }
     if !ekg.kube.picks_pods(s.kind) { a.note = "${s.kind.plural} have no logs"; return .Repaint }
-    a.read(s, Reader.of_logs(Logs.new(s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, previous))))
+    a.read_logs(s, s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, row.pods, previous))
+}
+
+priv fn App.read_logs(mut a: App, about: Subject, whose: str, move follow: ekg.kube.Follow) -> Wish {
+    let v = Logs.new(whose, move follow)
+    v.obey(a.settings)
+    a.read(about, Reader.of_logs(move v))
 }
 
 priv fn App.open_containers(mut a: App, namespace_name: str, pod: str) {
@@ -211,6 +246,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let i = a.feeds.len()
         let taken = false
         while i > 0 && !taken { i -= 1; taken = a.feeds[i].on_event(mut l, e) }
+        if !taken { taken = a.ahead.on_event(e) }
         if !taken && a.actions.on_network(mut l, e) { taken = true; changed = true }
         if !taken { let _ = a.catalog.on_event(e) }
     }
@@ -247,6 +283,7 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     a.colors = colors
     a.actions.colors = colors
     a.catalog = ekg.kube.Catalog.new()
+    a.ahead = Ahead {}
     a.actions.entered_context()
     a.feeds.clear()
     a.pages.clear()

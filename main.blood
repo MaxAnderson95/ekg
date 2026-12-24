@@ -115,6 +115,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
         if news && wait > 10 { wait = 10 }
+        wait = std.num.min<i32>(wait, app.patience(std.perf.now_ns()))
         // A window-size signal interrupts the wait; the read below then reports the new size.
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), wait) catch { _ => -1 }
         if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
@@ -136,7 +137,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                         dirty = true
                     }
                     .Copy { text } => { app.say(keep.copy(mut host, text)); dirty = true }
-                    .Save { name, text } => { app.say(keep.save(link.context, name, text)); dirty = true }
+                    .Save { name, text } => { app.say(keep.save(keep.folders(settings.dump_dir, config.cluster_of(link.context), link.context), name, text)); dirty = true }
                     .Folder { path } => { show_folder(mut app, path); dirty = true }
                     .File { path } => {
                         app.show_file(path, std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, .. } => "cannot read it: $kind", _ => "cannot read it: it is not text" })

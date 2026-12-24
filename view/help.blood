@@ -62,7 +62,7 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     if !enter.is_empty() { out.push(("Enter", enter)) }
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
-    if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }
+    if pods || ekg.kube.picks_pods(k) || k.plural == "cronjobs" { out.push(("l", "logs")); out.push(("p", "previous logs")) }
     if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("F", "port-forward")) }
     for code in "esaritcuF".chars() {
         if plan_for(k, code, false) is .Some(p) { let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
@@ -94,7 +94,7 @@ priv fn open_help(mut a: App) -> Wish {
         h.keys(sorts, false)
         h.heading("Table")
         h.keys([
-            ("/", "filter: words, !not, ~fuzzy, -l app=x"), ("Esc", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
+            ("/", "filter: words, !not, -f fuzzy, -l app=x"), ("Esc", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
             ("Ctrl-W", "every column"), ("Ctrl-Z", "only what has problems"), ("w", "the same kind in its namespace"), ("0", "all namespaces"), ("1-9", "favourite namespaces")
             ("c n", "copy the name, the namespace"), ("Ctrl-S", "save as CSV"), ("Ctrl-R", "ask again")
         ], false)

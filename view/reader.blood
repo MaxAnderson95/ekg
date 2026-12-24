@@ -20,6 +20,12 @@ pub fn Reader.wear(mut r: Reader, c: ekg.settings.Colors) {
     for t in mut r.texts { t.colors = c }
 }
 
+/// Opens without a frame, as the settings may ask of an object or a log.
+pub fn Reader.fill(mut r: Reader) {
+    for d in mut r.docs { d.text.full = true }
+    for v in mut r.logs { v.text.full = true }
+}
+
 pub fn Reader.of_text(move t: Text) -> Reader { Reader { texts: [move t] } }
 
 priv fn Reader.text(r: Reader) -> view Text { if !r.texts.is_empty() { r.texts[0] } else if r.logs.is_empty() { r.docs[0].text } else { r.logs[0].text } }
