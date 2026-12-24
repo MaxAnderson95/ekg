@@ -1,0 +1,95 @@
+/// Fetches the object under a resting cursor before anyone asks for it, so that its YAML, its
+/// description or its log opens without waiting for a far-away server.
+namespace ekg.view
+
+/// How long the cursor has to rest, so that moving through a list asks for nothing.
+priv const REST_NS: u64 = 150_000_000
+priv const KEPT: u64 = 8
+
+/// In which form an object is wanted: as each page reads it.
+@derive(Copy, Eq)
+pub enum Form { Yaml, Json, Message }
+
+priv struct Early {
+    path: str
+    /// As the list showed it when we asked. A copy of any other version is of no use.
+    version: str
+    yaml: ekg.kube.Fetch
+    json: ekg.kube.Fetch
+    /// Pods only, for their logs.
+    message: ekg.kube.Fetch
+}
+
+pub struct Ahead {
+    /// Oldest first.
+    priv kept: Vec<Early> = []
+    /// Where the cursor is, since when, and whether we are done with that place.
+    priv path: str = ""
+    priv since: u64 = 0
+    priv done: bool = true
+    /// The connection the answers come over.
+    pub generation: u64 = 0
+}
+
+/// Notes what is under the cursor and its version, and asks for it once it has been there long
+/// enough. Never for a secret: nobody has asked to see that yet.
+pub fn Ahead.look(mut a: Ahead, mut l: ekg.kube.Link, at: Option<(Subject, str)>, now: u64) {
+    if a.generation != l.generation { a = Ahead { generation: l.generation } }
+    let .Some((s, version)) = at else { a.path = ""; a.done = true; return }
+    let path = s.path()
+    if a.path != path { a.path = path.clone(); a.since = now; a.done = false }
+    if a.done || now < a.since + REST_NS { return }
+    a.done = true
+    if !s.kind.can("get") || s.kind.plural == "secrets" { return }
+    for k in a.kept { if k.path == path && k.version == version { return } }
+    a.kept.retain { k => k.path != path }
+    if a.kept.len() >= KEPT { let _ = try a.kept.remove(0) }
+    let is_pod = s.kind.plural == "pods" && s.kind.group.is_empty()
+    a.kept.push(Early {
+        path: path.clone(), version: version.clone(), yaml: ask(mut l, path, "yaml"), json: ask(mut l, path, "json")
+        message: if is_pod { ask(mut l, path, "vnd.kubernetes.protobuf") } else { ekg.kube.Fetch.none() }
+    })
+}
+
+priv fn ask(mut l: ekg.kube.Link, path: str, form: str) -> ekg.kube.Fetch {
+    ekg.kube.Fetch.start(mut l, ekg.net.Request { path: path.clone(), accept: "application/$form", gzip: true })
+}
+
+/// How long the owner may sleep, in milliseconds, before `look` has something to do.
+pub fn Ahead.patience(a: Ahead, now: u64) -> i32 {
+    if a.done { return 1000 }
+    let due = a.since + REST_NS
+    if due <= now { 0 } else { ((due - now) / 1_000_000 + 1).to_i32() }
+}
+
+/// Takes an event if it belongs to one of these answers.
+pub fn Ahead.on_event(mut a: Ahead, e: ekg.net.Event) -> bool {
+    for k in mut a.kept { if k.yaml.on_event(e) || k.json.on_event(e) || k.message.on_event(e) { return true } }
+    false
+}
+
+/// What was asked for ahead about this version of an object: a copy of the answer, or the request
+/// itself while the answer is still coming. An empty `Fetch` when there is neither.
+pub fn Ahead.take(mut a: Ahead, path: str, version: str, form: Form) -> ekg.kube.Fetch {
+    for i in 0..a.kept.len() {
+        if a.kept[i].path != path || a.kept[i].version != version { continue }
+        let whole = match form { .Yaml => a.kept[i].yaml.ended, .Json => a.kept[i].json.ended, .Message => a.kept[i].message.ended }
+        if whole { return match form { .Yaml => a.kept[i].yaml.clone(), .Json => a.kept[i].json.clone(), .Message => a.kept[i].message.clone() } }
+        let k = a.kept.remove(i) catch { _ => return ekg.kube.Fetch.none() }
+        return match form { .Yaml => k.yaml, .Json => k.json, .Message => k.message }
+    }
+    ekg.kube.Fetch.none()
+}
+
+test "a copy counts only for the version it was asked for" {
+    let done = ekg.kube.Fetch.none()
+    done.stream = 3
+    done.ended = true
+    let coming = ekg.kube.Fetch.none()
+    coming.stream = 5
+    let a = Ahead { kept: [Early { path: "/p", version: "7", yaml: done.clone(), json: coming, message: ekg.kube.Fetch.none() }] }
+    assert a.take("/p", "8", .Yaml).stream == 0 && a.take("/q", "7", .Yaml).stream == 0
+    assert a.take("/p", "7", .Yaml).stream == 3 && a.take("/p", "7", .Yaml).stream == 3
+    // One still coming changes hands, so only one place waits for it.
+    assert a.take("/p", "7", .Json).stream == 5 && a.take("/p", "7", .Json).stream == 0
+}

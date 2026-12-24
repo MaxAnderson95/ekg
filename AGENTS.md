@@ -14,6 +14,7 @@ the guide and its internals are not.
 - `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
 - `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
+- `view/ahead.blood`: `Ahead`, the object under a resting cursor fetched before anyone asks, so `y`, `d` and `l` open at once on a slow link. Never a secret.
 - `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice.
 - `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal) and port-forwards.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.

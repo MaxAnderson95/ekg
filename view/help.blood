@@ -63,7 +63,7 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     else if !enter.is_empty() { out.push(("Enter", enter)) }
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
-    if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }
+    if pods || ekg.kube.picks_pods(k) || k.plural == "cronjobs" { out.push(("l", "logs")); out.push(("p", "previous logs")) }
     if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("F", "port-forward")) }
     for code in "esaritcuF".chars() {
         if plan_for(k, code, false) is .Some(p) { if a.actions.read_only && !(p is .Forward) { continue }; let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }

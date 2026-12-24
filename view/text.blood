@@ -364,7 +364,7 @@ priv fn key_end(line: str) -> u64 {
 priv struct Slot { x: u64, y: u64, w: u64, ground: terminal.Color }
 
 /// Paints bytes `from..to` of a line, then lights up what the needle finds in them.
-priv fn put_row(mut g: terminal.Grid, at: Slot, s: Styled, from: u64, to: u64, key: u64, needle: Needle, p: Palette) {
+priv fn put_row(mut g: terminal.Grid, at: Slot, s: Styled, from: u64, to: u64, key: u64, mut needle: Needle, p: Palette) {
     let base = terminal.style_fg_bg(p.text, at.ground)
     let x = at.x
     let end = at.x + at.w
@@ -439,7 +439,7 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
             let to = if t.wrap { fits(line.text, from, t.wide) } else { line.text.len() }
             if above > 0 { above -= 1 } else {
                 if ground != none { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
-                put_row(mut g, Slot { x: margin, y, w: t.wide, ground }, line, from, to, key, t.needle, p)
+                put_row(mut g, Slot { x: margin, y, w: t.wide, ground }, line, from, to, key, mut t.needle, p)
                 y += 1
             }
             from = to

@@ -4,10 +4,8 @@ namespace ekg.kube
 
 /// The server allows about a hundred streams per connection, and the lists need some of them.
 priv const MOST_STREAMS: u64 = 60
-/// The most a view keeps, so asking for more is pointless.
+/// The most a view keeps.
 pub const LOG_CAP: u64 = 20_000
-/// Lines asked for per container at the start; fewer when there are many containers.
-priv const TAIL: u64 = 500
 priv const HEAD_BYTES: u64 = 262_144
 
 /// Where to start reading.
@@ -61,11 +59,17 @@ pub struct Follow {
     /// The workload whose selector picks the pods; empty when `picks` is known from the start.
     priv owner: str
     priv picks: str
+    /// The uid of the cron job whose jobs made the pods; empty for anything else.
+    priv maker: str = ""
     /// The one container to read; empty for the pod's favourite, or all when it names none.
     priv only: str
     pub all: bool = false
     pub previous: bool = false
     pub since: Since = .Tail
+    /// Lines asked for per container at the start; fewer when there are many containers.
+    pub tail: u64 = 500
+    /// What the view keeps, so asking for more is pointless.
+    pub cap: u64 = LOG_CAP
     pub sources: Vec<LogSource> = []
     /// Lines nobody has taken yet, in the order they came.
     pub fresh: Vec<LogLine> = []
@@ -74,8 +78,10 @@ pub struct Follow {
     /// Containers there was no room for.
     pub left_out: u64 = 0
     priv lookup: Fetch = Fetch {}
-    /// None or one.
+    /// None or one each. The jobs are only for a cron job.
     priv pods: Vec<Feed> = []
+    priv jobs: Vec<Feed> = []
+    priv jobs_seen: u64 = 0
     priv known: Map<str, KnownPod> = Map.new()
     /// From pod and container to its place in `sources`.
     priv places: Map<str, u64> = Map.new()
@@ -91,9 +97,16 @@ pub fn Follow.pod(namespace_name: str, name: str, container: str, previous: bool
     Follow { namespace_name: namespace_name.clone(), owner: "", picks: only_named(name), only: container.clone(), previous }
 }
 
-/// The logs of every pod a workload or service picks. `object` is its path on the server.
-pub fn Follow.pods_of(object: str, namespace_name: str, previous: bool) -> Follow {
-    Follow { namespace_name: namespace_name.clone(), owner: object.clone(), picks: "", only: "", all: true, previous }
+/// The logs of every pod a workload or service picks. `object` is its path on the server, and
+/// `labels` its selector; when that is empty the object is asked for it.
+pub fn Follow.pods_of(object: str, namespace_name: str, labels: str, previous: bool) -> Follow {
+    Follow { namespace_name: namespace_name.clone(), owner: object.clone(), picks: if labels.is_empty() { "" } else { by_labels(labels) }, only: "", all: true, previous }
+}
+
+/// The logs of every job a cron job has made and will make.
+pub fn Follow.jobs_of(object: str, uid: str, namespace_name: str, previous: bool) -> Follow {
+    // Every job marks its pods with this label. Which are ours is up to us: no selector goes by owner.
+    Follow { namespace_name: namespace_name.clone(), owner: object.clone(), picks: by_labels("job-name"), maker: uid.clone(), only: "", all: true, previous }
 }
 
 priv fn note(mut f: Follow, i: u64, what: str) {
@@ -116,7 +129,10 @@ pub fn Follow.pause(mut f: Follow, mut l: Link) {
     silence(mut f, mut l)
     l.cancel(f.lookup.stream)
     f.lookup = Fetch {}
-    if !f.pods.is_empty() { f.pods[0].stop(mut l); f.pods.clear() }
+    for p in mut f.pods { p.stop(mut l) }
+    for j in mut f.jobs { j.stop(mut l) }
+    f.pods.clear()
+    f.jobs.clear()
     f.known = Map.new()
 }
 
@@ -159,34 +175,50 @@ priv fn is_wanted(f: Follow, p: Pod, c: Container) -> bool {
     one.is_empty() || c.name == one
 }
 
+/// Matches the sources to one pod as its message tells.
+priv fn learn(mut f: Follow, message: [u8]) {
+    let p = read_pod(message)
+    let uid = p.meta.uid.clone()
+    let number = f.known.len()
+    if f.known.get_view(uid) is .Some(before) { number = before.number }
+    f.known.insert(uid.clone(), KnownPod { number, version: p.meta.version.clone() })
+    for c in p.containers {
+        if !is_wanted(f, p, c) { continue }
+        let key = "$uid/${c.name}"
+        if f.places.get_cloned(key) is .Some(at) {
+            f.sources[at].state = c.clone()
+            f.sources[at].gone = false
+        } else {
+            f.places.insert(key, f.sources.len())
+            f.sources.push(LogSource { pod: p.meta.name.clone(), container: c.name.clone(), pod_number: number, uid: uid.clone(), late: f.settled, state: c.clone() })
+        }
+    }
+}
+
+/// Starts with a pod someone has already fetched, so its logs need not wait for the list.
+pub fn Follow.know(mut f: Follow, answer: [u8]) { learn(mut f, unwrap_object(answer)) }
+
+/// Whether one of our jobs made this pod, where that matters.
+priv fn is_ours(f: Follow, message: [u8]) -> bool {
+    if f.maker.is_empty() { return true }
+    let job = read_meta(wire.first(message, 1)).owner.uid
+    for j in f.jobs[0].rows { if j.uid == job { return j.owner.uid == f.maker } }
+    false
+}
+
 /// Matches the sources to the pods as they are now.
 priv fn look_at_pods(mut f: Follow) {
     let here: Set<str> = Set.new()
     for k in 0..f.pods[0].rows.len() {
-        let uid = f.pods[0].rows[k].uid.clone()
-        let version = f.pods[0].rows[k].version.clone()
-        here.insert(uid.clone())
-        let number = f.known.len()
-        if f.known.get_view(uid) is .Some(before) {
-            if before.version == version { continue }
-            number = before.number
-        }
-        f.known.insert(uid.clone(), KnownPod { number, version })
-        let p = read_pod(f.pods[0].rows[k].raw)
-        for c in p.containers {
-            if !is_wanted(f, p, c) { continue }
-            let key = "$uid/${c.name}"
-            if f.places.get_cloned(key) is .Some(at) {
-                f.sources[at].state = c.clone()
-                f.sources[at].gone = false
-            } else {
-                f.places.insert(key, f.sources.len())
-                f.sources.push(LogSource { pod: p.meta.name.clone(), container: c.name.clone(), pod_number: number, uid: uid.clone(), late: f.settled, state: c.clone() })
-            }
-        }
+        let row: view Row = f.pods[0].rows[k]
+        let known = if f.known.get_view(row.uid) is .Some(before) { before.version == row.version } else { false }
+        if !known && !is_ours(f, row.raw) { continue }
+        here.insert(row.uid.clone())
+        if !known { let message = row.raw.clone(); learn(mut f, message) }
     }
     // Until the whole list is in, a missing pod may only be late.
     if !(f.pods[0].state is .Live) { f.problem = f.pods[0].problem.clone(); return }
+    if !f.jobs.is_empty() && !(f.jobs[0].state is .Live) { f.problem = f.jobs[0].problem.clone(); return }
     f.settled = true
     let earlier = false
     for s in mut f.sources {
@@ -204,10 +236,10 @@ priv fn log_path(f: Follow, s: LogSource, tail: u64) -> str {
     if s.newest > 0 {
         // The server counts in whole seconds; `had` drops what comes twice.
         let second = std.time.Timestamp { ns: s.newest - s.newest % 1_000_000_000 }
-        path.push("&tailLines=$LOG_CAP&sinceTime=${std.time.format_rfc3339(second)}")
+        path.push("&tailLines=${f.cap}&sinceTime=${std.time.format_rfc3339(second)}")
     }
-    else if s.late { path.push("&tailLines=$LOG_CAP") }
-    else if f.since is .Seconds { n } { path.push("&tailLines=$LOG_CAP&sinceSeconds=$n") }
+    else if s.late { path.push("&tailLines=${f.cap}") }
+    else if f.since is .Seconds { n } { path.push("&tailLines=${f.cap}&sinceSeconds=$n") }
     else { path.push("&tailLines=$tail") }
     path
 }
@@ -255,13 +287,19 @@ pub fn Follow.keep_up(mut f: Follow, mut l: Link, now: u64) {
         f.seen = 0
     }
     f.pods[0].keep_up(mut l)
+    if !f.maker.is_empty() {
+        if f.jobs.is_empty() { f.jobs.push(Feed.new(Kind { group: "batch", version: "v1", plural: "jobs", verbs: ["list", "watch"] }, f.namespace_name, "")); f.jobs_seen = 0 }
+        f.jobs[0].keep_up(mut l)
+        // A pod may be seen before the job that made it.
+        if f.jobs[0].revision != f.jobs_seen { f.jobs_seen = f.jobs[0].revision; f.seen = 0 }
+    }
     if f.pods[0].revision != f.seen {
         f.seen = f.pods[0].revision
         look_at_pods(mut f)
     }
     let open: u64 = 0
     for s in f.sources { if s.stream != 0 { open += 1 } }
-    let tail = if f.sources.len() > 4 { std.num.max<u64>(4 * TAIL / f.sources.len(), 50) } else { TAIL }
+    let tail = if f.sources.len() > 4 { std.num.max<u64>(4 * f.tail / f.sources.len(), std.num.min<u64>(f.tail, 50)) } else { f.tail }
     f.left_out = 0
     // The running ones come first when there is no room for all.
     for running in [true, false] {
@@ -363,7 +401,9 @@ pub fn Follow.on_event(mut f: Follow, mut l: Link, e: ekg.net.Event) -> bool {
         if f.lookup.ended { take_lookup(mut f) }
         return true
     }
-    !f.pods.is_empty() && f.pods[0].on_event(mut l, e)
+    for p in mut f.pods { if p.on_event(mut l, e) { return true } }
+    for j in mut f.jobs { if j.on_event(mut l, e) { return true } }
+    false
 }
 
 priv fn sample_follow() -> Follow {

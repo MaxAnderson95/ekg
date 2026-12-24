@@ -17,6 +17,8 @@ pub struct Logs {
     priv times: bool = false
     /// Whether lines say where they are from. It takes seeing the pods to know.
     priv named: bool = false
+    /// Starting over goes to the end and stays there.
+    priv scroll: bool = true
     /// The next `tend` starts over.
     priv again: bool = false
 }
@@ -25,6 +27,17 @@ pub struct Logs {
 pub fn Logs.new(subject: str, move follow: ekg.kube.Follow) -> Logs {
     let title = if follow.previous { "previous logs $subject" } else { "logs $subject" }
     Logs { follow: move follow, text: Text { title, grows: true, follow: true } }
+}
+
+/// Starts out as the settings say; the keys still change it.
+pub fn Logs.obey(mut v: Logs, s: ekg.settings.Settings) {
+    v.follow.cap = std.num.min<u64>(s.log_buffer, ekg.kube.LOG_CAP)
+    v.follow.tail = std.num.min<u64>(s.log_tail, v.follow.cap)
+    if s.log_since > 0 { v.follow.since = .Seconds { n: s.log_since.to_u64() } }
+    v.times = s.log_time
+    v.scroll = s.log_scroll
+    v.text.follow = s.log_scroll
+    v.text.wrap = s.log_wrap
 }
 
 priv fn pod_color(number: u64) -> terminal.Color {
@@ -115,8 +128,8 @@ priv fn Logs.settle(mut v: Logs) {
         let first = v.text.first()
         if steady + before > first { v.text.shift(steady + before - first) }
     }
-    if v.kept.len() > ekg.kube.LOG_CAP + ekg.kube.LOG_CAP / 4 {
-        let extra = v.kept.len() - ekg.kube.LOG_CAP
+    if v.kept.len() > v.follow.cap + v.follow.cap / 4 {
+        let extra = v.kept.len() - v.follow.cap
         let shown: u64 = 0
         for i in 0..extra { if v.kept[i].shown { shown += 1 } }
         v.kept.drop_front(extra)
@@ -132,7 +145,7 @@ pub fn Logs.tend(mut v: Logs, mut l: ekg.kube.Link, now: u64) {
 priv fn Logs.empty(mut v: Logs) {
     v.kept.clear()
     v.text.clear()
-    v.text.follow = !(v.follow.since is .Head)
+    v.text.follow = v.scroll && !(v.follow.since is .Head)
 }
 
 priv fn Logs.start_over(mut v: Logs) -> Act {
