@@ -3,7 +3,17 @@
 namespace ekg.view
 
 /// Which of the feed's rows belong on a page, for what no selector on the server can say.
-pub enum Within { Every, OwnedBy { uid: str }, Using { claim: str } }
+pub enum Within {
+    Every, OwnedBy { uid: str }, Using { claim: str }
+    /// Each cell, counted from the last, is this text or, when not `same`, another.
+    Having { cells: Vec<Wanted> }
+}
+
+pub struct Wanted { pub back: u64, pub text: str, pub same: bool }
+
+/// Where a column goes and how it is shown when the user has a view for the kind.
+@derive(Copy)
+priv struct Place { at: u64, wide: bool = true, hidden: bool = false, right: bool = false }
 
 pub struct Table {
     pub title: str
@@ -20,6 +30,13 @@ pub struct Table {
     pub within: Within = .Every
     /// The rows come in an order that means something, kept until the user sorts.
     pub ordered: bool = false
+    /// The user's view for this kind. Its columns come first and what it leaves out is kept for the
+    /// wide view.
+    pub view: ekg.settings.View = ekg.settings.View {}
+    /// Every column in the order of the view; empty without one.
+    priv places: Vec<Place> = []
+    /// The `sort_by` the view asks for.
+    priv usual: u64 = 0
     /// Only rows that need a look.
     priv troubled: bool = false
     priv sieve: Sieve = Sieve {}
@@ -29,6 +46,8 @@ pub struct Table {
     priv skip: u64 = 0
     /// The wide view did not fit.
     priv cut_off: bool = false
+    /// No row says when it was made.
+    priv ageless: bool = false
     /// When the table was last painted.
     priv now: i64 = 0
     /// Row numbers in display order.
@@ -66,26 +85,88 @@ pub fn Table.new(title: str) -> Table { Table { title: title.clone() } }
 
 /// Moves the sort to the next or previous shown column, or back to the default order at the ends.
 priv fn sort_step(mut t: Table, right: bool) {
-    let count = t.columns.len() + 3
-    loop {
-        t.sort_by = if right { (t.sort_by + 1) % (count + 1) } else { (t.sort_by + count) % (count + 1) }
-        if t.sort_by == 0 || t.is_shown(t.sort_by - 1) { break }
-    }
+    // What `sort_by` may be, from left to right.
+    let stops: Vec<u64> = [0]
+    for k in t.across() { if t.is_shown(k) { stops.push(k + 1) } }
+    let at: u64 = 0
+    for i in 0..stops.len() { if stops[i] == t.sort_by { at = i } }
+    t.sort_by = stops[if right { (at + 1) % stops.len() } else { (at + stops.len() - 1) % stops.len() }]
     t.falling = t.sort_by > 0 && starts_high(t.sense(t.sort_by - 1))
 }
 
 /// Whether column `k` counts at all: 0 namespace, 1 name, then `columns`, then age.
 priv fn Table.is_shown(t: Table, k: u64) -> bool {
-    if k == 0 { return t.show_namespace }
+    if k == 0 && !t.show_namespace || k > 1 && k < t.columns.len() + 2 && t.columns[k - 2].hidden { return false }
+    if t.place_of(k) is .Some(p) { return !p.hidden && (t.wide || !p.wide) }
+    if k == 0 { return true }
     if k == 1 { return t.wide || (for c in t.columns { if c.flex { break false } } else { true }) }
-    if k == t.columns.len() + 2 { return true }
-    !t.columns[k - 2].hidden && (t.wide || !t.columns[k - 2].wide)
+    if k == t.columns.len() + 2 { return !t.ageless }
+    t.wide || !t.columns[k - 2].wide
+}
+
+priv fn Table.place_of(t: Table, k: u64) -> Option<Place> {
+    for p in t.places { if p.at == k { return .Some(p) } }
+    .None
+}
+
+/// Every column, from left to right.
+priv fn Table.across(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.places.is_empty() { for k in 0..t.columns.len() + 3 { out.push(k) } }
+    for p in t.places { out.push(p.at) }
+    out
+}
+
+/// The column with a title, as `is_shown` counts them.
+priv fn Table.titled(t: Table, title: str) -> Option<u64> {
+    let wanted = std.text.ascii_upper_str(title)
+    match wanted { "NAMESPACE" => return .Some(0), "NAME" => return .Some(1), "AGE" => return .Some(t.columns.len() + 2), _ => {} }
+    for k in 0..t.columns.len() { if std.text.ascii_upper_str(t.columns[k].title) == wanted { return .Some(k + 2) } }
+    .None
+}
+
+/// Takes the kind's columns, and lays them out as the user's view says when there is one.
+pub fn Table.lay_out(mut t: Table, move columns: Vec<ekg.kube.Column>) {
+    t.columns = move columns
+    t.places.clear()
+    t.usual = 0
+    let next = t.columns.len() + 2
+    for v in t.view.columns {
+        if v.path is .Some(_) { t.columns.push(ekg.kube.Column { title: v.title.clone(), sense: if v.time { .Moment } else if v.number { .Quantity } else { .Text } }) }
+    }
+    if t.within is .Having { cells } { for w in cells { t.columns.push(ekg.kube.Column { title: w.text.clone(), hidden: true }) } }
+    // A title the kind does not have still gets a column, so that the mistake shows.
+    for v in t.view.columns { if v.path is .None && t.titled(v.title) is .None { t.columns.push(ekg.kube.Column { title: v.title.clone() }) } }
+    let age = t.columns.len() + 2
+    for v in t.view.columns {
+        let at = next
+        let wide = v.wide
+        if v.path is .Some(_) { next += 1 } else {
+            at = t.titled(v.title) ?? age
+            wide = v.wide || at > 1 && at < age && t.columns[at - 2].wide && !v.narrow
+        }
+        let right = match v.side { .Left => false, .Right => true, _ => at == age || at > 1 && t.columns[at - 2].right }
+        t.places.push(Place { at, wide, hidden: v.hidden, right })
+        if at < 2 || at == age { continue }
+        t.columns[at - 2].optional = false
+        if v.path is .None && t.columns[at - 2].sense == ekg.kube.Sense.Text && (v.number || v.time) { t.columns[at - 2].sense = if v.time { .Duration } else { .Quantity } }
+    }
+    if !t.places.is_empty() {
+        for k in 0..age + 1 {
+            let title: str = if k == 0 { "NAMESPACE" } else if k == 1 { "NAME" } else if k == age { "AGE" } else { t.columns[k - 2].title.clone() }
+            let named = for v in t.view.columns { if std.text.ascii_upper_str(v.title) == title { break true } } else { false }
+            if !named { t.places.push(Place { at: k, right: k == age || k > 1 && t.columns[k - 2].right }) }
+        }
+    }
+    if !t.view.sort.is_empty() { if t.titled(t.view.sort) is .Some(k) { t.usual = k + 1 } }
 }
 
 /// The column that takes the width the others leave.
 priv fn Table.elastic(t: Table) -> u64 {
-    for k in 0..t.columns.len() { if t.columns[k].flex || t.columns[k].roomy { return k + 2 } }
-    1
+    let last: u64 = 1
+    for p in t.places { if t.is_shown(p.at) { if p.at == 1 { return 1 }; last = p.at } }
+    for k in 0..t.columns.len() { if (t.columns[k].flex || t.columns[k].roomy) && (t.places.is_empty() || t.is_shown(k + 2)) { return k + 2 } }
+    last
 }
 
 priv fn Table.sense(t: Table, k: u64) -> ekg.kube.Sense {
@@ -95,6 +176,7 @@ priv fn Table.sense(t: Table, k: u64) -> ekg.kube.Sense {
 /// The sort in force, as `sort_by` and `falling`: the user's, or else the one the kind opens with.
 priv fn Table.sorting(t: Table) -> (u64, bool) {
     if t.sort_by != 0 { return (t.sort_by, t.falling) }
+    if t.usual != 0 { return (t.usual, t.view.falling) }
     for k in 0..t.columns.len() { if t.columns[k].leads { return (k + 3, false) } }
     (0, false)
 }
@@ -121,19 +203,19 @@ priv fn follow(mut t: Table) {
     if n <= t.page { t.scroll = 0 } else if t.scroll > n - t.page { t.scroll = n - t.page }
 }
 
-/// Writes what the filter looks at: every cell with a space between, but no ages. Answers where the
+/// Writes what the filter looks at: every cell on a line of its own, but no ages. Answers where the
 /// name ends, and notes where each cell starts.
 priv fn write_line(mut out: str, mut starts: Vec<u64>, r: ekg.kube.Row) -> u64 {
     out.clear()
     starts.clear()
     starts.push(0)
     out.push(r.namespace_name)
-    out.push(" ")
+    out.push("\n")
     starts.push(out.len())
     out.push(r.name)
     let head = out.len()
     for c in r.cells {
-        out.push(" ")
+        out.push("\n")
         starts.push(out.len())
         if !c.starts_with("@") { out.push(c) }
     }
@@ -145,6 +227,13 @@ priv fn Table.has(t: Table, r: ekg.kube.Row) -> bool {
         .Every => true
         .OwnedBy { uid } => r.owner.uid == uid
         .Using { claim } => r.claims.contains(claim)
+        .Having { cells } => {
+            for w in cells {
+                // Empty until the object behind the row is known.
+                if w.back > r.cells.len() || r.cells[r.cells.len() - w.back].is_empty() || (r.cells[r.cells.len() - w.back] == w.text) != w.same { return false }
+            }
+            true
+        }
     }
 }
 
@@ -200,6 +289,7 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
     t.sieve.read(t.filter)
     t.order.clear()
     t.total = 0
+    t.ageless = !rows.is_empty() && (for r in rows { if r.created != 0 { break false } } else { true })
     let line = ""
     let starts: Vec<u64> = []
     for i in 0..rows.len() {
@@ -240,14 +330,14 @@ priv fn move_to(mut t: Table, rows: Vec<ekg.kube.Row>, to: i64) {
 /// What is shown, as comma-separated values with every column.
 pub fn Table.to_csv(t: Table, rows: Vec<ekg.kube.Row>) -> str {
     let count = t.columns.len() + 3
-    let titles: Vec<str> = ["NAMESPACE", "NAME"]
-    for c in t.columns { titles.push(c.title.clone()) }
-    titles.push("AGE")
+    let order = t.across()
+    let titles: Vec<str> = []
+    for k in order { titles.push(if k == 0 { "NAMESPACE" } else if k == 1 { "NAME" } else if k == count - 1 { "AGE" } else { t.columns[k - 2].title.clone() }) }
     let out = "${std.text.join(titles, ",")}\n"
     for i in t.order {
         let line: Vec<str> = []
-        for k in 0..count {
-            let s = readable(cell_text(rows[i], k, count, t.now), t.sense(k), t.now)
+        for k in order {
+            let s = readable(t.cell_text(rows[i], k, t.now), t.sense(k), t.now)
             line.push(if s.contains(",") || s.contains("\"") { "\"${s.replace("\"", "\"\"")}\"" } else { s })
         }
         out.push("${std.text.join(line, ",")}\n")
@@ -356,6 +446,7 @@ pub struct Frame {
     pub as_of: i64 = 0
     pub now: i64
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
+    pub limits: ekg.settings.Limits = ekg.settings.Limits {}
     /// The keys worth knowing on a table, for the bottom line; a text brings its own.
     pub hints: Vec<Hint> = []
     /// The way here, at the end of the bottom line. Empty for none.
@@ -365,10 +456,6 @@ pub struct Frame {
 }
 
 priv const GAP: u64 = 2
-
-/// How full something may get before it is coloured, in percent, as in K9s.
-priv const WARM_AT: f64 = 70.0
-priv const HOT_AT: f64 = 90.0
 
 /// A cell whose text is the time since a moment, or a number of seconds, reads as an age.
 priv fn readable(s: str, sense: ekg.kube.Sense, now: i64) -> str {
@@ -403,14 +490,17 @@ priv fn paint_matches(mut g: terminal.Grid, x: u64, y: u64, whole: str, shown: s
     }
 }
 
-priv fn cell_text(r: ekg.kube.Row, k: u64, columns: u64, now: i64) -> str {
+priv fn Table.cell_text(t: Table, r: ekg.kube.Row, k: u64, now: i64) -> str {
     if k == 0 { return r.namespace_name.clone() }
     if k == 1 { return r.name.clone() }
-    if k == columns - 1 { return if r.created == 0 { "" } else { age_text(now - r.created) } }
-    if k - 2 < r.cells.len() { r.cells[k - 2].clone() } else { "" }
+    if k == t.columns.len() + 2 { return if r.created == 0 { "" } else { age_text(now - r.created) } }
+    if k - 2 < r.cells.len() { r.cells[k - 2].clone() } else if t.places.is_empty() { "" } else { "n/a" }
 }
 
-priv fn Table.is_right(t: Table, k: u64) -> bool { k == t.columns.len() + 2 || k > 1 && t.columns[k - 2].right }
+priv fn Table.is_right(t: Table, k: u64) -> bool {
+    if t.place_of(k) is .Some(p) { return p.right }
+    k == t.columns.len() + 2 || k > 1 && t.columns[k - 2].right
+}
 
 /// The top line of every page: what it shows, how much, what is wrong, and which cluster.
 priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f: Frame) {
@@ -452,7 +542,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     for i in t.scroll..end {
         let line: Vec<str> = []
         for k in 0..count {
-            let s = readable(cell_text(rows[t.order[i]], k, count, f.now), t.sense(k), f.now)
+            let s = readable(t.cell_text(rows[t.order[i]], k, f.now), t.sense(k), f.now)
             let w = s.str_width() + if k == 1 { rows[t.order[i]].branch.str_width() } else { 0 }
             if w > widths[k] { widths[k] = w }
             line.push(move s)
@@ -461,7 +551,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     }
     let total: u64 = 1
     let behind = t.skip
-    for k in 0..count {
+    let across = t.across()
+    for k in across {
         let away = k > 1 && k < count - 1 && behind > 0 && t.is_shown(k)
         if away { behind -= 1 }
         if t.is_shown(k) && !away { total += widths[k] + GAP } else { widths[k] = 0 }
@@ -486,7 +577,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     paint_header(mut g, p, t.title, tally, f)
 
     let col: u64 = 1
-    for k in 0..count {
+    for k in across {
         if widths[k] == 0 || col >= g.cols { continue }
         let title: view str = titles[k]
         let shift: u64 = if t.is_right(k) { widths[k] - title.str_width() } else { 0 }
@@ -508,11 +599,11 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         let spans: Vec<(u64, u64)> = []
         if !t.sieve.is_open() { let head = write_line(mut line, mut starts, r); spans = t.sieve.spans(line, head) }
         let at: u64 = 1
-        for k in 0..count {
+        for k in across {
             let w = widths[k]
             if w == 0 || at >= g.cols { continue }
             let s = cells[i][k].clone()
-            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
+            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.columns[k - 2], s, f.limits, p) }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
             if k == 1 && !r.branch.is_empty() && r.branch.str_width() < w {
@@ -539,10 +630,10 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     } else if !bare { paint_hints(mut g, f.hints, f.crumbs, p) }
 }
 
-priv fn heat(sense: ekg.kube.Sense, s: str, p: Palette) -> terminal.Color {
-    if sense != ekg.kube.Sense.Percent { return p.text }
-    let n = worth(sense, s, 0) ?? 0.0
-    if n >= HOT_AT { p.bad } else if n >= WARM_AT { p.busy } else { p.text }
+priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {
+    if c.sense != ekg.kube.Sense.Percent { return p.text }
+    let limit = match c.gauge { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
+    match ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit) { .Bad => p.bad, .Busy => p.busy, _ => p.text }
 }
 
 test "age reads like kubectl's" {
@@ -592,4 +683,31 @@ test "marks pick rows one by one or as a range, outlive a filter, and leave with
     assert t.targets(rows).0 == [1, 2]
     tap(mut t, rows, '\\', terminal.MOD_CTRL)
     assert t.targets(rows).0.len() == 1
+}
+
+test "a view orders the columns, and what it leaves out waits for the wide view" {
+    let t = Table.new("pods")
+    let columns: Vec<ekg.settings.ViewColumn> = [
+        ekg.settings.ViewColumn { title: "AGE" }, ekg.settings.ViewColumn { title: "NAMESPACE", wide: true, side: .Right }, ekg.settings.ViewColumn { title: "ZORG", path: .Some(ekg.doc.read_path(".x", false)?) }
+        ekg.settings.ViewColumn { title: "NAME" }, ekg.settings.ViewColumn { title: "NOPE" }, ekg.settings.ViewColumn { title: "QOS", narrow: true }
+    ]
+    t.view = ekg.settings.View { columns: move columns, sort: "ZORG", falling: true }
+    t.within = .Having { cells: [Wanted { back: 1, text: "yes", same: true }] }
+    t.lay_out([ekg.kube.Column { title: "STATUS" }, ekg.kube.Column { title: "QOS", wide: true }])
+    let rows: Vec<ekg.kube.Row> = []
+    for (name, zorg, mine) in [("a", "1", "yes"), ("b", "2", "yes"), ("c", "3", "no"), ("d", "", "")] { rows.push(ekg.kube.Row { name: name.clone(), uid: name.clone(), created: 5, cells: ["Up", "Best", zorg.clone(), mine.clone()] }) }
+    t.arrange(rows)
+    assert t.order == [1, 0]
+    let narrow: Vec<str> = []
+    for k in t.across() { if t.is_shown(k) { narrow.push(if k == 6 + 1 { "AGE" } else { t.cell_text(rows[1], k, 9) }) } }
+    assert narrow == ["AGE", "2", "b", "n/a", "Best"]
+    t.wide = true
+    let wide: u64 = 0
+    for k in t.across() { if t.is_shown(k) { wide += 1 } }
+    assert wide == 7 && t.is_right(0) && t.elastic() == 1
+    t.lay_out([])
+    t.view = ekg.settings.View {}
+    t.within = .Every
+    t.lay_out([ekg.kube.Column { title: "STATUS" }])
+    assert t.across() == [0, 1, 2, 3] && t.sorting() == (0, false)
 }

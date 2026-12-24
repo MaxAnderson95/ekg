@@ -7,6 +7,10 @@ namespace ekg.kube
 pub struct Layout {
     pub columns: Vec<Column> = []
     priv skip: Vec<bool> = []
+    /// Values to take out of each object, as cells after the server's. The objects have to be asked for.
+    pub paths: Vec<ekg.doc.Path> = []
+    /// Only those, and none of the server's.
+    pub bare: bool = false
 }
 
 pub struct TableRows {
@@ -57,6 +61,14 @@ priv fn sense_of(kind: str, title: str) -> Sense {
 /// The letter K9s users expect for titles that mean the same everywhere.
 priv fn key_of(title: str) -> u32 { match title { "STATUS" | "PHASE" => 'S', "READY" => 'R', "TYPE" => 'T', _ => 0 } }
 
+/// What a path leads to, with a time as a moment.
+priv fn value_at(p: ekg.doc.Path, object: std.json.Cursor) -> str {
+    let found = p.read(object)
+    if !p.time { return found }
+    let t = std.time.parse_rfc3339(found) catch { _ => return found }
+    moment(t.ns / 1_000_000_000)
+}
+
 priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails { std.json.Bad } {
     let out = TableRows { version: t.field("metadata")?.str_or("resourceVersion", "")? }
     // Name and age come from the object itself, so those columns are left out.
@@ -67,7 +79,7 @@ priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails {
         while defs.next_elem()? is .Some(d) {
             let name = d.str_or("name", "")?
             let kind = d.str_or("type", "")?
-            let drop = d.str_or("format", "")? == "name" || name == "Name" || name == "Age" || name == "Created At"
+            let drop = layout.bare || d.str_or("format", "")? == "name" || name == "Name" || name == "Age" || name == "Created At"
             layout.skip.push(drop)
             if drop { continue }
             let title = std.text.ascii_upper_str(name)
@@ -102,6 +114,7 @@ priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails {
             }
             i += 1
         }
+        if !layout.paths.is_empty() { if line.opt_field("object")? is .Some(object) { for p in layout.paths { r.cells.push(value_at(p, object)) } } }
         out.rows.push(move r)
     }
     out

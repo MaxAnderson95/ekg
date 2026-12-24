@@ -1,6 +1,7 @@
 /// What someone typed after `/`, and which lines it lets through. As in K9s: a regular expression
 /// that ignores case, `!` to turn it round, `-f` for letters in order, and `-l` (or a bare
 /// `key=value`) for labels, which is the server's work and lets every line through here.
+/// Cells are separated by newlines, so that `^` and `$` also match at the edges of a cell.
 namespace ekg.view
 
 @derive(Copy, Eq)
@@ -32,6 +33,14 @@ priv fn is_label(s: str) -> bool {
     equals > 0 && equals <= 2 && raw[0] != '=' && raw[0] != '!'
 }
 
+/// Lets a space in a pattern match the end of a cell too, since K9s puts spaces between cells.
+priv fn across_cells(pattern: str) -> str {
+    let raw: [u8] = pattern
+    let out: Vec<u8> = []
+    for i in 0..raw.len() { if raw[i] == ' ' && (i == 0 || raw[i - 1] != '\\') { out.push('\\'); out.push('s') } else { out.push(raw[i]) } }
+    std.text.from_utf8_lossy(out)
+}
+
 /// Takes new text. Costs nothing when it is the same as before.
 pub fn Sieve.read(mut s: Sieve, text: str) {
     if s.source == text { return }
@@ -50,8 +59,8 @@ pub fn Sieve.read(mut s: Sieve, text: str) {
     let inverse = body.starts_with("!")
     let wanted: view str = if inverse { body[1..body.len()] } else { body }
     if wanted.is_empty() { s.way = .All; return }
-    // Compiled once per change of the text; the prefix makes it ignore case.
-    let made = regex.Matcher.compile("(?i)$wanted", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { why, .. } => { s.problem = why; return } }
+    // Compiled once per change of the text; the prefix makes it ignore case and see cells as lines.
+    let made = regex.Matcher.compile("(?ims)${across_cells(wanted)}", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { why, .. } => { s.problem = why; return } }
     s.pattern = .Some(move made)
     s.way = .Pattern
     s.inverse = inverse
@@ -99,9 +108,9 @@ pub fn Sieve.spans(mut s: Sieve, line: str, head: u64) -> Vec<(u64, u64)> {
 
 test "filters read like K9s's" {
     let s = Sieve {}
-    let line = "web shop-7d9 1/1 Running"
-    for good in ["", "RUN", "shop.*run", "!crash", "-f wsh", "^web", "-l app=web", "app=web", "tier!=db"] { s.read(good); assert s.keeps(line, 12) && s.problem.is_empty() }
-    for bad in ["crash", "!run", "-f xyz", "-f run", "^shop"] { s.read(bad); assert !s.keeps(line, 12) }
+    let line = "web\nshop-7d9\n1/1\nRunning"
+    for good in ["", "RUN", "shop.*run", "!crash", "-f wsh", "^web", "^shop", "/1$", "1/1 run", "^running$", "-l app=web", "app=web", "tier!=db"] { s.read(good); assert s.keeps(line, 12) && s.problem.is_empty() }
+    for bad in ["crash", "!run", "-f xyz", "-f run", "^hop", "^1$", "!^1/1$"] { s.read(bad); assert !s.keeps(line, 12) }
     s.read("-l app in (a, b)")
     assert s.labels == "app in (a, b)"
     s.read("tier!=db")
