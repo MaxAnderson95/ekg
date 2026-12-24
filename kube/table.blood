@@ -1,0 +1,101 @@
+/// Rows the server laid out itself (`as=Table`): how every kind without a decoder is shown,
+/// custom resources included.
+namespace ekg.kube
+
+/// Which of the server's cells to show. The server only describes them in a list and in the first
+/// event of a watch, so whoever reads both keeps this.
+pub struct Layout {
+    pub columns: Vec<Column> = []
+    priv skip: Vec<bool> = []
+}
+
+pub struct TableRows {
+    pub rows: Vec<Row> = []
+    pub version: str = ""
+}
+
+/// How a status word reads, whichever kind it came from.
+pub fn health_of(word: str) -> Health {
+    match word {
+        "Completed" | "Complete" | "Succeeded" | "Released" => .Done
+        "Pending" | "Terminating" | "Progressing" | "Unknown" | "Reconciling" | "OutOfSync" => .Busy
+        "Failed" | "Error" | "Lost" | "NotReady" | "False" | "Degraded" | "Warning" => .Bad
+        _ => .Good
+    }
+}
+
+priv fn cell_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?
+        .Null => ""
+        _ => std.text.from_utf8_lossy(c.raw()?)
+    }
+}
+
+priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails { std.json.Bad } {
+    let out = TableRows { version: t.field("metadata")?.str_or("resourceVersion", "")? }
+    // Name and age come from the object itself, so those columns are left out.
+    if t.opt_field("columnDefinitions")? is .Some(found) {
+        let defs = found
+        layout.columns.clear()
+        layout.skip.clear()
+        while defs.next_elem()? is .Some(d) {
+            let name = d.str_or("name", "")?
+            let kind = d.str_or("type", "")?
+            let drop = d.str_or("format", "")? == "name" || name == "Name" || name == "Age" || name == "Created At"
+            layout.skip.push(drop)
+            if drop { continue }
+            let title = std.text.ascii_upper_str(name)
+            let wide = d.i64_or("priority", 0)? > 0
+            layout.columns.push(Column { tone: title == "STATUS" || title == "PHASE" || title == "HEALTH STATUS", title, right: kind == "integer" || kind == "number", wide })
+        }
+    }
+    let .Some(found) = t.opt_field("rows")? else { return out }
+    let rows = found
+    while rows.next_elem()? is .Some(line) {
+        let r = Row {}
+        if line.opt_field("object")? is .Some(object) {
+            let meta = object.field("metadata")?
+            r.name = meta.str_or("name", "")?
+            r.namespace_name = meta.str_or("namespace", "")?
+            r.uid = meta.str_or("uid", "")?
+            r.version = meta.str_or("resourceVersion", "")?
+            r.created = (std.time.parse_rfc3339(meta.str_or("creationTimestamp", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+        }
+        let cells = line.field("cells")?
+        let i: u64 = 0
+        while cells.next_elem()? is .Some(c) {
+            if i >= layout.skip.len() || !layout.skip[i] {
+                let at = r.cells.len()
+                let text = cell_of(c)?
+                if at < layout.columns.len() && layout.columns[at].tone { r.health = health_of(text) }
+                r.cells.push(text)
+            }
+            i += 1
+        }
+        out.rows.push(move r)
+    }
+    out
+}
+
+pub fn read_table(body: [u8], mut layout: Layout) -> TableRows fails { std.json.Bad } { read_object(std.json.Cursor.new(body), mut layout)? }
+
+/// A watch line: what happened, and the rows it happened to.
+pub fn read_table_event(line: [u8], mut layout: Layout) -> (str, TableRows) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "ERROR" { return (kind, TableRows {}) }
+    (kind, read_object(c.field("object")?, mut layout)?)
+}
+
+test "later watch events keep the layout the first one described" {
+    let layout = Layout {}
+    let one: str = "{\"type\":\"ADDED\",\"object\":{\"metadata\":{},\"columnDefinitions\":[{\"name\":\"Name\",\"type\":\"string\",\"format\":\"name\"},{\"name\":\"Holder\",\"type\":\"string\"},{\"name\":\"Age\",\"type\":\"string\"}],\"rows\":[{\"cells\":[\"a\",\"me\",\"1m\"],\"object\":{\"metadata\":{\"name\":\"a\"}}}]}}"
+    let two: str = "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{},\"columnDefinitions\":null,\"rows\":[{\"cells\":[\"a\",\"you\",\"2m\"],\"object\":{\"metadata\":{\"name\":\"a\"}}}]}}"
+    for pair in [(one, "me"), (two, "you")] {
+        let raw: [u8] = pair.0
+        let (_, t) = read_table_event(raw, mut layout) catch { _ => ("", TableRows {}) }
+        assert t.rows[0].cells.len() == 1 && t.rows[0].cells[0] == pair.1
+    }
+    assert layout.columns.len() == 1 && layout.columns[0].title == "HOLDER"
+}

@@ -3,22 +3,31 @@
 namespace ekg.kube
 
 priv const PROTO: str = "application/vnd.kubernetes.protobuf"
+priv const TABLE: str = "application/json;as=Table;v=v1;g=meta.k8s.io"
 priv const FIRST_PAGE: u64 = 100
-priv const INFLATE_STEP: u64 = 1_048_576
 
 @derive(Copy, Eq, Show)
 pub enum FeedState { Loading, Live, Stale }
 
-/// A response being put together, compressed or not.
-priv struct Body {
-    stream: u32 = 0
-    status: u16 = 0
-    gzip: bool = false
-    raw: Vec<u8> = []
+/// A column between the name and the age.
+pub struct Column {
+    pub title: str
+    pub right: bool = false
+    /// Gives up its place first when the window is narrow.
+    pub optional: bool = false
+    /// Shown only in the wide view.
+    pub wide: bool = false
+    /// Coloured by the row's health.
+    pub tone: bool = false
 }
 
 pub struct Feed {
-    pub path: str
+    pub kind: Kind
+    /// Empty for every namespace.
+    pub namespace_name: str
+    /// Narrows the list on the server: `labelSelector=...` or `fieldSelector=...`, already escaped.
+    pub selector: str
+    priv layout: Layout = Layout {}
     pub rows: Vec<Row> = []
     priv index: Map<str, u64> = Map.new()
     pub state: FeedState = .Loading
@@ -28,29 +37,60 @@ pub struct Feed {
     priv version: str = ""
     /// The connection our streams belong to.
     priv generation: u64 = 0
-    priv page: Body = Body {}
-    priv full: Body = Body {}
-    priv watch: Body = Body {}
+    priv page: Fetch = Fetch {}
+    priv full: Fetch = Fetch {}
+    priv watch: Fetch = Fetch {}
 }
 
-pub fn Feed.new(path: str) -> Feed { Feed { path: path.clone() } }
+priv fn is_pods(k: Kind) -> bool { k.group.is_empty() && k.plural == "pods" }
 
-pub fn Feed.start(mut f: Feed, mut l: Link) {
+pub fn Feed.new(kind: Kind, namespace_name: str, selector: str) -> Feed {
+    let f = Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone() }
+    if is_pods(kind) { f.layout.columns = pod_columns() }
+    f
+}
+
+pub fn Feed.columns(f: Feed) -> Vec<Column> { f.layout.columns.clone() }
+
+/// Rows that come from somewhere other than the cluster, shown like any others.
+pub fn Feed.fixed(plural: str, move columns: Vec<Column>, move rows: Vec<Row>) -> Feed {
+    let f = Feed { kind: Kind { plural: plural.clone(), namespaced: false }, namespace_name: "", selector: "", state: .Live, revision: 1 }
+    f.layout.columns = move columns
+    f.rows = move rows
+    f
+}
+
+/// Whether this feed already answers that question.
+pub fn Feed.shows(f: Feed, kind: Kind, namespace_name: str, selector: str) -> bool {
+    f.kind.plural == kind.plural && f.kind.group == kind.group && f.namespace_name == namespace_name && f.selector == selector
+}
+
+priv fn request(f: Feed, params: str, suffix: str, gzip: bool) -> ekg.net.Request {
+    let more = if f.selector.is_empty() { "" } else { "&${f.selector}" }
+    let accept = if is_pods(f.kind) { PROTO } else { TABLE }
+    ekg.net.Request { path: "${f.kind.path(f.namespace_name)}?$params$more", accept: "$accept$suffix", gzip }
+}
+
+priv fn start(mut f: Feed, mut l: Link) {
     f.state = .Loading
-    f.page = Body { stream: l.send(ekg.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO }) }
-    f.full = Body { stream: l.send(ekg.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true }) }
-    f.watch = Body {}
+    f.page = Fetch.start(mut l, request(f, "limit=$FIRST_PAGE", "", false))
+    f.full = Fetch.start(mut l, request(f, "resourceVersion=0", "", true))
+    f.watch = Fetch {}
+}
+
+priv fn open_watch(mut f: Feed, mut l: Link) {
+    let suffix = if is_pods(f.kind) { ";stream=watch" } else { "" }
+    f.watch = Fetch.start(mut l, request(f, "watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}", suffix, false))
 }
 
 /// Asks for what is missing after a new connection: everything the first time, and afterwards
 /// only the changes since the last one we saw, so the rows never leave the screen.
 pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
-    if f.generation == l.generation { return }
+    if f.generation == l.generation || f.kind.verbs.is_empty() { return }
     f.generation = l.generation
-    f.page = Body {}
-    f.full = Body {}
-    f.watch = Body {}
-    if f.version.is_empty() { f.start(mut l) } else { open_watch(mut f, mut l) }
+    f.page = Fetch {}
+    f.full = Fetch {}
+    if f.version.is_empty() { start(mut f, mut l) } else { open_watch(mut f, mut l) }
 }
 
 priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
@@ -76,7 +116,14 @@ priv fn unwrap_object(src: [u8]) -> [u8] from { src } {
     wire.first(src[4..src.len()], 2)
 }
 
+/// Puts every listed object in, answering the list's version.
 priv fn take_list(mut f: Feed, body: [u8]) -> str {
+    f.revision += 1
+    if !is_pods(f.kind) {
+        let t = read_table(body, mut f.layout) catch { _ => { f.problem = "the server's answer made no sense"; return "" } }
+        for r in t.rows { put(mut f, r.clone()) }
+        return t.version.clone()
+    }
     let list = unwrap_object(body)
     let version = ""
     let at: u64 = 0
@@ -84,8 +131,14 @@ priv fn take_list(mut f: Feed, body: [u8]) -> str {
         if field.num == 1 { version = wire.text(wire.first(field.bytes, 2)) }
         if field.num == 2 { put(mut f, pod_row(field.bytes)) }
     }
-    f.revision += 1
     version
+}
+
+priv fn apply(mut f: Feed, kind: str, version: str, move r: Row) {
+    if !version.is_empty() { f.version = version.clone() }
+    if kind == "DELETED" { drop_row(mut f, row_key(r)) }
+    else if kind == "ADDED" || kind == "MODIFIED" { put(mut f, move r) }
+    f.revision += 1
 }
 
 /// Applies the whole frames in the watch buffer. Answers false when the server ended the watch
@@ -94,101 +147,80 @@ priv fn take_events(mut f: Feed) -> bool {
     let buf = std.mem.take(mut f.watch.raw)
     let at: u64 = 0
     let good = true
-    while at + 4 <= buf.len() {
-        let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
-        if at + 4 + len > buf.len() { break }
-        let frame: [u8] = buf[at + 4..at + 4 + len]
-        at += 4 + len
-        let kind = wire.text(wire.first(frame, 1))
-        let object = unwrap_object(wire.first(wire.first(frame, 2), 1))
-        if kind == "ERROR" { good = false; break }
-        let meta = read_meta(wire.first(object, 1))
-        if !meta.version.is_empty() { f.version = meta.version.clone() }
-        if kind == "DELETED" { drop_row(mut f, "${meta.namespace_name}/${meta.name}") }
-        else if kind == "ADDED" || kind == "MODIFIED" { put(mut f, pod_row(object)) }
-        f.revision += 1
+    if is_pods(f.kind) {
+        while at + 4 <= buf.len() {
+            let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
+            if at + 4 + len > buf.len() { break }
+            let frame: [u8] = buf[at + 4..at + 4 + len]
+            at += 4 + len
+            let kind = wire.text(wire.first(frame, 1))
+            if kind == "ERROR" { good = false; break }
+            let object = unwrap_object(wire.first(wire.first(frame, 2), 1))
+            let version = read_meta(wire.first(object, 1)).version
+            apply(mut f, kind, version, pod_row(object))
+        }
+    } else {
+        // One JSON document per line.
+        for end in 0..buf.len() {
+            if buf[end] != '\n' { continue }
+            let line: [u8] = buf[at..end]
+            at = end + 1
+            let (kind, t) = read_table_event(line, mut f.layout) catch { _ => continue }
+            if kind == "ERROR" { good = false; break }
+            if t.rows.is_empty() { if !t.version.is_empty() { f.version = t.version.clone() } }
+            for r in t.rows { apply(mut f, kind, r.version, r.clone()) }
+        }
     }
     buf.consume(at)
     f.watch.raw = move buf
     good
 }
 
-priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
-    let d = std.compress.gzip.Decoder.new()
-    let out: Vec<u8> = []
-    try {
-        let _ = d.push_bounded(raw, INFLATE_STEP, mut out)?
-        while !d.is_finished() {
-            let (_, made) = d.push_bounded([], INFLATE_STEP, mut out)?
-            if made == 0 { break }
-        }
-        .Some(out)
-    } catch { _ => .None }
-}
-
-priv fn open_watch(mut f: Feed, mut l: Link) {
-    let path = "${f.path}?watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}"
-    f.watch = Body { stream: l.send(ekg.net.Request { path, accept: "$PROTO;stream=watch" }) }
+priv fn refused(mut f: Feed, status: u16, what: str) {
+    f.state = .Stale
+    f.problem = if status == 403 { "not allowed to $what ${f.kind.plural}" } else { "cannot $what ${f.kind.plural}: the server answered $status" }
+    f.revision += 1
 }
 
 /// Takes an event if it belongs to this feed.
 pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
-    match e {
-        .Head { stream, status, gzip } => {
-            if stream == f.page.stream { f.page.status = status; f.page.gzip = gzip }
-            else if stream == f.full.stream { f.full.status = status; f.full.gzip = gzip }
-            else if stream == f.watch.stream { f.watch.status = status }
-            else { return false }
-        }
-        .Data { stream, bytes } => {
-            if stream == f.page.stream { f.page.raw.append_copy(bytes) }
-            else if stream == f.full.stream { f.full.raw.append_copy(bytes) }
-            else if stream == f.watch.stream {
-                f.watch.raw.append_copy(bytes)
-                if f.watch.status == 200 && !take_events(mut f) { f.start(mut l) }
-            }
-            else { return false }
-        }
-        .End { stream } | .Reset { stream } => {
-            if stream == f.page.stream {
-                let page = std.mem.replace(mut f.page, Body {})
-                // The full list may win the race; its rows are newer than the page's.
-                if page.status == 200 && f.full.stream != 0 { let _ = take_list(mut f, page.raw) }
-            } else if stream == f.full.stream {
-                let full = std.mem.replace(mut f.full, Body {})
-                if full.status != 200 {
-                    f.state = .Stale
-                    f.problem = if full.status == 403 { "not allowed to list this" } else { "the server answered ${full.status}" }
-                    f.revision += 1
-                    return true
-                }
-                f.rows.clear()
-                f.index.clear()
-                let body = if full.gzip { inflate(full.raw) ?? [] } else { move full.raw }
-                f.version = take_list(mut f, body)
-                f.state = .Live
-                f.problem = ""
-                open_watch(mut f, mut l)
-            } else if stream == f.watch.stream {
-                // Servers close watches every few minutes; carry on from the last version seen.
-                if f.watch.status == 200 { open_watch(mut f, mut l) }
-                else if f.watch.status == 410 { f.start(mut l) }
-                else {
-                    f.state = .Stale
-                    f.problem = "the server refused to watch this (${f.watch.status})"
-                    f.revision += 1
-                }
-            } else { return false }
-        }
+    if f.watch.on_event(e) {
+        if f.watch.status == 200 && !take_events(mut f) { l.cancel(f.watch.stream); start(mut f, mut l); return true }
+        if !f.watch.ended { return true }
+        // Servers close watches every few minutes; carry on from the last version seen.
+        if f.watch.status == 200 { open_watch(mut f, mut l) }
+        else if f.watch.status == 410 { start(mut f, mut l) }
+        else { refused(mut f, f.watch.status, "watch"); f.watch = Fetch {} }
+        return true
     }
+    if f.page.on_event(e) {
+        if !f.page.ended { return true }
+        // The full list may win the race; its rows are newer than the page's.
+        if f.page.is_ok() && f.full.stream != 0 { let body = f.page.take_body(); let _ = take_list(mut f, body) }
+        f.page = Fetch {}
+        return true
+    }
+    if !f.full.on_event(e) { return false }
+    if !f.full.ended { return true }
+    if f.full.is_ok() {
+        let body = f.full.take_body()
+        f.rows.clear()
+        f.index.clear()
+        f.problem = ""
+        f.version = take_list(mut f, body)
+        // Watching without a version would replay every object and hide that the list was bad.
+        f.state = if f.version.is_empty() { .Stale } else { .Live }
+        if f.state is .Live && f.kind.can("watch") { open_watch(mut f, mut l) }
+    } else { refused(mut f, f.full.status, "list") }
+    f.full = Fetch {}
     true
 }
 
 /// Stops the feed's requests; the rows stay.
 pub fn Feed.stop(mut f: Feed, mut l: Link) {
     for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
-    f.page = Body {}
-    f.full = Body {}
-    f.watch = Body {}
+    f.page = Fetch {}
+    f.full = Fetch {}
+    f.watch = Fetch {}
     f.state = .Stale
 }

@@ -132,6 +132,12 @@ pub fn Config.find(c: Config, name: str) -> Option<u64> {
     .None
 }
 
+/// Where a context starts out; empty, for every namespace, when it does not say.
+pub fn Config.namespace_of(c: Config, name: str) -> str {
+    let .Some(i) = c.find(name) else { return "" }
+    c.contexts[i].namespace_name.clone()
+}
+
 /// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
 /// wins, as in kubectl.
 pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {

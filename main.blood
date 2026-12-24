@@ -1,26 +1,14 @@
 namespace ekg
 
-priv const TICK_MS: i32 = 1000
-
-priv fn pod_columns() -> Vec<view.Column> {
-    [
-        view.Column { title: "NAMESPACE" }, view.Column { title: "NAME" }, view.Column { title: "READY", right: true }
-        view.Column { title: "STATUS" }, view.Column { title: "RESTARTS", right: true, optional: true }, view.Column { title: "IP", optional: true }
-        view.Column { title: "NODE", optional: true }, view.Column { title: "AGE", right: true }
-    ]
-}
-
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
-priv fn run(mut host: terminal.Host, mut link: kube.Link, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) needs {
+priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) needs {
     std.sys.Clock, std.sys.Env, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
 } {
-    let feed = kube.Feed.new("/api/v1/pods")
-    let table = view.Table.new("pods", pod_columns())
+    let app = view.App.new(config, config.namespace_of(link.context))
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
     let keys: [u8; 4096] = [0; 4096]
-    let seen: u64 = 0
     let trouble = ""
     let paints: u64 = 0
     let dirty = true
@@ -28,13 +16,14 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, asks: std.sync.Channel
     loop {
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
-            let problem = if link.problem.is_empty() { feed.problem.clone() } else { "${link.problem}, trying again" }
-            table.paint(mut screen.grid, feed.rows, view.Frame { context: link.context.clone(), state: feed.state, problem, now })
+            let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
+            app.paint(mut screen.grid, link.context, trouble, now)
             paints += 1
             let bytes = screen.present(paints)
             if !host.show(mut screen, bytes) { return }
             dirty = false
         }
+        app.tend(mut link)
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
         if link.waits_on() is .Some(socket) {
@@ -54,9 +43,15 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, asks: std.sync.Channel
                 let e = screen.read_event_at(input, host.now())
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
-                match table.on_event(feed.rows, e) {
+                match app.on_event(e) {
                     .Quit => return
                     .Repaint => dirty = true
+                    .Context { name } => {
+                        link.switch_to(name)
+                        app.entered_context(config.namespace_of(name))
+                        events.clear()
+                        dirty = true
+                    }
                     .Nothing => {}
                 }
             }
@@ -64,15 +59,9 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, asks: std.sync.Channel
         }
         if ready == 0 && !more && wait >= 1000 { dirty = true }
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
-        feed.keep_up(mut link)
-        for e in events { let _ = feed.on_event(mut link, e) }
+        if app.on_network(mut link, events) { dirty = true }
         events.clear()
         if link.problem != trouble { trouble = link.problem.clone(); dirty = true }
-        if feed.revision != seen {
-            seen = feed.revision
-            table.arrange(feed.rows)
-            dirty = true
-        }
     }
 }
 
@@ -91,7 +80,7 @@ pub fn main() -> u8 {
         let link = kube.Link.new(config, config.current)
         scope {
             let helper: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
-            run(mut host, mut link, asks, answers)
+            run(mut host, mut link, config, asks, answers)
             let _ = terminal.Host.close(move host)
             kube.Link.close(move link)
             // A credential plugin may still be running; leaving must not wait for it.

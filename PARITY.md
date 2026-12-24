@@ -10,7 +10,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Reconnect after a dropped connection, with backoff, keeping rows on screen
 - [x] Renew plugin credentials before they expire, without freezing the screen
 - [ ] Sign-in: client certificate, token, token file, credential plugin
-- [ ] Every resource type the server offers, custom resources included
+- [x] Every resource type the server offers, custom resources included
 - [ ] Contexts: list, switch, rename, delete
 - [ ] Namespaces: list, use, all, 0-9 favourites, warp (`w`)
 - [ ] Flags: -A -n -c --context --cluster --user --kubeconfig --readonly --write --headless --crumbsless

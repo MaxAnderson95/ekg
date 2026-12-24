@@ -1,0 +1,77 @@
+/// One answer being put together from the connection's events.
+namespace ekg.kube
+
+priv const INFLATE_STEP: u64 = 1_048_576
+
+pub struct Fetch {
+    pub stream: u32 = 0
+    pub status: u16 = 0
+    /// Nothing more will come.
+    pub ended: bool = false
+    priv broken: bool = false
+    priv gzip: bool = false
+    pub raw: Vec<u8> = []
+}
+
+pub fn Fetch.start(mut l: Link, r: ekg.net.Request) -> Fetch { Fetch { stream: l.send(r) } }
+
+pub fn Fetch.is_ok(f: Fetch) -> bool { f.ended && !f.broken && f.status >= 200 && f.status < 300 }
+
+/// Takes an event if it belongs to this answer.
+pub fn Fetch.on_event(mut f: Fetch, e: ekg.net.Event) -> bool {
+    if f.stream == 0 { return false }
+    match e {
+        .Head { stream, status, gzip } => {
+            if stream != f.stream { return false }
+            f.status = status
+            f.gzip = gzip
+        }
+        .Data { stream, bytes } => {
+            if stream != f.stream { return false }
+            f.raw.append_copy(bytes)
+        }
+        .End { stream } => {
+            if stream != f.stream { return false }
+            f.ended = true
+        }
+        .Reset { stream } => {
+            if stream != f.stream { return false }
+            f.ended = true
+            f.broken = true
+        }
+    }
+    true
+}
+
+/// The whole body, unpacked. Leaves the fetch empty.
+pub fn Fetch.take_body(mut f: Fetch) -> Vec<u8> {
+    let raw = std.mem.take(mut f.raw)
+    if f.gzip { inflate(raw) ?? [] } else { move raw }
+}
+
+/// `None` when the data is damaged or stops early.
+priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
+    let d = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    try {
+        while !d.is_finished() {
+            let (took, made) = d.push_bounded(raw[at..raw.len()], INFLATE_STEP, mut out)?
+            at += took
+            if took == 0 && made == 0 { break }
+        }
+        let _ = d.finish(mut out)?
+        .Some(out)
+    } catch { _ => .None }
+}
+
+test "unpacks a body whose last block the decoder leaves for a second call" {
+    let plain: Vec<u8> = []
+    for i in 0..131_398 { plain.push((i * 7 % 251).to_u8()) }
+    let packed: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(plain, 1, mut packed)
+    let whole = inflate(packed)
+    assert whole is .Some(got) && got.len() == plain.len()
+    packed.truncate(packed.len() - 20)
+    assert inflate(packed) is .None
+}

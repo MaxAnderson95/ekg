@@ -10,6 +10,7 @@ pub struct Row {
     pub namespace_name: str = ""
     pub name: str = ""
     pub uid: str = ""
+    pub version: str = ""
     pub created: i64 = 0
     pub cells: Vec<str> = []
     pub health: Health = .Good
@@ -70,6 +71,14 @@ priv fn count_container(mut c: Containers, src: [u8]) {
     // kubectl walks containers backwards, so the first one with a reason is the one shown.
     if c.reason.is_empty() { c.reason = why.clone() }
     if ready && why.is_empty() { c.running = true }
+}
+
+pub fn pod_columns() -> Vec<Column> {
+    [
+        Column { title: "READY", right: true }, Column { title: "STATUS", tone: true }
+        Column { title: "RESTARTS", right: true, optional: true }, Column { title: "IP", optional: true }
+        Column { title: "NODE", optional: true }
+    ]
 }
 
 pub fn pod_row(src: [u8]) -> Row {
