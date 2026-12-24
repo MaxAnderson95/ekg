@@ -10,6 +10,8 @@ priv struct Page {
     kind: ekg.kube.Kind
     namespace_name: str
     selector: str
+    /// The selector without the labels in the filter.
+    base: str = ""
     /// The feed revision the table was last arranged for; 0 before the first.
     seen: u64 = 0
     /// When this is not empty the page reads `text` and has no table: the object's path.
@@ -69,18 +71,19 @@ priv fn find_feed(a: App, p: Page) -> Option<u64> {
 }
 
 /// Shows a kind, on top of what is there.
-priv fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: str, filter: str) {
+pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: str, filter: str) {
     let place = if kind.namespaced { namespace_name.clone() } else { "" }
     let title = if !kind.namespaced { kind.plural.clone() } else if place.is_empty() { "${kind.plural} in all namespaces" } else { "${kind.plural} in $place" }
     let table = Table.new(title)
     table.show_namespace = kind.namespaced && place.is_empty()
     table.filter = filter.clone()
-    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), fetch: ekg.kube.Fetch.none() })
+    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), base: selector.clone(), fetch: ekg.kube.Fetch.none() })
     a.use_feed()
+    narrow(mut a)
 }
 
 /// Makes the top page's feed exist and marks it as the latest used.
-priv fn App.use_feed(mut a: App) {
+pub fn App.use_feed(mut a: App) {
     let top = a.pages.len() - 1
     if !a.pages[top].object.is_empty() { return }
     if find_feed(a, a.pages[top]) is .Some(i) {
@@ -109,6 +112,7 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link) {
     }
     for i in 0..a.feeds.len() { a.feeds[i].keep_up(mut l) }
     let top = a.pages.len() - 1
+    if a.pages[top].object.is_empty() && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].measure(mut l, std.perf.now_ns()) }
     if a.pages[top].object.is_empty() || a.pages[top].generation == l.generation { return }
     a.pages[top].generation = l.generation
     a.pages[top].fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: a.pages[top].object.clone(), accept: "application/yaml", gzip: true })
@@ -171,7 +175,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
 }
 
 /// Brings the top table up to date with its feed.
-priv fn App.refresh(mut a: App) -> bool {
+pub fn App.refresh(mut a: App) -> bool {
     let top = a.pages.len() - 1
     if !a.pages[top].object.is_empty() { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
@@ -259,13 +263,13 @@ priv fn App.enter(mut a: App) -> Wish {
     match kind.plural {
         "contexts" => return .Context { name }
         "namespaces" => { a.namespace_name = name.clone(); let pods = a.catalog.find("pods") ?? kind; a.open(pods, name, "", "") }
-        "nodes" => { let pods = a.catalog.find("pods") ?? kind; a.open(pods, "", "fieldSelector=spec.nodeName%3D$name", "") }
+        "nodes" => { let pods = a.catalog.find("pods") ?? kind; a.open(pods, "", ekg.kube.by_field("spec.nodeName", name), "") }
         "customresourcedefinitions" => {
             let .Some(inside) = a.catalog.find(name) else { a.note = "the server does not serve $name"; return .Repaint }
             let place = a.namespace_name.clone()
             a.open(inside, place, "", "")
         }
-        _ => return .Nothing
+        _ => return open_inside(mut a)
     }
     .Repaint
 }
@@ -295,6 +299,9 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         }
         if !reading && !a.pages[top].table.typing && !ctrl {
             if code == 'y' { return a.open_yaml() }
+            if code == 'o' { return open_node(mut a) }
+            if code == 'z' { return open_replica_sets(mut a) }
+            if code == 'J' { return open_owner(mut a) }
             if code == '0' { a.go_to_namespace("all"); return .Repaint }
             if code >= '1' && code <= '9' {
                 let n = (code - '1').to_u64()
@@ -311,7 +318,9 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     }
     if !a.pages[top].object.is_empty() { return match a.pages[top].text.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
-    match a.pages[top].table.on_event(a.feeds[i].rows, e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
+    let act = a.pages[top].table.on_event(a.feeds[i].rows, e)
+    narrow(mut a)
+    match act { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
 }
 
 /// Whether a key press is the `Shift-A`, `Ctrl-B` or `c` a K9s file asks for.

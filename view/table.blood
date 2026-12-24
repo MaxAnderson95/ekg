@@ -2,6 +2,9 @@
 /// Pure state and drawing, so tests drive it without a terminal.
 namespace ekg.view
 
+/// Which of the feed's rows belong on a page, for what no selector on the server can say.
+pub enum Within { Every, OwnedBy { uid: str }, Using { claim: str } }
+
 pub struct Table {
     pub title: str
     /// Between the name and the age.
@@ -14,6 +17,18 @@ pub struct Table {
     priv falling: bool = false
     pub filter: str = ""
     pub typing: bool = false
+    pub within: Within = .Every
+    /// Only rows that need a look.
+    priv troubled: bool = false
+    priv sieve: Sieve = Sieve {}
+    /// How many rows belong here, before the filter.
+    priv total: u64 = 0
+    /// Columns after the name scrolled out to the left, in the wide view.
+    priv skip: u64 = 0
+    /// The wide view did not fit.
+    priv cut_off: bool = false
+    /// When the table was last painted.
+    priv now: i64 = 0
     /// Row numbers in display order.
     priv order: Vec<u64> = []
     priv cursor: u64 = 0
@@ -44,38 +59,6 @@ priv fn palette(c: ekg.settings.Colors) -> Palette {
 
 pub fn Table.new(title: str) -> Table { Table { title: title.clone() } }
 
-priv fn matches(r: ekg.kube.Row, words: Vec<str>) -> bool {
-    for w in words {
-        if r.name.contains(w) || r.namespace_name.contains(w) { continue }
-        let hit = for c in r.cells { if std.text.ascii_lower_str(c).contains(w) { break true } } else { false }
-        if !hit { return false }
-    }
-    true
-}
-
-priv fn compare(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-
-priv fn flip(o: Ordering) -> Ordering { match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
-
-/// The number a cell starts with, so `2/10` sorts before `10/10`.
-priv fn leading(s: str) -> i64 {
-    let n: i64 = 0
-    let any = false
-    let raw: [u8] = s
-    for b in raw {
-        if b < '0' || b > '9' || n > 1_000_000_000_000 { break }
-        n = n * 10 + (b - '0').to_i64()
-        any = true
-    }
-    if any { n } else { 0 - 1 }
-}
-
-priv fn compare_cells(a: str, b: str) -> Ordering {
-    let x = leading(a)
-    let y = leading(b)
-    if x >= 0 && y >= 0 && x != y { compare(x, y) } else { std.text.cmp(a, b) }
-}
-
 /// Moves the sort to the next or previous shown column, or back to the default order at the ends.
 priv fn sort_step(mut t: Table, right: bool) {
     let count = t.columns.len() + 3
@@ -83,18 +66,45 @@ priv fn sort_step(mut t: Table, right: bool) {
         t.sort_by = if right { (t.sort_by + 1) % (count + 1) } else { (t.sort_by + count) % (count + 1) }
         if t.sort_by == 0 || t.is_shown(t.sort_by - 1) { break }
     }
-    t.falling = false
+    t.falling = t.sort_by > 0 && starts_high(t.sense(t.sort_by - 1))
 }
 
 /// Whether column `k` counts at all: 0 namespace, 1 name, then `columns`, then age.
 priv fn Table.is_shown(t: Table, k: u64) -> bool {
     if k == 0 { return t.show_namespace }
-    if k == 1 || k == t.columns.len() + 2 { return true }
-    t.wide || !t.columns[k - 2].wide
+    if k == 1 { return t.wide || t.elastic() == 1 }
+    if k == t.columns.len() + 2 { return true }
+    !t.columns[k - 2].hidden && (t.wide || !t.columns[k - 2].wide)
+}
+
+/// The column that takes the width the others leave.
+priv fn Table.elastic(t: Table) -> u64 {
+    for k in 0..t.columns.len() { if t.columns[k].flex { return k + 2 } }
+    1
+}
+
+priv fn Table.sense(t: Table, k: u64) -> ekg.kube.Sense {
+    if k < 2 { .Text } else if k == t.columns.len() + 2 { .Moment } else { t.columns[k - 2].sense }
+}
+
+/// The sort in force, as `sort_by` and `falling`: the user's, or else the one the kind opens with.
+priv fn Table.sorting(t: Table) -> (u64, bool) {
+    if t.sort_by != 0 { return (t.sort_by, t.falling) }
+    for k in 0..t.columns.len() { if t.columns[k].leads { return (k + 3, false) } }
+    (0, false)
+}
+
+/// The shown column a capital letter sorts by, as `sort_by` counts them; 0 for none.
+priv fn Table.column_of_key(t: Table, code: u32) -> u64 {
+    if code == 0 { return 0 }
+    for k in 0..t.columns.len() { if t.columns[k].key == code && !t.columns[k].hidden { return k + 3 } }
+    0
 }
 
 priv fn sort_on(mut t: Table, column: u64) {
-    if t.sort_by == column { t.falling = !t.falling } else { t.sort_by = column; t.falling = false }
+    let (by, falling) = t.sorting()
+    t.falling = if by == column { !falling } else { starts_high(t.sense(column - 1)) }
+    t.sort_by = column
 }
 
 priv fn follow(mut t: Table) {
@@ -106,35 +116,63 @@ priv fn follow(mut t: Table) {
     if n <= t.page { t.scroll = 0 } else if t.scroll > n - t.page { t.scroll = n - t.page }
 }
 
+/// Writes what the filter looks at: every cell with a space between, but no ages. Answers where the
+/// name ends, and notes where each cell starts.
+priv fn write_line(mut out: str, mut starts: Vec<u64>, r: ekg.kube.Row) -> u64 {
+    out.clear()
+    starts.clear()
+    starts.push(0)
+    out.push(r.namespace_name)
+    out.push(" ")
+    starts.push(out.len())
+    out.push(r.name)
+    let head = out.len()
+    for c in r.cells {
+        out.push(" ")
+        starts.push(out.len())
+        if !c.starts_with("@") { out.push(c) }
+    }
+    head
+}
+
+priv fn Table.has(t: Table, r: ekg.kube.Row) -> bool {
+    match t.within {
+        .Every => true
+        .OwnedBy { uid } => r.owner.uid == uid
+        .Using { claim } => r.claims.contains(claim)
+    }
+}
+
 /// Works out the order again after rows or the filter changed.
 pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
-    let words: Vec<str> = []
-    for w in std.text.ascii_lower_str(t.filter).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    t.sieve.read(t.filter)
     t.order.clear()
-    for i in 0..rows.len() { if words.is_empty() || matches(rows[i], words) { t.order.push(i) } }
-    let key = t.sort_by
-    let falling = t.falling
-    let age = t.columns.len() + 2
-    t.order.sort_by { a, b =>
-        let x: view ekg.kube.Row = rows[a]
-        let y: view ekg.kube.Row = rows[b]
-        let by: Ordering = if key == 0 { .Equal }
-            else if key == 1 { std.text.cmp(x.namespace_name, y.namespace_name) }
-            else if key == 2 { std.text.cmp(x.name, y.name) }
-            else if key - 1 == age { compare(y.created, x.created) }
-            else if key - 3 < x.cells.len() && key - 3 < y.cells.len() { compare_cells(x.cells[key - 3], y.cells[key - 3]) }
-            else { .Equal }
-        if !(by is .Equal) { if falling { flip(by) } else { by } } else {
-            let place = std.text.cmp(x.namespace_name, y.namespace_name)
-            if place is .Equal { std.text.cmp(x.name, y.name) } else { place }
+    t.total = 0
+    let line = ""
+    let starts: Vec<u64> = []
+    for i in 0..rows.len() {
+        if !t.has(rows[i]) { continue }
+        t.total += 1
+        if t.troubled && (rows[i].health is .Good || rows[i].health is .Done) { continue }
+        if !t.sieve.is_open() {
+            let head = write_line(mut line, mut starts, rows[i])
+            if !t.sieve.keeps(line, head) { continue }
         }
+        t.order.push(i)
     }
+    let (key, falling) = t.sorting()
+    let by: By = if key == 0 { .Place } else if key == 1 { .Namespace } else if key == 2 { .Name } else if key == t.columns.len() + 3 { .Age }
+        else { .Cell { at: key - 3, sense: t.columns[key - 3].sense } }
+    sort_rows(mut t.order, rows, by, falling, t.now)
     if t.held.is_empty() { t.cursor = 0 } else {
         for k in 0..t.order.len() { if rows[t.order[k]].uid == t.held { t.cursor = k; break } }
     }
     follow(mut t)
     if !t.held.is_empty() { hold(mut t, rows) }
 }
+
+/// The labels the filter asks for, which the server applies.
+pub fn Table.labels(mut t: Table) -> str { t.sieve.read(t.filter); t.sieve.labels.clone() }
 
 priv fn hold(mut t: Table, rows: Vec<ekg.kube.Row>) {
     if t.cursor < t.order.len() { t.held = rows[t.order[t.cursor]].uid.clone() }
@@ -182,7 +220,10 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
         t.arrange(rows)
         return .Repaint
     }
-    if ctrl && code == 'w' { t.wide = !t.wide; return .Repaint }
+    if ctrl && code == 'w' { t.wide = !t.wide; t.skip = 0; return .Repaint }
+    if ctrl && code == 'z' { t.troubled = !t.troubled; t.arrange(rows); return .Repaint }
+    if t.wide && code == terminal.KEY_RIGHT && t.cut_off { t.skip += 1; return .Repaint }
+    if t.wide && code == terminal.KEY_LEFT && t.skip > 0 { t.skip -= 1; return .Repaint }
     match code {
         'N' => { sort_on(mut t, 2); t.arrange(rows) }
         'P' => { sort_on(mut t, 1); t.arrange(rows) }
@@ -195,6 +236,7 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
         _ => {
             if code == terminal.KEY_HOME { move_to(mut t, rows, 0) }
             else if code == terminal.KEY_END { move_to(mut t, rows, t.order.len().to_i64()) }
+            else if !ctrl && t.column_of_key(code) != 0 { let by = t.column_of_key(code); sort_on(mut t, by); t.arrange(rows) }
             else { return .Nothing }
         }
     }
@@ -243,6 +285,43 @@ pub struct Frame {
 
 priv const GAP: u64 = 2
 
+/// How full something may get before it is coloured, in percent, as in K9s.
+priv const WARM_AT: f64 = 70.0
+priv const HOT_AT: f64 = 90.0
+
+/// A cell whose text is the time since a moment, or a number of seconds, reads as an age.
+priv fn readable(s: str, sense: ekg.kube.Sense, now: i64) -> str {
+    let since = moment_of(s)
+    if since != 0 { return age_text(now - since) }
+    if sense != ekg.kube.Sense.Duration || s.is_empty() { return s.clone() }
+    let whole = std.num.parse_i64(s) catch { _ => return s.clone() }
+    age_text(whole)
+}
+
+/// Where byte `at` of `whole` ended up in `shown`, which lost its middle.
+priv fn shown_at(whole: str, shown: str, kept: u64, at: u64) -> u64 {
+    if at <= kept { return at }
+    let tail = whole.len() - at
+    if tail + kept < shown.len() { shown.len() - tail } else { kept }
+}
+
+/// Lights up the parts of a painted cell that the filter matched; `x` is where its text starts.
+priv fn paint_matches(mut g: terminal.Grid, x: u64, y: u64, whole: str, shown: str, spans: Vec<(u64, u64)>, start: u64, style: terminal.Style) {
+    let a: [u8] = whole
+    let b: [u8] = shown
+    let kept: u64 = 0
+    while kept < a.len() && kept < b.len() && a[kept] == b[kept] { kept += 1 }
+    for (from, to) in spans {
+        if to <= start || from >= start + a.len() { continue }
+        let lo = shown_at(whole, shown, kept, if from > start { from - start } else { 0 })
+        let hi = shown_at(whole, shown, kept, if to - start < a.len() { to - start } else { a.len() })
+        if lo >= hi { continue }
+        let before: view str = shown[0..lo]
+        let part: view str = shown[lo..hi]
+        let _ = terminal.put_str(mut g, x + before.str_width(), y, part, style)
+    }
+}
+
 priv fn cell_text(r: ekg.kube.Row, k: u64, columns: u64, now: i64) -> str {
     if k == 0 { return r.namespace_name.clone() }
     if k == 1 { return r.name.clone() }
@@ -272,6 +351,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     terminal.hide_cursor(mut g)
     if g.rows < 5 || g.cols < 20 { return }
     t.page = g.rows - 3
+    t.now = f.now
     follow(mut t)
     let muted = terminal.style_fg(p.muted)
     let end = t.scroll + t.page
@@ -282,14 +362,15 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     let titles: Vec<str> = ["NAMESPACE", "NAME"]
     for c in t.columns { titles.push(c.title.clone()) }
     titles.push("AGE")
-    if t.sort_by > 0 { titles[t.sort_by - 1].push(if t.falling { "↓" } else { "↑" }) }
+    let (sorted, falling) = t.sorting()
+    if sorted > 0 { titles[sorted - 1].push(if falling { "↓" } else { "↑" }) }
     let cells: Vec<Vec<str>> = []
     let widths: Vec<u64> = []
     for title in titles { widths.push(title.str_width()) }
     for i in t.scroll..end {
         let line: Vec<str> = []
         for k in 0..count {
-            let s = cell_text(rows[t.order[i]], k, count, f.now)
+            let s = readable(cell_text(rows[t.order[i]], k, count, f.now), t.sense(k), f.now)
             let w = s.str_width()
             if w > widths[k] { widths[k] = w }
             line.push(move s)
@@ -297,29 +378,41 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         cells.push(move line)
     }
     let total: u64 = 1
-    for k in 0..count { if t.is_shown(k) { total += widths[k] + GAP } else { widths[k] = 0 } }
-    for k in 0..t.columns.len() {
-        let i = count - 2 - k
-        if total > g.cols && widths[i] > 0 && t.columns[i - 2].optional { total -= widths[i] + GAP; widths[i] = 0 }
+    let behind = t.skip
+    for k in 0..count {
+        let away = k > 1 && k < count - 1 && behind > 0 && t.is_shown(k)
+        if away { behind -= 1 }
+        if t.is_shown(k) && !away { total += widths[k] + GAP } else { widths[k] = 0 }
     }
-    // The name takes what is spare, and gives what is missing.
-    if total < g.cols { widths[1] += g.cols - total } else {
+    // The wide view keeps everything and scrolls; the other gives up what matters least.
+    for spare in [true, false] {
+        for k in 0..t.columns.len() {
+            let i = count - 2 - k
+            if !t.wide && total > g.cols && widths[i] > 0 && t.columns[i - 2].optional && t.columns[i - 2].spare == spare { total -= widths[i] + GAP; widths[i] = 0 }
+        }
+    }
+    // One column takes what is spare, and gives what is missing.
+    let elastic = t.elastic()
+    t.cut_off = t.wide && total > g.cols
+    if total < g.cols { widths[elastic] += g.cols - total } else if !t.wide {
         let over = total - g.cols
-        widths[1] = if widths[1] > over + 8 { widths[1] - over } else { 8 }
+        widths[elastic] = if widths[elastic] > over + 8 { widths[elastic] - over } else { 8 }
     }
 
-    let tally = if t.filter.is_empty() { "${rows.len()}" } else { "${t.order.len()} of ${rows.len()}" }
+    let tally = if t.filter.is_empty() && !t.troubled { "${t.total}" } else { "${t.order.len()} of ${t.total}${if t.troubled { " with problems" } else { "" }}" }
     paint_header(mut g, p, t.title, tally, f)
 
     let col: u64 = 1
     for k in 0..count {
-        if widths[k] == 0 { continue }
+        if widths[k] == 0 || col >= g.cols { continue }
         let title: view str = titles[k]
         let shift: u64 = if t.is_right(k) { widths[k] - title.str_width() } else { 0 }
-        let _ = terminal.put_str_clipped(mut g, col + shift, 1, widths[k], title, muted)
+        let _ = terminal.put_str_clipped(mut g, col + shift, 1, widths[k], title, if k + 1 == sorted { terminal.style_fg(p.accent) } else { muted })
         col += widths[k] + GAP
     }
 
+    let line = ""
+    let starts: Vec<u64> = []
     for i in 0..cells.len() {
         let y = i + 2
         let r: view ekg.kube.Row = rows[t.order[t.scroll + i]]
@@ -327,20 +420,25 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         let ground = if on { p.select } else { none }
         if on { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
         let tone = match r.health { .Good => p.good, .Busy => p.busy, .Bad => p.bad, .Done => p.muted }
+        let spans: Vec<(u64, u64)> = []
+        if !t.sieve.is_open() { let head = write_line(mut line, mut starts, r); spans = t.sieve.spans(line, head) }
         let at: u64 = 1
         for k in 0..count {
             let w = widths[k]
-            if w == 0 { continue }
-            let s: view str = cells[i][k]
-            let ink = if k == 1 { p.strong } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { p.text }
+            if w == 0 || at >= g.cols { continue }
+            let s = cells[i][k].clone()
+            let ink = if k == 1 { p.strong } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
-            let _ = terminal.put_str_fit(mut g, at + shift, y, w - shift, s, terminal.style_fg_bg(ink, ground), .Middle)
+            let shown = ui.tokens.fit(s, w - shift, .Middle)
+            let _ = terminal.put_str(mut g, at + shift, y, shown, terminal.style_fg_bg(ink, ground))
+            if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], terminal.style_full(p.accent, ground, terminal.ATTR_BOLD)) }
             at += w + GAP
         }
     }
     if t.order.is_empty() && f.state is .Live {
-        let _ = terminal.put_str(mut g, 1, 3, if t.filter.is_empty() { "Nothing here." } else { "No matches. Esc clears the filter." }, muted)
+        let said = if !t.filter.is_empty() { "No matches. Esc clears the filter." } else if t.troubled && t.total > 0 { "No problems. Ctrl-Z shows everything." } else { "Nothing here." }
+        let _ = terminal.put_str(mut g, 1, 3, said, muted)
     }
 
     let foot = g.rows - 1
@@ -348,9 +446,16 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
         next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
         if t.typing { terminal.set_cursor(mut g, next, foot, true) }
+        if !t.sieve.problem.is_empty() && next + 3 < g.cols { let _ = terminal.put_str_clipped(mut g, next + 2, foot, g.cols - next - 3, "not a pattern yet: ${t.sieve.problem}", terminal.style_fg(p.bad)) }
     } else {
         let _ = terminal.put_str_clipped(mut g, 1, foot, g.cols - 1, "/ filter   j k move   g G ends   q quit", muted)
     }
+}
+
+priv fn heat(sense: ekg.kube.Sense, s: str, p: Palette) -> terminal.Color {
+    if sense != ekg.kube.Sense.Percent { return p.text }
+    let n = worth(sense, s, 0) ?? 0.0
+    if n >= HOT_AT { p.bad } else if n >= WARM_AT { p.busy } else { p.text }
 }
 
 test "age reads like kubectl's" {
@@ -372,7 +477,7 @@ test "the cursor stays on its object while rows arrive and leave" {
     t.filter = "RUN a/"
     t.arrange(rows)
     assert t.order.is_empty()
-    t.filter = "run c"
+    t.filter = "c.*run"
     t.arrange(rows)
     assert t.order.len() == 1
 }

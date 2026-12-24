@@ -1,0 +1,100 @@
+/// CPU and memory in use, from metrics.k8s.io. It is the one thing that cannot be watched, so it
+/// is asked for again every so often, and only while somebody looks.
+namespace ekg.kube
+
+priv const EVERY: u64 = 15 * SECOND
+/// How long to leave a server alone that has no metrics.
+priv const RETRY: u64 = 60 * SECOND
+
+/// What a column takes from the metrics.
+@derive(Copy, Eq)
+pub enum Gauge { None, Cpu, CpuOfRequest, CpuOfLimit, Memory, MemoryOfRequest, MemoryOfLimit }
+
+/// Cores and bytes.
+@derive(Copy)
+priv struct Reading { cpu: f64 = 0.0, memory: f64 = 0.0 }
+
+pub struct Meter {
+    /// Empty for kinds nobody measures.
+    priv path: str = ""
+    priv readings: Map<str, Reading> = Map.new()
+    /// The server has metrics; without them their columns are not shown.
+    pub works: bool = false
+    priv fetch: Fetch = Fetch {}
+    priv due: u64 = 0
+    priv generation: u64 = 0
+}
+
+pub fn Meter.new(kind: Kind, namespace_name: str, selector: str) -> Meter {
+    if !kind.group.is_empty() || kind.plural != "pods" && kind.plural != "nodes" { return Meter {} }
+    let metrics = Kind { group: "metrics.k8s.io", version: "v1beta1", plural: kind.plural.clone(), namespaced: kind.namespaced }
+    // Metrics carry the pods' labels, but no other field to select by.
+    let narrow = if selector.starts_with("labelSelector=") { "?$selector" } else { "" }
+    Meter { path: "${metrics.path(namespace_name)}$narrow" }
+}
+
+/// Asks again when it is time to. Call it only for what is on screen.
+pub fn Meter.keep_up(mut m: Meter, mut l: Link, now: u64) {
+    if m.path.is_empty() { return }
+    if m.generation != l.generation { m.generation = l.generation; m.fetch = Fetch {}; m.due = 0 }
+    if m.fetch.stream != 0 || now < m.due { return }
+    m.fetch = Fetch.start(mut l, ekg.net.Request { path: m.path.clone(), accept: "application/vnd.kubernetes.protobuf", gzip: true })
+    if m.fetch.stream != 0 { m.due = now + EVERY }
+}
+
+/// Adds up the `usage` maps in field `num`.
+priv fn add_usage(mut r: Reading, src: [u8], num: u32) {
+    r.cpu += amount(src, num, "cpu")
+    r.memory += amount(src, num, "memory")
+}
+
+priv fn read_usage(body: [u8]) -> Map<str, Reading> {
+    let out: Map<str, Reading> = Map.new()
+    let list = unwrap_object(body)
+    let at: u64 = 0
+    while wire.next(list, mut at) is .Some(item) {
+        if item.num != 2 { continue }
+        let meta = wire.first(item.bytes, 1)
+        let place = wire.text(wire.first(meta, 3))
+        let r = Reading {}
+        if place.is_empty() { add_usage(mut r, item.bytes, 4) } else {
+            let next: u64 = 0
+            while wire.next(item.bytes, mut next) is .Some(container) { if container.num == 4 { add_usage(mut r, container.bytes, 2) } }
+        }
+        out.insert("$place/${wire.text(wire.first(meta, 1))}", r)
+    }
+    out
+}
+
+/// Takes an event if it is ours. `changed` is set when there are new numbers to show.
+pub fn Meter.on_event(mut m: Meter, e: ekg.net.Event, mut changed: bool) -> bool {
+    if !m.fetch.on_event(e) { return false }
+    if !m.fetch.ended { return true }
+    changed = m.works || m.fetch.is_ok()
+    m.works = m.fetch.is_ok()
+    if m.works { m.readings = read_usage(m.fetch.take_body()) } else { m.readings.clear(); m.due += RETRY - EVERY }
+    m.fetch = Fetch {}
+    true
+}
+
+/// Stops asking; what was read stays.
+pub fn Meter.stop(mut m: Meter, mut l: Link) { l.cancel(m.fetch.stream); m.fetch = Fetch {}; m.due = 0 }
+
+/// Writes the row's usage into its cells. A row nobody measured keeps them empty.
+pub fn Meter.fill(m: Meter, columns: Vec<Column>, mut r: Row) {
+    if !m.works { return }
+    let found = m.readings.lookup(row_key(r))
+    for k in 0..columns.len() {
+        if columns[k].gauge == Gauge.None || k >= r.cells.len() { continue }
+        let .Some(u) = found else { r.cells[k] = ""; continue }
+        r.cells[k] = match columns[k].gauge {
+            .Cpu => cpu_text(u.cpu)
+            .CpuOfRequest => cpu_share(u.cpu, r.budget.cpu_request)
+            .CpuOfLimit => cpu_share(u.cpu, r.budget.cpu_limit)
+            .Memory => memory_text(u.memory)
+            .MemoryOfRequest => memory_share(u.memory, r.budget.memory_request)
+            .MemoryOfLimit => memory_share(u.memory, r.budget.memory_limit)
+            .None => ""
+        }
+    }
+}

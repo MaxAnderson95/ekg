@@ -9,16 +9,46 @@ priv const FIRST_PAGE: u64 = 100
 @derive(Copy, Eq, Show)
 pub enum FeedState { Loading, Live, Stale }
 
+/// What a column's cells mean, and so how they compare.
+@derive(Copy, Eq, Show)
+pub enum Sense {
+    Text
+    Number
+    /// `100m`, `5Gi`
+    Quantity
+    /// Coloured as it nears a hundred.
+    Percent
+    /// `2/3`: the emptiest first.
+    Ratio
+    /// Whole seconds, or `4m16s` as the server writes it, or a `moment` that is still going on.
+    Duration
+    /// A `moment`, shown as the time since then.
+    Moment
+}
+
 /// A column between the name and the age.
 pub struct Column {
     pub title: str
     pub right: bool = false
     /// Gives up its place first when the window is narrow.
     pub optional: bool = false
+    /// Goes before the other optional ones.
+    pub spare: bool = false
     /// Shown only in the wide view.
     pub wide: bool = false
     /// Coloured by the row's health.
     pub tone: bool = false
+    pub sense: Sense = .Text
+    /// The capital letter that sorts by it; 0 for none.
+    pub key: u32 = 0
+    /// The list opens sorted by it.
+    pub leads: bool = false
+    /// What a row is about, when its name says little: it gets the spare width, and the name is
+    /// left for the wide view.
+    pub flex: bool = false
+    pub gauge: Gauge = .None
+    /// Nothing to show in it for now.
+    pub hidden: bool = false
 }
 
 pub struct Feed {
@@ -28,6 +58,9 @@ pub struct Feed {
     /// Narrows the list on the server: `labelSelector=...` or `fieldSelector=...`, already escaped.
     pub selector: str
     priv layout: Layout = Layout {}
+    /// None when the server lays the rows out.
+    priv decoder: Option<Decoder> = .None
+    priv meter: Meter = Meter {}
     pub rows: Vec<Row> = []
     priv index: Map<str, u64> = Map.new()
     pub state: FeedState = .Loading
@@ -42,15 +75,26 @@ pub struct Feed {
     priv watch: Fetch = Fetch {}
 }
 
-priv fn is_pods(k: Kind) -> bool { k.group.is_empty() && k.plural == "pods" }
-
 pub fn Feed.new(kind: Kind, namespace_name: str, selector: str) -> Feed {
-    let f = Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone() }
-    if is_pods(kind) { f.layout.columns = pod_columns() }
+    let f = Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), decoder: decoder_of(kind), meter: Meter.new(kind, namespace_name, selector) }
+    if f.decoder is .Some(d) { f.layout.columns = d.columns() }
     f
 }
 
-pub fn Feed.columns(f: Feed) -> Vec<Column> { f.layout.columns.clone() }
+pub fn Feed.columns(f: Feed) -> Vec<Column> {
+    let out = f.layout.columns.clone()
+    for c in mut out { if c.gauge != Gauge.None { c.hidden = !f.meter.works } }
+    out
+}
+
+/// The cell of row `r` under a title; empty when there is no such column.
+pub fn Feed.cell(f: Feed, r: u64, title: str) -> str {
+    for k in 0..f.layout.columns.len() { if f.layout.columns[k].title == title && k < f.rows[r].cells.len() { return f.rows[r].cells[k].clone() } }
+    ""
+}
+
+/// Keeps CPU and memory fresh. Only for the feed on screen: it costs the server a request each time.
+pub fn Feed.measure(mut f: Feed, mut l: Link, now: u64) { f.meter.keep_up(mut l, now) }
 
 /// Rows that come from somewhere other than the cluster, shown like any others.
 pub fn Feed.fixed(plural: str, move columns: Vec<Column>, move rows: Vec<Row>) -> Feed {
@@ -67,7 +111,7 @@ pub fn Feed.shows(f: Feed, kind: Kind, namespace_name: str, selector: str) -> bo
 
 priv fn request(f: Feed, params: str, suffix: str, gzip: bool) -> ekg.net.Request {
     let more = if f.selector.is_empty() { "" } else { "&${f.selector}" }
-    let accept = if is_pods(f.kind) { PROTO } else { TABLE }
+    let accept = if f.decoder is .Some(_) { PROTO } else { TABLE }
     ekg.net.Request { path: "${f.kind.path(f.namespace_name)}?$params$more", accept: "$accept$suffix", gzip }
 }
 
@@ -79,7 +123,7 @@ priv fn start(mut f: Feed, mut l: Link) {
 }
 
 priv fn open_watch(mut f: Feed, mut l: Link) {
-    let suffix = if is_pods(f.kind) { ";stream=watch" } else { "" }
+    let suffix = if f.decoder is .Some(_) { ";stream=watch" } else { "" }
     f.watch = Fetch.start(mut l, request(f, "watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}", suffix, false))
 }
 
@@ -96,6 +140,7 @@ pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
 priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
 
 priv fn put(mut f: Feed, move r: Row) {
+    f.meter.fill(f.layout.columns, mut r)
     let key = row_key(r)
     if f.index.get_cloned(key) is .Some(i) { f.rows[i] = move r } else {
         f.index.insert(move key, f.rows.len())
@@ -119,7 +164,7 @@ priv fn unwrap_object(src: [u8]) -> [u8] from { src } {
 /// Puts every listed object in, answering the list's version.
 priv fn take_list(mut f: Feed, body: [u8]) -> str {
     f.revision += 1
-    if !is_pods(f.kind) {
+    let .Some(decoder) = f.decoder else {
         let t = read_table(body, mut f.layout) catch { _ => { f.problem = "the server's answer made no sense"; return "" } }
         for r in t.rows { put(mut f, r.clone()) }
         return t.version.clone()
@@ -129,7 +174,7 @@ priv fn take_list(mut f: Feed, body: [u8]) -> str {
     let at: u64 = 0
     while wire.next(list, mut at) is .Some(field) {
         if field.num == 1 { version = wire.text(wire.first(field.bytes, 2)) }
-        if field.num == 2 { put(mut f, pod_row(field.bytes)) }
+        if field.num == 2 { put(mut f, decoder.row(field.bytes)) }
     }
     version
 }
@@ -147,7 +192,7 @@ priv fn take_events(mut f: Feed) -> bool {
     let buf = std.mem.take(mut f.watch.raw)
     let at: u64 = 0
     let good = true
-    if is_pods(f.kind) {
+    if f.decoder is .Some(decoder) {
         while at + 4 <= buf.len() {
             let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
             if at + 4 + len > buf.len() { break }
@@ -155,9 +200,9 @@ priv fn take_events(mut f: Feed) -> bool {
             at += 4 + len
             let kind = wire.text(wire.first(frame, 1))
             if kind == "ERROR" { good = false; break }
-            let object = unwrap_object(wire.first(wire.first(frame, 2), 1))
-            let version = read_meta(wire.first(object, 1)).version
-            apply(mut f, kind, version, pod_row(object))
+            let row = decoder.row(unwrap_object(wire.first(wire.first(frame, 2), 1)))
+            let version = row.version.clone()
+            apply(mut f, kind, version, move row)
         }
     } else {
         // One JSON document per line.
@@ -178,12 +223,19 @@ priv fn take_events(mut f: Feed) -> bool {
 
 priv fn refused(mut f: Feed, status: u16, what: str) {
     f.state = .Stale
-    f.problem = if status == 403 { "not allowed to $what ${f.kind.plural}" } else { "cannot $what ${f.kind.plural}: the server answered $status" }
+    f.problem = if status == 403 { "not allowed to $what ${f.kind.plural}" }
+        else if status == 400 && f.selector.contains("labelSelector=") { "the server does not understand that label selector" }
+        else { "cannot $what ${f.kind.plural}: the server answered $status" }
     f.revision += 1
 }
 
 /// Takes an event if it belongs to this feed.
 pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
+    let measured = false
+    if f.meter.on_event(e, mut measured) {
+        if measured { for r in mut f.rows { f.meter.fill(f.layout.columns, mut r) }; f.revision += 1 }
+        return true
+    }
     if f.watch.on_event(e) {
         if f.watch.status == 200 && !take_events(mut f) { l.cancel(f.watch.stream); start(mut f, mut l); return true }
         if !f.watch.ended { return true }
@@ -222,5 +274,6 @@ pub fn Feed.stop(mut f: Feed, mut l: Link) {
     f.page = Fetch {}
     f.full = Fetch {}
     f.watch = Fetch {}
+    f.meter.stop(mut l)
     f.state = .Stale
 }

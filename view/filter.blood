@@ -1,0 +1,128 @@
+/// What someone typed after `/`, and which lines it lets through. As in K9s: a regular expression
+/// that ignores case, `!` to turn it round, `-f` for letters in order, and `-l` (or a bare
+/// `key=value`) for labels, which is the server's work and lets every line through here.
+namespace ekg.view
+
+@derive(Copy, Eq)
+priv enum Way { All, Pattern, Letters }
+
+pub struct Sieve {
+    /// The text this was made from.
+    priv source: str = ""
+    priv way: Way = .All
+    priv inverse: bool = false
+    priv pattern: Option<regex.Matcher> = .None
+    priv letters: str = ""
+    priv guesser: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+    priv scratch: regex.Scratch = regex.Scratch.new()
+    /// Why the text cannot be used. Until it can, the last one that could stays in force.
+    pub problem: str = ""
+    /// A label selector for the server.
+    pub labels: str = ""
+}
+
+/// `key=value` and nothing else, the shape of a label.
+priv fn is_label(s: str) -> bool {
+    let raw: [u8] = s
+    let equals: u64 = 0
+    for b in raw {
+        if b == '=' { equals += 1 }
+        else if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '/' || b == '-' || b == '_' || b == '!') { return false }
+    }
+    equals > 0 && equals <= 2 && raw[0] != '=' && raw[0] != '!'
+}
+
+/// Takes new text. Costs nothing when it is the same as before.
+pub fn Sieve.read(mut s: Sieve, text: str) {
+    if s.source == text { return }
+    s.source = text.clone()
+    s.problem = ""
+    s.labels = ""
+    let body = text.trim()
+    if body.starts_with("-l") && (body.len() == 2 || body.starts_with("-l ")) { s.way = .All; s.labels = body[2..body.len()].trim().clone(); return }
+    if body.starts_with("-f") && (body.len() == 2 || body.starts_with("-f ")) {
+        s.letters = body[2..body.len()].trim().clone()
+        s.way = if s.letters.is_empty() { .All } else { .Letters }
+        s.inverse = false
+        return
+    }
+    if is_label(body) { s.way = .All; s.labels = body.clone(); return }
+    let inverse = body.starts_with("!")
+    let wanted: view str = if inverse { body[1..body.len()] } else { body }
+    if wanted.is_empty() { s.way = .All; return }
+    // Compiled once per change of the text; the prefix makes it ignore case.
+    let made = regex.Matcher.compile("(?i)$wanted", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { why, .. } => { s.problem = why; return } }
+    s.pattern = .Some(move made)
+    s.way = .Pattern
+    s.inverse = inverse
+}
+
+/// Whether every line passes.
+pub fn Sieve.is_open(s: Sieve) -> bool { s.way == Way.All }
+
+/// Whether a line passes. The first `head` bytes are the object's namespace and name, which is all
+/// that `-f` looks at.
+pub fn Sieve.keeps(mut s: Sieve, line: str, head: u64) -> bool {
+    let raw: [u8] = line
+    match s.way {
+        .All => true
+        .Letters => s.guesser.score_only(s.letters, raw[0..head]) is .Some(_)
+        .Pattern => {
+            let .Some(p) = s.pattern else { return true }
+            p.is_match_bytes_at_scratch(raw, 0, mut s.scratch) != s.inverse
+        }
+    }
+}
+
+/// Where a line matched, in bytes, left to right.
+pub fn Sieve.spans(mut s: Sieve, line: str, head: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let raw: [u8] = line
+    if s.way == Way.Letters {
+        let .Some(found) = s.guesser.match_indices(s.letters, raw[0..head]) else { return out }
+        for i in found.positions {
+            let at = i
+            let last = out.len()
+            if last > 0 && out[last - 1].1 == at { out[last - 1].1 = at + 1 } else { out.push((at, at + 1)) }
+        }
+        return out
+    }
+    if s.way != Way.Pattern || s.inverse { return out }
+    let .Some(p) = s.pattern else { return out }
+    let at: u64 = 0
+    while at <= raw.len() {
+        let .Some(hit) = p.find_bytes_at_scratch(raw, at, mut s.scratch) else { break }
+        if hit.hi > hit.lo { out.push((hit.lo, hit.hi)); at = hit.hi } else { at = hit.hi + 1 }
+    }
+    out
+}
+
+test "filters read like K9s's" {
+    let s = Sieve {}
+    let line = "web shop-7d9 1/1 Running"
+    for good in ["", "RUN", "shop.*run", "!crash", "-f wsh", "^web", "-l app=web", "app=web", "tier!=db"] { s.read(good); assert s.keeps(line, 12) && s.problem.is_empty() }
+    for bad in ["crash", "!run", "-f xyz", "-f run", "^shop"] { s.read(bad); assert !s.keeps(line, 12) }
+    s.read("-l app in (a, b)")
+    assert s.labels == "app in (a, b)"
+    s.read("tier!=db")
+    assert s.labels == "tier!=db"
+}
+
+test "a pattern that is not finished leaves the last good one in force" {
+    let s = Sieve {}
+    s.read("shop")
+    s.read("shop(")
+    assert !s.problem.is_empty() && s.keeps("web shop", 8) && !s.keeps("web other", 9)
+    s.read("shop(s)?")
+    assert s.problem.is_empty()
+}
+
+test "says where it matched" {
+    let s = Sieve {}
+    s.read("o+")
+    assert s.spans("a foo Oslo", 5) == [(3, 5), (6, 7), (9, 10)]
+    s.read("!o")
+    assert s.spans("a foo", 5).is_empty()
+    s.read("-f af")
+    assert s.spans("a foo", 5) == [(0, 1), (2, 3)]
+}

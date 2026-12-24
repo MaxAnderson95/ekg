@@ -1,0 +1,214 @@
+/// Rows for the cluster itself: nodes, namespaces, events, storage and custom resource definitions.
+namespace ekg.kube
+
+pub fn node_columns() -> Vec<Column> {
+    [
+        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "ROLES", key: 'R' }, Column { title: "TAINTS", right: true, sense: .Number, optional: true }
+        Column { title: "VERSION", key: 'V' }
+        Column { title: "CPU", right: true, sense: .Quantity, key: 'C', gauge: .Cpu }, Column { title: "CPU/A", right: true, sense: .Quantity }
+        Column { title: "%CPU", right: true, sense: .Percent, key: 'X', gauge: .CpuOfLimit }
+        Column { title: "MEM", right: true, sense: .Quantity, key: 'M', gauge: .Memory }, Column { title: "MEM/A", right: true, sense: .Quantity }
+        Column { title: "%MEM", right: true, sense: .Percent, key: 'Z', gauge: .MemoryOfLimit }
+        Column { title: "PODS/A", right: true, sense: .Number, wide: true }, Column { title: "GPU/A", right: true, sense: .Quantity, wide: true }
+        Column { title: "INTERNAL-IP", wide: true }, Column { title: "EXTERNAL-IP", wide: true }, Column { title: "ARCH", wide: true }
+        Column { title: "OS-IMAGE", wide: true }, Column { title: "KERNEL", wide: true }, Column { title: "RUNTIME", wide: true }, labels_column()
+    ]
+}
+
+/// Roles come from labels: `node-role.kubernetes.io/NAME`, or `kubernetes.io/role=NAME`.
+priv fn node_roles(labels: str) -> str {
+    let out: Vec<str> = []
+    for label in labels.split(",") {
+        let cut = label.find("=") catch { _ => continue }
+        let key: view str = label[0..cut]
+        let role = if key.starts_with("node-role.kubernetes.io/") { key[24..key.len()].clone() } else if key == "kubernetes.io/role" { label[cut + 1..label.len()].clone() } else { "" }
+        if !role.is_empty() && !out.contains(role) { out.push(role) }
+    }
+    out.sort()
+    if out.is_empty() { "<none>" } else { std.text.join(out, ",") }
+}
+
+/// The graphics processors a node offers, whoever makes them.
+priv fn gpus(status: [u8]) -> str {
+    let n: f64 = 0.0
+    let at: u64 = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num != 2 { continue }
+        let name = wire.text(wire.first(f.bytes, 1))
+        if name.contains("gpu") { n += quantity(wire.text(wire.first(wire.first(f.bytes, 2), 1))) ?? 0.0 }
+    }
+    if n == 0.0 { "" } else { "${n.to_i64()}" }
+}
+
+pub fn node_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let words: Vec<str> = []
+    let health: Health = .Good
+    match condition(status, 4, "Ready") {
+        "True" => words.push("Ready")
+        "" => { words.push("Unknown"); health = .Bad }
+        _ => { words.push("NotReady"); health = .Bad }
+    }
+    let cordoned = wire.number(spec, 4) != 0
+    if cordoned { words.push("SchedulingDisabled"); if health is .Good { health = .Busy } }
+    // A node under pressure still says Ready, and evicts pods.
+    for kind in ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"] {
+        if condition(status, 4, kind) == "True" { words.push(kind.clone()); health = .Bad }
+    }
+    let inner: Vec<str> = []
+    let outer: Vec<str> = []
+    let at: u64 = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num != 5 { continue }
+        let address = wire.text(wire.first(f.bytes, 2))
+        match wire.text(wire.first(f.bytes, 1)) { "InternalIP" => inner.push(address), "ExternalIP" => outer.push(address), _ => {} }
+    }
+    let info = wire.first(status, 7)
+    let budget = Budget { cpu_limit: amount(status, 2, "cpu"), memory_limit: amount(status, 2, "memory") }
+    let row = row_of(meta, [
+        std.text.join(words, ","), node_roles(meta.labels), "${wire.count(spec, 5)}", wire.text(wire.first(info, 7))
+        "", cpu_text(budget.cpu_limit), "", "", memory_text(budget.memory_limit), "", amount_text(status, 2, "pods"), gpus(status)
+        std.text.join(inner, ","), std.text.join(outer, ","), wire.text(wire.first(info, 10)), wire.text(wire.first(info, 5))
+        wire.text(wire.first(info, 4)), wire.text(wire.first(info, 6))
+    ], health)
+    row.budget = budget
+    row
+}
+
+pub fn namespace_columns() -> Vec<Column> { [Column { title: "STATUS", tone: true, key: 'S' }, labels_column()] }
+
+pub fn namespace_row(src: [u8]) -> Row {
+    let phase = wire.text(wire.first(wire.first(src, 3), 1))
+    row_of(read_meta(wire.first(src, 1)), [phase.clone()], health_of(phase))
+}
+
+pub fn event_columns() -> Vec<Column> {
+    [
+        Column { title: "LAST SEEN", right: true, sense: .Moment, key: 'L', leads: true }, Column { title: "TYPE", tone: true, key: 'T' }, Column { title: "REASON", key: 'R' }
+        Column { title: "OBJECT", key: 'O' }, Column { title: "COUNT", right: true, sense: .Number, key: 'C' }, Column { title: "MESSAGE", flex: true }
+        Column { title: "SOURCE", wide: true, key: 'S' }, Column { title: "FIRST SEEN", right: true, sense: .Moment, wide: true, key: 'F' }, labels_column()
+    ]
+}
+
+pub fn event_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let about = wire.first(src, 2)
+    let owner = Owner { kind: wire.text(wire.first(about, 1)), api_version: wire.text(wire.first(about, 5)), name: wire.text(wire.first(about, 3)), uid: wire.text(wire.first(about, 4)) }
+    // Newer reporters fill in the event time and the series instead of the older fields.
+    let happened = time_at(src, 10)
+    let from = time_at(src, 6)
+    if from == 0 { from = happened }
+    let last = time_at(src, 7)
+    if last == 0 { last = from }
+    let times = wire.number(src, 8)
+    let series = wire.first(src, 11)
+    if series.len() > 0 { times = wire.number(series, 1); last = time_at(series, 2) }
+    if times == 0 { times = 1 }
+    let source = wire.first(src, 5)
+    let who = wire.text(wire.first(source, 1))
+    if who.is_empty() { who = wire.text(wire.first(src, 14)) }
+    let host = wire.text(wire.first(source, 2))
+    let kind = wire.text(wire.first(src, 9))
+    let row = row_of(meta, [
+        moment(last), kind.clone(), wire.text(wire.first(src, 3)), "${std.text.ascii_lower_str(owner.kind)}/${owner.name}", "$times"
+        wire.text(wire.first(src, 4)).trim(), if host.is_empty() { who } else { "$who, $host" }, moment(from)
+    ], if kind == "Normal" { .Good } else { .Busy })
+    row.owner = owner
+    row
+}
+
+/// `RWO,ROX` for the access modes in field `num`.
+priv fn access_modes(src: [u8], num: u32) -> str {
+    let out: Vec<str> = []
+    for mode in wire.texts(src, num) {
+        let short = match mode { "ReadWriteOnce" => "RWO", "ReadOnlyMany" => "ROX", "ReadWriteMany" => "RWX", "ReadWriteOncePod" => "RWOP", _ => mode.clone() }
+        if !out.contains(short) { out.push(short) }
+    }
+    std.text.join(out, ",")
+}
+
+pub fn volume_columns() -> Vec<Column> {
+    [
+        Column { title: "CAPACITY", right: true, sense: .Quantity, key: 'C' }, Column { title: "ACCESS MODES" }, Column { title: "RECLAIM POLICY", optional: true }
+        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "CLAIM", key: 'V' }, Column { title: "STORAGECLASS", key: 'O', optional: true }
+        Column { title: "REASON", optional: true }, Column { title: "VOLUMEMODE", wide: true }, labels_column()
+    ]
+}
+
+pub fn volume_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let phase = if meta.deleting { "Terminating" } else { wire.text(wire.first(status, 1)) }
+    let claim = wire.first(spec, 4)
+    row_of(meta, [
+        amount_text(spec, 1, "storage"), access_modes(spec, 3), wire.text(wire.first(spec, 5)), phase.clone()
+        if claim.len() == 0 { "" } else { "${wire.text(wire.first(claim, 2))}/${wire.text(wire.first(claim, 3))}" }
+        wire.text(wire.first(spec, 6)), wire.text(wire.first(status, 3)), wire.text(wire.first(spec, 8))
+    ], health_of(phase))
+}
+
+pub fn claim_columns() -> Vec<Column> {
+    [
+        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "VOLUME", key: 'V', optional: true }, Column { title: "CAPACITY", right: true, sense: .Quantity, key: 'C' }
+        Column { title: "REQUEST", right: true, sense: .Quantity }, Column { title: "ACCESS MODES" }, Column { title: "STORAGECLASS", key: 'O' }
+        Column { title: "VOLUMEMODE", wide: true }, labels_column()
+    ]
+}
+
+pub fn claim_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let phase = if meta.deleting { "Terminating" } else { wire.text(wire.first(status, 1)) }
+    row_of(meta, [
+        phase.clone(), wire.text(wire.first(spec, 3)), amount_text(status, 3, "storage"), amount_text(wire.first(spec, 2), 2, "storage"), access_modes(status, 2)
+        wire.text(wire.first(spec, 5)), wire.text(wire.first(spec, 6))
+    ], health_of(phase))
+}
+
+pub fn storage_class_columns() -> Vec<Column> {
+    [
+        Column { title: "DEFAULT", tone: true }, Column { title: "PROVISIONER" }, Column { title: "RECLAIMPOLICY" }, Column { title: "VOLUMEBINDINGMODE" }
+        Column { title: "ALLOWVOLUMEEXPANSION" }, labels_column()
+    ]
+}
+
+pub fn storage_class_row(src: [u8]) -> Row {
+    let meta = wire.first(src, 1)
+    let chosen = map_text(meta, 12).contains("storageclass.kubernetes.io/is-default-class=true")
+    let policy = wire.text(wire.first(src, 4))
+    row_of(read_meta(meta), [
+        if chosen { "yes" } else { "" }, wire.text(wire.first(src, 2)), if policy.is_empty() { "Delete" } else { policy }, wire.text(wire.first(src, 7))
+        if wire.number(src, 6) != 0 { "true" } else { "false" }
+    ], .Good)
+}
+
+pub fn definition_columns() -> Vec<Column> {
+    [
+        Column { title: "GROUP" }, Column { title: "KIND", key: 'K' }, Column { title: "VERSIONS", tone: true }, Column { title: "SCOPE", key: 'S' }
+        Column { title: "ALIASES", optional: true }, labels_column()
+    ]
+}
+
+/// Deprecated versions end in `!`. The API group's messages are not among Kubernetes' published
+/// .proto files here; the numbers are those of `apiextensions/v1/generated.proto`.
+pub fn definition_row(src: [u8]) -> Row {
+    let spec = wire.first(src, 2)
+    let names = wire.first(spec, 3)
+    let versions: Vec<str> = []
+    let health: Health = .Good
+    let at: u64 = 0
+    while wire.next(spec, mut at) is .Some(f) {
+        if f.num != 7 || wire.number(f.bytes, 2) == 0 { continue }
+        let old = wire.number(f.bytes, 7) != 0
+        versions.push("${wire.text(wire.first(f.bytes, 1))}${if old { "!" } else { "" }}")
+        if old { health = .Busy }
+    }
+    if versions.is_empty() || condition(wire.first(src, 3), 1, "Established") != "True" { health = .Bad }
+    row_of(read_meta(wire.first(src, 1)), [
+        wire.text(wire.first(spec, 1)), wire.text(wire.first(names, 4)), std.text.join(versions, ","), wire.text(wire.first(spec, 4)), std.text.join(wire.texts(names, 3), ",")
+    ], health)
+}

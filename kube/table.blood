@@ -32,6 +32,31 @@ priv fn cell_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
     }
 }
 
+priv fn severity(h: Health) -> u64 { match h { .Good => 0, .Done => 1, .Busy => 2, .Bad => 3 } }
+
+priv fn read_owners(refs: std.json.Cursor) -> Owner fails { std.json.Bad } {
+    let out = Owner {}
+    let list = refs
+    while list.next_elem()? is .Some(o) {
+        let controls = if o.opt_field("controller")? is .Some(c) { c.as_bool()? } else { false }
+        if !out.name.is_empty() && !controls { continue }
+        out = Owner { kind: o.str_or("kind", "")?, api_version: o.str_or("apiVersion", "")?, name: o.str_or("name", "")?, uid: o.str_or("uid", "")? }
+    }
+    out
+}
+
+/// What the server's own column type says about comparing its cells.
+priv fn sense_of(kind: str, title: str) -> Sense {
+    match kind {
+        "integer" | "number" => .Number
+        "date" => .Duration
+        _ => if title == "CAPACITY" { .Quantity } else { .Text }
+    }
+}
+
+/// The letter K9s users expect for titles that mean the same everywhere.
+priv fn key_of(title: str) -> u32 { match title { "STATUS" | "PHASE" => 'S', "READY" => 'R', "TYPE" => 'T', _ => 0 } }
+
 priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails { std.json.Bad } {
     let out = TableRows { version: t.field("metadata")?.str_or("resourceVersion", "")? }
     // Name and age come from the object itself, so those columns are left out.
@@ -47,7 +72,10 @@ priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails {
             if drop { continue }
             let title = std.text.ascii_upper_str(name)
             let wide = d.i64_or("priority", 0)? > 0
-            layout.columns.push(Column { tone: title == "STATUS" || title == "PHASE" || title == "HEALTH STATUS", title, right: kind == "integer" || kind == "number", wide })
+            let sense = sense_of(kind, title)
+            layout.columns.push(Column {
+                tone: title == "STATUS" || title == "PHASE" || title == "READY" || title == "HEALTH STATUS", title, right: sense != Sense.Text, wide, sense, key: key_of(title)
+            })
         }
     }
     let .Some(found) = t.opt_field("rows")? else { return out }
@@ -60,6 +88,7 @@ priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails {
             r.namespace_name = meta.str_or("namespace", "")?
             r.uid = meta.str_or("uid", "")?
             r.version = meta.str_or("resourceVersion", "")?
+            if meta.opt_field("ownerReferences")? is .Some(refs) { r.owner = read_owners(refs)? }
             r.created = (std.time.parse_rfc3339(meta.str_or("creationTimestamp", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
         }
         let cells = line.field("cells")?
@@ -68,7 +97,7 @@ priv fn read_object(t: std.json.Cursor, mut layout: Layout) -> TableRows fails {
             if i >= layout.skip.len() || !layout.skip[i] {
                 let at = r.cells.len()
                 let text = cell_of(c)?
-                if at < layout.columns.len() && layout.columns[at].tone { r.health = health_of(text) }
+                if at < layout.columns.len() && layout.columns[at].tone && severity(health_of(text)) > severity(r.health) { r.health = health_of(text) }
                 r.cells.push(text)
             }
             i += 1
