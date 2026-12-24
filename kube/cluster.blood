@@ -67,8 +67,9 @@ pub fn node_row(src: [u8]) -> Row {
     }
     let info = wire.first(status, 7)
     let budget = Budget { cpu_limit: amount(status, 2, "cpu"), memory_limit: amount(status, 2, "memory") }
-    let row = row_of(meta, [
-        std.text.join(words, ","), node_roles(meta.labels), "${wire.count(spec, 5)}", wire.text(wire.first(info, 7))
+    let roles = node_roles(meta.labels)
+    let row = row_of(move meta, [
+        std.text.join(words, ","), roles, "${wire.count(spec, 5)}", wire.text(wire.first(info, 7))
         "", cpu_text(budget.cpu_limit), "", "", memory_text(budget.memory_limit), "", amount_text(status, 2, "pods"), gpus(status)
         std.text.join(inner, ","), std.text.join(outer, ","), wire.text(wire.first(info, 10)), wire.text(wire.first(info, 5))
         wire.text(wire.first(info, 4)), wire.text(wire.first(info, 6))
@@ -111,7 +112,7 @@ pub fn event_row(src: [u8]) -> Row {
     if who.is_empty() { who = wire.text(wire.first(src, 14)) }
     let host = wire.text(wire.first(source, 2))
     let kind = wire.text(wire.first(src, 9))
-    let row = row_of(meta, [
+    let row = row_of(move meta, [
         moment(last), kind.clone(), wire.text(wire.first(src, 3)), "${std.text.ascii_lower_str(owner.kind)}/${owner.name}", "$times"
         wire.text(wire.first(src, 4)).trim(), if host.is_empty() { who } else { "$who, $host" }, moment(from)
     ], if kind == "Normal" { .Good } else { .Busy })
@@ -143,7 +144,7 @@ pub fn volume_row(src: [u8]) -> Row {
     let status = wire.first(src, 3)
     let phase = if meta.deleting { "Terminating" } else { wire.text(wire.first(status, 1)) }
     let claim = wire.first(spec, 4)
-    row_of(meta, [
+    row_of(move meta, [
         amount_text(spec, 1, "storage"), access_modes(spec, 3), wire.text(wire.first(spec, 5)), phase.clone()
         if claim.len() == 0 { "" } else { "${wire.text(wire.first(claim, 2))}/${wire.text(wire.first(claim, 3))}" }
         wire.text(wire.first(spec, 6)), wire.text(wire.first(status, 3)), wire.text(wire.first(spec, 8))
@@ -163,7 +164,7 @@ pub fn claim_row(src: [u8]) -> Row {
     let spec = wire.first(src, 2)
     let status = wire.first(src, 3)
     let phase = if meta.deleting { "Terminating" } else { wire.text(wire.first(status, 1)) }
-    row_of(meta, [
+    row_of(move meta, [
         phase.clone(), wire.text(wire.first(spec, 3)), amount_text(status, 3, "storage"), amount_text(wire.first(spec, 2), 2, "storage"), access_modes(status, 2)
         wire.text(wire.first(spec, 5)), wire.text(wire.first(spec, 6))
     ], health_of(phase))

@@ -5,6 +5,7 @@ namespace ekg.kube
 pub enum Health { Good, Busy, Bad, Done }
 
 /// Who made an object, or for an event the object it is about.
+@derive(std.Default)
 pub struct Owner {
     pub kind: str = ""
     pub api_version: str = ""
@@ -85,12 +86,12 @@ pub fn read_meta(src: [u8]) -> Meta {
 }
 
 /// The row of an object; its labels become the last cell, for `labels_column`.
-pub fn row_of(m: Meta, move cells: Vec<str>, health: Health) -> Row {
+pub fn row_of(move m: Meta, move cells: Vec<str>, health: Health) -> Row {
     let all = move cells
-    all.push(m.labels.clone())
+    all.push(std.mem.take(mut m.labels))
     Row {
-        namespace_name: m.namespace_name.clone(), name: m.name.clone(), uid: m.uid.clone(), version: m.version.clone(), created: m.created
-        cells: move all, health, owner: m.owner.clone()
+        namespace_name: std.mem.take(mut m.namespace_name), name: std.mem.take(mut m.name), uid: std.mem.take(mut m.uid), version: std.mem.take(mut m.version)
+        created: m.created, cells: move all, health, owner: std.mem.take(mut m.owner)
     }
 }
 
@@ -108,7 +109,7 @@ priv fn amount(src: [u8], num: u32, name: str) -> f64 { quantity(amount_text(src
 priv fn amount_text(src: [u8], num: u32, name: str) -> str {
     let at: u64 = 0
     while wire.next(src, mut at) is .Some(f) {
-        if f.num == num && wire.text(wire.first(f.bytes, 1)) == name { return wire.text(wire.first(wire.first(f.bytes, 2), 1)) }
+        if f.num == num && wire.says(f.bytes, 1, name) { return wire.text(wire.first(wire.first(f.bytes, 2), 1)) }
     }
     ""
 }
@@ -151,7 +152,7 @@ priv fn read_spec(src: [u8], pod: str) -> Wanted {
             10 => w.node = wire.text(f.bytes)
             20 => {
                 w.inits += 1
-                if wire.text(wire.first(f.bytes, 24)) == "Always" { w.sidecars.push(wire.text(wire.first(f.bytes, 1))); add_budget(mut w.budget, f.bytes) }
+                if wire.says(f.bytes, 24, "Always") { w.sidecars.push(wire.text(wire.first(f.bytes, 1))); add_budget(mut w.budget, f.bytes) }
             }
             28 => w.gates.push(wire.text(wire.first(f.bytes, 1)))
             _ => {}
@@ -244,12 +245,11 @@ pub fn pod_row(src: [u8]) -> Row {
         match f.num {
             1 => phase = wire.text(f.bytes)
             2 => {
-                let kind = wire.text(wire.first(f.bytes, 1))
-                let yes = wire.text(wire.first(f.bytes, 2)) == "True"
-                if kind == "Ready" { is_ready = yes }
-                if kind == "Initialized" { initialized = yes }
-                if kind == "PodScheduled" && wire.text(wire.first(f.bytes, 5)) == "SchedulingGated" { gated = true }
-                if yes && want.gates.contains(kind) { gates_open += 1 }
+                let yes = wire.says(f.bytes, 2, "True")
+                if wire.says(f.bytes, 1, "Ready") { is_ready = yes }
+                else if wire.says(f.bytes, 1, "Initialized") { initialized = yes }
+                else if wire.says(f.bytes, 1, "PodScheduled") { gated = wire.says(f.bytes, 5, "SchedulingGated") }
+                else if yes && !want.gates.is_empty() && want.gates.contains(wire.text(wire.first(f.bytes, 1))) { gates_open += 1 }
             }
             4 => reason = wire.text(f.bytes)
             6 => ip = wire.text(f.bytes)
@@ -285,9 +285,10 @@ pub fn pod_row(src: [u8]) -> Row {
             || shown == "SchedulingGated" || shown == "NotReady" || starting && shown.contains("/") { .Busy }
         else { .Bad }
     let b = want.budget
-    let row = row_of(meta, [
+    let row = row_of(move meta, [
         "${main.ready}/$total", shown, "${main.restarts}", moment(main.restarted), "", "", "", "", "", ""
-        "${cpu_text(b.cpu_request)}:${cpu_text(b.cpu_limit)}", "${memory_text(b.memory_request)}:${memory_text(b.memory_limit)}"
+        if b.cpu_request + b.cpu_limit == 0.0 { "" } else { "${cpu_text(b.cpu_request)}:${cpu_text(b.cpu_limit)}" }
+        if b.memory_request + b.memory_limit == 0.0 { "" } else { "${memory_text(b.memory_request)}:${memory_text(b.memory_limit)}" }
         ip, want.node.clone(), want.account.clone(), nominated
         if want.gates.is_empty() { "" } else { "$gates_open/${want.gates.len()}" }, qos
     ], health)

@@ -1,0 +1,56 @@
+/// Rows for states that are hard to bring about on a real cluster, from messages put together here.
+namespace ekg.kube
+
+priv fn part(num: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let tag = num.to_u64() * 8 + 2
+    if tag > 127 { out.push((tag % 128 + 128).to_u8()); out.push((tag / 128).to_u8()) } else { out.push(tag.to_u8()) }
+    if body.len() > 127 { out.push((body.len() % 128 + 128).to_u8()); out.push((body.len() / 128).to_u8()) } else { out.push(body.len().to_u8()) }
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn both(a: [u8], b: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for x in a { out.push(x) }; for x in b { out.push(x) }; out }
+
+priv fn word(num: u8, s: str) -> Vec<u8> { let raw: [u8] = s; part(num, raw) }
+
+priv fn count_of(num: u8, n: u8) -> Vec<u8> { [num * 8, n] }
+
+priv fn named(kind: str, status: str) -> Vec<u8> { both(word(1, kind), word(2, status)) }
+
+test "a node that is ready but short of disk is a problem" {
+    let status = both(part(4, named("Ready", "True")), part(4, named("DiskPressure", "True")))
+    let r = node_row(part(3, status))
+    assert r.cells[0] == "Ready,DiskPressure" && r.health is .Bad
+    assert node_row(part(3, part(4, named("Ready", "Unknown")))).cells[0] == "NotReady"
+    let cordoned = node_row(both(part(2, count_of(4, 1)), part(3, part(4, named("Ready", "True")))))
+    assert cordoned.cells[0] == "Ready,SchedulingDisabled" && cordoned.health is .Busy
+    assert node_roles("a=b,node-role.kubernetes.io/worker=,node-role.kubernetes.io/infra=,kubernetes.io/role=edge") == "edge,infra,worker"
+}
+
+test "an event told through a series counts and dates by it" {
+    let series = both(count_of(1, 9), part(2, count_of(1, 50)))
+    let r = event_row(both(part(10, count_of(1, 7)), part(11, series)))
+    assert r.cells[0] == "@50" && r.cells[4] == "9" && r.cells[7] == "@7"
+    assert event_row(part(10, count_of(1, 7))).cells[4] == "1"
+}
+
+test "a pod says why it is not well" {
+    let waiting = both(word(1, "main"), part(2, part(1, word(1, "CrashLoopBackOff"))))
+    let r = pod_row(both(part(2, part(2, word(1, "main"))), part(3, both(word(1, "Running"), part(8, waiting)))))
+    assert r.cells[0] == "0/1" && r.cells[1] == "CrashLoopBackOff" && r.health is .Bad
+    let gone = pod_row(both(part(1, part(9, count_of(1, 5))), part(3, word(1, "Running"))))
+    assert gone.cells[1] == "Terminating" && gone.health is .Busy
+    let lost = pod_row(both(part(1, part(9, count_of(1, 5))), part(3, both(word(1, "Running"), word(4, "NodeLost")))))
+    assert lost.cells[1] == "Unknown" && lost.health is .Bad
+    let evicted = pod_row(part(3, both(word(1, "Failed"), word(4, "Evicted"))))
+    assert evicted.cells[1] == "Evicted" && evicted.health is .Bad
+}
+
+test "a rollout that gave up is worse than one under way" {
+    let spec = part(2, count_of(1, 2))
+    let going = deployment_row(both(spec, part(3, count_of(4, 1))))
+    assert going.health is .Busy
+    let stuck = deployment_row(both(spec, part(3, both(count_of(4, 1), part(6, named("Progressing", "False"))))))
+    assert stuck.health is .Bad
+}
