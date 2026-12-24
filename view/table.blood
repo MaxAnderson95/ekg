@@ -502,6 +502,9 @@ priv fn Table.is_right(t: Table, k: u64) -> bool {
     k == t.columns.len() + 2 || k > 1 && t.columns[k - 2].right
 }
 
+/// The most that is added to a column on a wide screen: further apart, a row is hard to follow.
+priv const SPREAD: u64 = 24
+
 /// The top line of every page: what it shows, how much, what is wrong, and which cluster.
 priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f: Frame) {
     let muted = terminal.style_fg(p.muted)
@@ -567,7 +570,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     // One column takes what is spare, and gives what is missing.
     let elastic = t.elastic()
     t.cut_off = t.wide && total > g.cols
-    if total < g.cols { widths[elastic] += g.cols - total } else if !t.wide {
+    if total < g.cols { widths[elastic] += std.num.min<u64>(g.cols - total, SPREAD) } else if !t.wide {
         let over = total - g.cols
         widths[elastic] = if widths[elastic] > over + 8 { widths[elastic] - over } else { 8 }
     }
@@ -631,6 +634,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
 }
 
 priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {
+    if s == "n/a" || s == "<none>" { return p.muted }
     if c.sense != ekg.kube.Sense.Percent { return p.text }
     let limit = match c.gauge { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
     match ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit) { .Bad => p.bad, .Busy => p.busy, _ => p.text }

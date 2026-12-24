@@ -103,7 +103,7 @@ priv fn page_of(a: App, kind: ekg.kube.Kind, namespace_name: str, selector: str,
     let place = if kind.namespaced { namespace_name.clone() } else { "" }
     let title = if !kind.namespaced { kind.plural.clone() } else if place.is_empty() { "${kind.plural} in all namespaces" } else { "${kind.plural} in $place" }
     let table = Table.new(title)
-    table.show_namespace = kind.namespaced && place.is_empty()
+    table.show_namespace = kind.namespaced && place.is_empty() && !(kind.group == OWN && kind.plural == "pulse")
     table.filter = filter.clone()
     let narrower = if has_labels(kind) { ekg.kube.narrowed(selector, table.labels()) } else { selector.clone() }
     let paths: Vec<ekg.doc.Path> = []
@@ -711,6 +711,18 @@ priv fn crumbs_of(pages: Vec<Page>) -> str {
     std.text.join(out, " › ")
 }
 
+/// Without colours a lit row or button would look like any other, so it is reversed instead.
+pub fn reverse_lit(mut g: terminal.Grid) {
+    let none: terminal.Color = .Default
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            let s = terminal.cell_style(g, x, y)
+            if s.bg == none || s.bg == dialog_ground() || terminal.cell_width(g, x, y) == 0 { continue }
+            let _ = terminal.put_str(mut g, x, y, terminal.cell_text(g, x, y), terminal.style_full(s.fg, s.bg, terminal.attr_with(s.attr, terminal.ATTR_REVERSE)))
+        }
+    }
+}
+
 pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, now: i64) {
     let top = a.pages.len() - 1
     let _ = a.refresh()
@@ -727,7 +739,12 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
         if said.is_empty() { f.problem = a.feeds[i].problem.clone() }
         f.state = a.feeds[i].standing()
         f.as_of = a.feeds[i].as_of
-        if !a.bare { f.hints = table_hints(a, a.pages[top].kind) }
+        if !a.bare {
+            let kind = a.pages[top].kind.clone()
+            // On a mixed table, the keys are those of the row's own kind.
+            if kind.plural == "workloads" || kind.plural == "xray" { if a.pages[top].table.selected(a.feeds[i].rows) is .Some(r) { kind = kind_of(a, i, r) } }
+            f.hints = table_hints(a, kind)
+        }
         a.pages[top].table.paint(mut g, a.feeds[i].rows, f)
     }
     a.actions.now = now
