@@ -13,8 +13,10 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     if starting && (flags.all_namespaces || !(flags.r#namespace ?? "").is_empty()) { let words = usual_view.split(" "); usual_view = words[0].clone() }
     let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
-    let mine = settings.clone()
-    app.enter_context(context, namespace_name, first, place.favorites, mine.colors(skin))
+    let mine = settings.in_context(config.cluster_of(context), context)
+    let colors = mine.colors(skin)
+    app.know_settings(mine)
+    app.enter_context(context, namespace_name, first, place.favorites, colors)
     app.actions.read_only = !flags.write && (flags.readonly || (place.read_only ?? settings.read_only))
 }
 
@@ -70,6 +72,9 @@ priv fn show_folder(mut app: view.App, path: str) needs { std.sys.Fs, std.sys.En
     app.show_folder(whole, move rows)
 }
 
+/// How long leaving waits for the server's answer to a change.
+priv const LAST_WORDS: u64 = 2_000_000_000
+
 /// How soon after a paint the server's news may cause the next. A key never waits for this; without
 /// it a fast log paints the whole page for every line.
 priv const FRAME_NS: u64 = 10_000_000
@@ -90,10 +95,13 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let paints: u64 = 0
     let dirty = true
     let more = false
+    // When to end even if the server still has not answered. 0 until the user wants to leave.
+    let leave_by: u64 = 0
     // News from the server not painted yet, and when the last paint was.
     let news = false
     let painted: u64 = 0
     loop {
+        if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return }
         let name = app.wants_memory()
         if !name.is_empty() { app.recall(keep.recall(link.context, name)) }
         if news && std.perf.now_ns() >= painted + FRAME_NS { dirty = true }
@@ -119,6 +127,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
             count = 2
         }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
+        if (children.is_busy() || leave_by != 0) && wait > 50 { wait = 50 }
         if news && wait > 10 { wait = 10 }
         wait = std.num.min<i32>(wait, app.patience(std.perf.now_ns()))
         // A window-size signal interrupts the wait; the read below then reports the new size.
@@ -133,7 +142,12 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
                 match app.on_event(e) {
-                    .Quit => { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)); return }
+                    .Quit => {
+                        app.actions.wind_up()
+                        if leave_by == 0 { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)) }
+                        if leave_by != 0 || app.actions.is_settled() { return }
+                        leave_by = std.perf.now_ns() + LAST_WORDS
+                    }
                     .Repaint => dirty = true
                     .Context { name, line } => {
                         keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000))
@@ -165,7 +179,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 priv const VERSION: str = "0.1.0"
 
 /// `ekg version`, `ekg info` and `ekg completion SHELL`.
-priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lines: Vec<str> = []
     match what {
         "version" => lines.push("ekg $VERSION")
@@ -173,7 +187,7 @@ priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Std
             lines.push("ekg $VERSION")
             lines.push("Settings are read from K9s's own folders, the first one that has each file:")
             for f in folders { lines.push("  $f") }
-            for p in settings.load(folders).problems { lines.push("Problem: $p") }
+            for p in settings.load(folders, settings.plugin_folders()).problems { lines.push("Problem: $p") }
         }
         "completion" => {
             let spec = cli.describe<Flags>("ekg")
@@ -199,7 +213,7 @@ pub fn main() -> u8 {
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
             cert_file: (flags.client_certificate ?? "").clone(), key_file: (flags.client_key ?? "").clone(), ca_file: (flags.certificate_authority ?? "").clone()
         }
-        let told = settings.load(folders)
+        let told = settings.load(folders, settings.plugin_folders())
         told.headless = told.headless || flags.headless
         told.crumbsless = told.crumbsless || flags.crumbsless
         if flags.screen_dump_dir is .Some(dir) { told.dump_dir = dir.clone() }

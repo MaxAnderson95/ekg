@@ -1,0 +1,64 @@
+/// `z` on pods, which K9s calls sanitize: deletes the ones nobody needs any more. It goes by the
+/// whole page, whatever the cursor, the marks and the filter say.
+namespace ekg.view
+
+/// What K9s deletes besides finished pods: they still try, but get nowhere. One without its image
+/// goes back and forth between names for that.
+priv fn is_stuck(r: ekg.kube.Row) -> bool {
+    if r.finished || r.cells.len() < 2 { return false }
+    let state: view str = r.cells[1]
+    state.starts_with("ErrImage") || state.starts_with("ImagePull") || state == "Pending" || state == "CrashLoopBackOff" || state == "Error" || state == "OOMKilled"
+}
+
+/// Whether a key is about everything on the page.
+pub fn Actions.takes_page(s: Actions, k: ekg.kube.Kind, code: u32, ctrl: bool) -> bool { plan_for(k, code, ctrl) is .Some(.Sweep) }
+
+/// Asks about the pods in `rows` that can go. `page` is what the page calls itself.
+pub fn Actions.sweep(mut s: Actions, k: ekg.kube.Kind, rows: Vec<ekg.kube.Row>, page: str) {
+    if s.read_only { s.say("read-only: nothing here can be changed", false); return }
+    s.plan = .Sweep
+    s.hidden = 0
+    s.targets = []
+    s.stuck = []
+    for r in rows { if r.finished { s.targets.push(target_of(k, r)) } else if is_stuck(r) { s.stuck.push(target_of(k, r)) } }
+    if s.targets.is_empty() && s.stuck.is_empty() { s.say("no finished pods here", true); return }
+    let none = s.targets.is_empty()
+    if none { s.targets = std.mem.take(mut s.stuck) }
+    let which: str = if none { "pending or crashing ones, and those without their image," } else { "completed, failed and evicted ones" }
+    let lines: Vec<str> = ["${if none { "Nothing has finished. These are the" } else { "All" }} $which among the $page, whatever is marked or filtered."]
+    for t in s.targets { lines.push(t.label()) }
+    let d = Dialog.warn("Delete ${count_of(s.targets.len(), if none { "stuck pod" } else { "finished pod" })}?", move lines, "Delete")
+    if !s.stuck.is_empty() { d.add_check("Also ${count_of(s.stuck.len(), "pod")} that cannot start: pending, crashing or without an image", false) }
+    s.dialog = [move d]
+}
+
+/// What was agreed to: every pod with its request.
+priv fn sweep_asks(mut s: Actions, d: Dialog) -> Vec<ekg.net.Request> {
+    if !s.stuck.is_empty() && d.is_checked(0) { for t in s.stuck { s.targets.push(t.clone()) } }
+    let asks: Vec<ekg.net.Request> = []
+    for t in s.targets { asks.push(ekg.kube.delete_request(t, "", .Some(0))) }
+    asks
+}
+
+priv fn count_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+test "only finished pods go, unless the stuck ones are asked for too" {
+    let pods = ekg.kube.Kind { plural: "pods", singular: "pod", verbs: ["delete"] }
+    let rows: Vec<ekg.kube.Row> = [
+        ekg.kube.Row { name: "done", cells: ["0/1", "Completed"], finished: true }, ekg.kube.Row { name: "restarting", cells: ["0/1", "Error"] }
+        ekg.kube.Row { name: "fine", cells: ["1/1", "Running"] }, ekg.kube.Row { name: "gone", cells: ["0/1", "Evicted"], finished: true }
+    ]
+    let s = Actions {}
+    s.sweep(pods, rows, "pods in web")
+    assert s.dialog[0].title == "Delete 2 finished pods?"
+    let d = s.dialog[0].clone()
+    assert sweep_asks(mut s, d).len() == 2
+    s.sweep(pods, rows, "pods in web")
+    d.fields[0].on = true
+    assert sweep_asks(mut s, d).len() == 3
+    s.sweep(pods, [rows[1].clone()], "pods in web")
+    assert s.dialog[0].title == "Delete 1 stuck pod?" && s.stuck.is_empty()
+    s = Actions {}
+    s.sweep(pods, [ekg.kube.Row { name: "fine", cells: ["1/1", "Running"] }], "pods in web")
+    assert s.dialog.is_empty()
+}

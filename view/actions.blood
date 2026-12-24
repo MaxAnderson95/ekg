@@ -4,7 +4,7 @@
 namespace ekg.view
 
 @derive(Copy, Eq, Show)
-priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, Shell, Attach, NodeShell, Forward, CloseForward, Edit, Run }
+priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, Shell, Attach, NodeShell, Forward, CloseForward, Edit, Copy, Sweep, Run }
 
 /// A container of the chosen objects whose image can be set. The same name in several objects is
 /// one field.
@@ -33,10 +33,16 @@ pub struct Actions {
     /// What the pod behind a node shell runs, and where.
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
+    /// Where port-forwards listen unless told otherwise.
+    pub forward_address: str = "localhost"
     /// The time of the last frame, in Unix seconds.
     pub now: i64 = 0
     priv plan: Plan = .Delete
     priv targets: Vec<ekg.kube.Target> = []
+    /// The container a question was asked from; empty when it was a whole pod.
+    priv inside: str = ""
+    /// Pods a sweep takes along only when told to.
+    priv stuck: Vec<ekg.kube.Target> = []
     /// How many of them the filter hides.
     priv hidden: u64 = 0
     /// What has to be known before the question can be asked. None or one, like the rest: a
@@ -56,6 +62,8 @@ pub struct Actions {
     /// The command being offered. None or one.
     priv offers: Vec<Offer> = []
     priv errands: Vec<ekg.kubectl.Errand> = []
+    /// What runs out of sight and has not ended yet.
+    priv chores: Vec<ekg.kubectl.Session> = []
     /// Something on screen changed without an event having caused it.
     priv stirred: bool = false
     priv said: str = ""
@@ -89,7 +97,8 @@ priv fn plan_for(k: ekg.kube.Kind, code: u32, ctrl: bool) -> Option<Plan> {
         'a' => if pods { .Some(.Attach) } else { .None }
         'r' => if nodes { .Some(.Drain) } else if rolls(k) { .Some(.Restart) } else { .None }
         'i' => if pods || rolls(k) { .Some(.Image) } else { .None }
-        't' => if crons { .Some(.Trigger) } else { .None }
+        't' => if crons { .Some(.Trigger) } else if pods { .Some(.Copy) } else { .None }
+        'z' => if pods && k.can("delete") { .Some(.Sweep) } else { .None }
         'c' => if nodes { .Some(.Cordon) } else { .None }
         'u' => if nodes { .Some(.Uncordon) } else { .None }
         'F' => if has_ports(k) { .Some(.Forward) } else { .None }
@@ -98,7 +107,7 @@ priv fn plan_for(k: ekg.kube.Kind, code: u32, ctrl: bool) -> Option<Plan> {
 }
 
 /// Plans that make sense for one object at a time, so they go by the cursor and not the marks.
-priv fn is_single(p: Plan) -> bool { p is .Rollback | .Shell | .Attach | .NodeShell | .Forward | .Edit }
+priv fn is_single(p: Plan) -> bool { p is .Rollback | .Shell | .Attach | .NodeShell | .Forward | .Edit | .Copy }
 
 /// `pod web/api-0`, or `3 pods`.
 priv fn subject(targets: Vec<ekg.kube.Target>) -> str {
@@ -130,7 +139,7 @@ pub fn Actions.is_open(s: Actions) -> bool { !s.dialog.is_empty() || !s.reading.
 /// Whether typed text is wanted.
 pub fn Actions.is_typing(s: Actions) -> bool { !s.dialog.is_empty() && s.dialog[0].is_typing() }
 
-priv fn Actions.say(mut s: Actions, line: str, good: bool) { s.said = line.clone(); s.good = good }
+pub fn Actions.say(mut s: Actions, line: str, good: bool) { s.said = line.clone(); s.good = good }
 
 priv fn Actions.tell(mut s: Actions, title: str, move lines: Vec<str>) {
     // A question being answered is not taken away; the news then goes to the last line.
@@ -149,16 +158,23 @@ pub fn Actions.begin(mut s: Actions, k: ekg.kube.Kind, marked: Vec<ekg.kube.Row>
     s.targets = []
     s.hidden = if is_single(plan) { 0 } else { hidden }
     if is_single(plan) { s.targets.push(target_of(k, at)) } else { for r in marked { s.targets.push(target_of(k, r)) } }
+    s.inside = ""
     s.details = []
     s.bodies = []
     match plan {
         .Edit => s.errands.push(.Hand(ekg.kubectl.edit_session(s.targets[0])))
         .Scale => s.read { t => ekg.kube.read_scale(t) }
-        .Image | .Trigger | .Suspend | .Shell | .Attach | .Forward => s.read { t => ekg.kube.read_object_of(t) }
+        .Image | .Trigger | .Suspend | .Shell | .Attach | .Forward | .Copy => s.read { t => ekg.kube.read_object_of(t) }
         .Rollback => s.read { t => ekg.net.Request { path: ekg.kube.Kind { group: "apps", plural: "replicasets" }.path(t.namespace_name), gzip: true } }
         .Drain => { if s.drain_of(s.targets[0].name) is .Some(_) { s.panel = s.targets[0].name.clone() } else { s.ask() } }
         _ => s.ask()
     }
+}
+
+/// Starts what a key means on a pod, from one of its containers.
+pub fn Actions.begin_inside(mut s: Actions, pods: ekg.kube.Kind, pod: ekg.kube.Row, container: str, code: u32) {
+    s.begin(pods, [pod.clone()], 0, pod, code, false)
+    s.inside = container.clone()
 }
 
 /// Asks what an offer wants asked, then runs it.
@@ -173,11 +189,19 @@ pub fn Actions.offer(mut s: Actions, o: Offer) {
 priv fn Actions.launch(mut s: Actions) {
     let o = s.offers[0].clone()
     s.offers = []
-    if o.quiet { s.say("running ${o.session.program}", true); s.errands.push(.Quiet(o.session)) } else { s.errands.push(.Hand(o.session)) }
+    if o.quiet { s.run_quietly(o.session) } else { s.errands.push(.Hand(o.session)) }
+}
+
+priv fn Actions.run_quietly(mut s: Actions, one: ekg.kubectl.Session) {
+    s.said = ""
+    s.chores.push(one.clone())
+    s.errands.push(.Quiet(one.clone()))
 }
 
 priv fn target_of(k: ekg.kube.Kind, r: ekg.kube.Row) -> ekg.kube.Target {
-    ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid: r.uid.clone() }
+    // A tree makes ids up for what it only knows by name; the server's own never have a slash.
+    let uid = if r.uid.contains("/") { "" } else { r.uid.clone() }
+    ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid }
 }
 
 priv fn Actions.read(mut s: Actions, one: ekg.kube.Target -> ekg.net.Request) {
@@ -262,17 +286,18 @@ priv fn Actions.ask(mut s: Actions) {
         }
         .Forward => {
             let ports: Vec<str> = []
-            for x in s.details[0].ports { ports.push(std.text.join([x.container.clone(), x.name.clone(), "${x.number}"], " ").trim()) }
+            for x in s.details[0].ports_from(s.inside) { ports.push(std.text.join([x.container.clone(), x.name.clone(), "${x.number}"], " ").trim()) }
             let line = if ports.is_empty() { "It declares no ports; any may be tried." } else { "Declared: ${std.text.join(ports, ", ")}." }
-            let (remote, local) = s.details[0].offer()
+            let (remote, local) = s.details[0].offer(s.inside)
             let d = Dialog.ask("Port-forward to $what", [line, "Several ports go with commas. An empty local port takes any free one."], "Forward")
             d.add_text("Port", remote)
             d.add_text("Local port", local)
-            d.add_text("Address", "localhost")
+            d.add_text("Address", s.forward_address)
             d
         }
+        .Copy => transfer_dialog(s.targets[0].label(), s.details[0].running, if s.inside.is_empty() { s.details[0].favourite } else { s.inside })
         .CloseForward => Dialog.warn("Stop ${if many { what } else { "forwarding to ${s.targets[0].name}" }}?", move names, "Stop")
-        .Edit | .Run => return
+        .Edit | .Sweep | .Run => return
     }
     s.dialog = [move d]
 }
@@ -305,9 +330,37 @@ priv fn Actions.learned(mut s: Actions) {
             if s.details[0].running.is_empty() { s.tell("Cannot enter ${s.targets[0].label()}", ["None of its containers is running."]); return }
             if s.details[0].running.len() == 1 { let only = s.details[0].running[0].clone(); s.enter(s.targets[0].clone(), only, s.plan is .Attach); return }
         }
+        .Copy => if s.details[0].running.is_empty() { s.tell("Cannot copy files of ${s.targets[0].label()}", ["None of its containers is running."]); return }
+        .Forward => {
+            let (remote, local) = s.details[0].automatic()
+            // From a container it is always asked, as in K9s.
+            if s.inside.is_empty() && !remote.is_empty() {
+                if s.forward(remote, local, "") is .Some(why) { s.tell("Cannot forward to ${s.targets[0].label()}", ["Its k9scli.io/auto-port-forwards annotation is wrong: $why."]) }
+                return
+            }
+        }
         _ => {}
     }
     s.ask()
+}
+
+/// Finishes what must not be left behind when the program ends. `is_settled` tells when it is done.
+pub fn Actions.wind_up(mut s: Actions) { s.dialog = []; s.leave_visit() }
+
+/// Whether nothing we asked the server to change is still unanswered.
+pub fn Actions.is_settled(s: Actions) -> bool { s.works.is_empty() && s.visits.is_empty() }
+
+/// Opens a port-forward to the object in question, or answers what is wrong with the ports.
+priv fn Actions.forward(mut s: Actions, remote: str, local: str, address: str) -> Option<str> {
+    match try ekg.kube.pair_ports(remote, local) {
+        .Ok(pairs) => {
+            let t: view ekg.kube.Target = s.targets[0]
+            s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address: if address.is_empty() { s.forward_address.clone() } else { address.clone() } }))
+            s.say("forwarding ${std.text.join(pairs, ", ")} to ${t.name}; f lists every port-forward", true)
+            .None
+        }
+        .Err(e) => .Some(e.detail.clone())
+    }
 }
 
 /// Leaves only what the deployment in question can go back to.
@@ -430,17 +483,17 @@ priv fn Actions.accept(mut s: Actions) {
         .Shell | .Attach => { let name = s.details[0].running[d.picked(0)].clone(); s.enter(s.targets[0].clone(), name, s.plan is .Attach); return }
         .NodeShell => { s.start_visit(d.text(0), d.text(1)); return }
         .Forward => {
-            match try ekg.kube.pair_ports(d.text(0), d.text(1)) {
-                .Ok(pairs) => {
-                    let t: view ekg.kube.Target = s.targets[0]
-                    let address = if d.text(2).is_empty() { "localhost" } else { d.text(2) }
-                    s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address }))
-                    s.say("forwarding to ${t.name}; f lists every port-forward", true)
-                }
-                .Err(e) => { d.reject(0, e.detail); s.dialog = [move d] }
+            if s.forward(d.text(0), d.text(1), d.text(2)) is .Some(why) { d.reject(0, why); s.dialog = [move d] }
+            return
+        }
+        .Copy => {
+            match transfer_of(s.targets[0], s.details[0].running, d) {
+                .Ok(one) => s.run_quietly(one)
+                .Err(wrong) => { d.reject(wrong.0, wrong.1); s.dialog = [move d] }
             }
             return
         }
+        .Sweep => { asks = sweep_asks(mut s, d); past = "deleted" }
         .CloseForward => {
             let ids: Vec<str> = []
             for t in s.targets { ids.push(t.uid.clone()) }
@@ -450,6 +503,7 @@ priv fn Actions.accept(mut s: Actions) {
         .Run => {
             if s.offers.is_empty() { return }
             if s.offers[0].fill(d) is .Some(wrong) { d.reject(wrong.0, wrong.1); s.dialog = [move d]; return }
+            if ask_again(mut s.offers[0]) { s.dialog = [s.offers[0].dialog()]; return }
             s.launch()
             return
         }
@@ -589,7 +643,9 @@ priv fn Actions.report(mut s: Actions, w: Work) {
     if bad > 0 {
         let lines: Vec<str> = []
         for i in 0..w.targets.len() { if !w.batch.replies[i].ok { lines.push(if w.targets.len() == 1 { w.batch.replies[i].problem.clone() } else { "${w.targets[i].label()}: ${w.batch.replies[i].problem}" }) } }
-        s.tell(if w.targets.len() == 1 { "Refused: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} refused" }, move lines)
+        // Without a status the server never said no: it was not reached, or did not get to answer.
+        let answered = for r in w.batch.replies { if !r.ok && r.status == 0 { break false } } else { true }
+        s.tell(if w.targets.len() == 1 { "${if answered { "Refused" } else { "Failed" }}: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} ${if answered { "refused" } else { "failed" }}" }, move lines)
         return
     }
     let line = "${w.past} ${subject(w.targets)}${w.tail}"
@@ -621,6 +677,7 @@ pub fn Actions.errand(mut s: Actions) -> ekg.kubectl.Errand { s.errands.remove(0
 /// A session that had the terminal is over.
 pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
     if !s.visits.is_empty() && s.visits[0].entered { s.leave_visit() }
+    for i in 0..s.chores.len() { if s.chores[i].about == e.about { let _ = try s.chores.remove(i); break } }
     let (title, lines) = e.verdict()
     if !title.is_empty() { s.tell(title, lines.clone()) } else if !lines.is_empty() { s.say(lines[0], true) }
 }
@@ -629,7 +686,13 @@ pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
 
 /// Forgets questions and answers about a cluster we have left.
-pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), now: s.now } }
+pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
+
+/// Columns its news takes at the end of the bottom line.
+pub fn Actions.width(s: Actions) -> u64 {
+    let (line, _) = s.news(palette(s.colors))
+    if line.is_empty() { 0 } else { line.str_width() + 2 }
+}
 
 /// Paints the question, or on the last line how things are going.
 pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
@@ -658,5 +721,10 @@ priv fn Actions.news(s: Actions, p: Palette) -> (str, terminal.Color) {
     if !s.reading.is_empty() { return ("reading ${subject(s.targets)}", p.busy) }
     for w in s.works { if !(w.plan is .NodeShell) { return ("${w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural} done", p.busy) } }
     if !s.drains.is_empty() { return (s.drains[0].progress(), p.busy) }
+    if !s.chores.is_empty() {
+        let c: view ekg.kubectl.Session = s.chores[0]
+        let more = if s.chores.len() > 1 { ", and ${s.chores.len() - 1} more" } else { "" }
+        return ("${if c.visit is .Copy { "copying ${c.about}" } else { "running ${c.program}" }}$more", p.busy)
+    }
     ("", p.muted)
 }

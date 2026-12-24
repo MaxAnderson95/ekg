@@ -42,6 +42,8 @@ pub struct Row {
     pub what: str = ""
     /// Drawn before the name, in a tree.
     pub branch: str = ""
+    /// A pod that has run its course, well or badly, and will never run again.
+    pub finished: bool = false
     /// The object's whole message, in feeds that keep it.
     pub raw: Vec<u8> = []
 }
@@ -291,6 +293,7 @@ pub fn pod_row(src: [u8]) -> Row {
             || shown == "SchedulingGated" || shown == "NotReady" || starting && shown.contains("/") { .Busy }
         else { .Bad }
     let b = want.budget
+    let finished = !meta.deleting && (phase == "Succeeded" || phase == "Failed")
     let row = row_of(move meta, [
         "${main.ready}/$total", shown, "${main.restarts}", moment(main.restarted), "", "", "", "", "", ""
         if b.cpu_request + b.cpu_limit == 0.0 { "" } else { "${cpu_text(b.cpu_request)}:${cpu_text(b.cpu_limit)}" }
@@ -300,5 +303,6 @@ pub fn pod_row(src: [u8]) -> Row {
     ], health)
     row.claims = want.claims.clone()
     row.budget = b
+    row.finished = finished
     row
 }

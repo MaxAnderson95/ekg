@@ -72,7 +72,7 @@ priv fn context_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "contexts", na
 pub fn App.new(config: ekg.kube.Config, settings: ekg.settings.Settings) -> App {
     App {
         catalog: ekg.kube.Catalog.new(), contexts: context_rows(config), sources: config.source_files(), namespace_name: "", settings: settings.clone(), bare: settings.headless, crumbs: !settings.crumbsless
-        actions: Actions { shell_image: settings.shell_image.clone(), shell_namespace: settings.shell_namespace.clone() }
+        actions: Actions { shell_image: settings.shell_image.clone(), shell_namespace: settings.shell_namespace.clone(), forward_address: settings.forward_address.clone() }
     }
 }
 
@@ -239,11 +239,15 @@ pub fn App.under_cursor(a: App) -> Option<Subject> {
         let .Some(pods) = a.catalog.find("pods") else { return .None }
         return .Some(Subject { kind: pods, namespace_name: page.namespace_name.clone(), name: page.pod.clone() })
     }
+    if !has_objects(page) { return .None }
     let .Some(r) = page.table.selected(a.feeds[i].rows) else { return .None }
     let kind = kind_of(a, i, r)
     if kind.verbs.is_empty() { return .None }
     .Some(Subject { kind, namespace_name: a.feeds[i].rows[r].namespace_name.clone(), name: a.feeds[i].rows[r].name.clone() })
 }
+
+/// Whether the rows of a page are objects. Those of the pulse stand for whole kinds.
+priv fn has_objects(p: Page) -> bool { p.kind.group != OWN || p.kind.plural != "pulse" }
 
 /// The kind of one row, which a mixed table keeps in the row itself.
 priv fn kind_of(a: App, feed: u64, row: u64) -> ekg.kube.Kind {
@@ -510,6 +514,8 @@ pub fn App.back(mut a: App) -> Wish {
     .Repaint
 }
 
+priv const FROM_EARLIER: str = "these rows are from earlier: wait for the server's"
+
 /// Starts whatever a key does to the objects on this page. Answers false for any other key.
 priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
     let top = a.pages.len() - 1
@@ -522,29 +528,39 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
         a.actions.begin(kind, [row.clone()], 0, row, code, ctrl)
         return true
     }
+    if !has_objects(a.pages[top]) { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
     let .Some(at) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }
     let kind = kind_of(a, i, at)
     if !a.actions.wants(kind, code, ctrl) { return false }
-    if a.feeds[i].as_of != 0 { a.note = "these rows are from earlier: wait for the server's"; return true }
+    if a.feeds[i].as_of != 0 { a.note = FROM_EARLIER; return true }
+    if a.actions.takes_page(kind, code, ctrl) {
+        let all: Vec<ekg.kube.Row> = []
+        for r in a.feeds[i].rows { if r.what == a.feeds[i].rows[at].what && a.pages[top].table.has(r) { all.push(r.clone()) } }
+        a.actions.sweep(kind, all, a.pages[top].table.title)
+        return true
+    }
     let (which, hidden) = a.pages[top].table.targets(a.feeds[i].rows)
     let marked: Vec<ekg.kube.Row> = []
+    let known: Set<str> = Set.new()
     for r in which {
         // One request shape fits one kind, and a surprise here could delete the wrong thing.
         if a.feeds[i].rows[r].what != a.feeds[i].rows[at].what { a.note = "the marked objects are of different kinds"; return true }
+        // A tree shows what many pods share under each of them.
+        if !known.insert("${a.feeds[i].rows[r].namespace_name}/${a.feeds[i].rows[r].name}") { continue }
         marked.push(a.feeds[i].rows[r].clone())
     }
     a.actions.begin(kind, marked, hidden, a.feeds[i].rows[at], code, ctrl)
     true
 }
 
-/// A shell, attaching or a port-forward from the list of a pod's containers.
+/// A shell, attaching, copying files or a port-forward from the list of a pod's containers.
 priv fn App.act_on_container(mut a: App, code: u32, ctrl: bool) -> bool {
-    if ctrl || code != 's' && code != 'a' && code != 'F' { return false }
+    if ctrl || code != 's' && code != 'a' && code != 't' && code != 'F' { return false }
     let .Some(c) = a.container_here() else { return false }
     let .Some(pods) = a.catalog.find("pods") else { return false }
     let row = ekg.kube.Row { namespace_name: c.namespace_name.clone(), name: c.pod.clone() }
-    if code == 'F' { a.actions.begin(pods, [row.clone()], 0, row, code, ctrl); return true }
+    if code == 'F' || code == 't' { a.actions.begin_inside(pods, row, c.container, code); return true }
     a.actions.enter(ekg.kube.Target { kind: pods, namespace_name: c.namespace_name, name: c.pod, uid: "" }, c.container, code == 'a')
     true
 }
@@ -555,10 +571,12 @@ pub fn App.errand(mut a: App) -> ekg.kubectl.Errand { a.actions.errand() }
 /// A session that had the terminal is over.
 pub fn App.returned(mut a: App, e: ekg.kubectl.Ending) {
     a.actions.returned(e)
-    // What was worked out once may no longer hold.
-    let top = a.pages.len() - 1
-    if a.pages[top].kind.group == OWN && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].refresh() }
+    // What was worked out once may no longer hold, on the pages under this one either.
+    for f in mut a.feeds { if f.is_worked_out() { f.refresh() } }
 }
+
+/// The user's own keys, aliases and plugins as they are in the context about to be entered.
+pub fn App.know_settings(mut a: App, s: ekg.settings.Settings) { a.settings = s.clone() }
 
 /// The kubeconfig changed under us.
 pub fn App.know_contexts(mut a: App, config: ekg.kube.Config) {
@@ -594,6 +612,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         let typing = a.pages[top].table.typing || reading && a.pages[top].reader[0].is_typing()
         if !typing {
             a.actions.forget_news()
+            let mine = if reading { "" } else { a.hotkey(code, mods, true) }
+            if !mine.is_empty() { return a.command_line(mine) }
             if a.plug(code, mods, true) || a.act(code, ctrl) { return .Repaint }
             if ctrl && code == 'r' && !reading { if find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].refresh() }; return .Repaint }
             if ctrl && code == 'e' { a.bare = !a.bare; return .Repaint }
@@ -610,7 +630,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         }
         if !reading && !a.pages[top].table.typing && !ctrl {
             let page = a.pages[top].kind.plural.clone()
-            if a.pages[top].kind.group == OWN && (page == "releases" || page == "revisions") && (code == 'v' || code == 'y' || code == 'd') {
+            if a.pages[top].kind.group == OWN && (page == "releases" || page == "revisions") && (code == 'v' || code == 'y' || code == 'd' || code == 'r') {
+                if code == 'r' { return a.enter() }
                 return open_release(mut a, if code == 'v' { .Values } else if code == 'y' { .Manifest } else { .Notes })
             }
             if code == 'u' && page == "namespaces" { return a.use_namespace() }
@@ -619,7 +640,7 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
             if code == 'c' || code == 'n' { return a.copy_name(code == 'n') }
             if code == 'y' { return a.open_doc(.Yaml, false) }
             if code == 'd' { return a.open_doc(.Described, false) }
-            if code == 'x' && a.pages[top].kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
+            if code == 'x' && a.under_cursor() is .Some(s) && s.kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
             if code == 'l' || code == 'p' { return a.open_logs(code == 'p') }
             if code == 'o' { return open_node(mut a) }
             if code == 'z' { return open_replica_sets(mut a) }
@@ -630,9 +651,6 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
                 let n = (code - '1').to_u64()
                 if n < a.favorites.len() { let place = a.favorites[n].clone(); a.go_to_namespace(place); return .Repaint }
             }
-            for h in a.settings.hotkeys {
-                if means_key(h.key, code, mods) { let command = h.command.clone(); return a.command_line(command) }
-            }
             if code == terminal.KEY_ENTER { return a.enter() }
             if code == 'q' && !a.pages[top].table.filter.is_empty() { a.pages[top].table.filter = ""; a.pages[top].seen = 0; narrow(mut a); return .Repaint }
             if (code == terminal.KEY_ESCAPE || code == 'q') && a.pages[top].table.filter.is_empty() { return a.back() }
@@ -641,7 +659,11 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     for r in mut a.pages[top].reader { return match r.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
     let act = a.pages[top].table.on_event(a.feeds[i].rows, e)
-    if act is .Nothing && !a.pages[top].table.typing && e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE && a.plug(code, mods, false) { return .Repaint }
+    if act is .Nothing && !a.pages[top].table.typing && e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        if a.plug(code, mods, false) { return .Repaint }
+        let mine = a.hotkey(code, mods, false)
+        if !mine.is_empty() { return a.command_line(mine) }
+    }
     narrow(mut a)
     match act { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
 }
@@ -788,7 +810,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     if a.actions.read_only { about.push("read-only") }
     about.push(context.clone())
     if !a.catalog.server_version.is_empty() { about.push(a.catalog.server_version.clone()) }
-    let f = Frame { context: std.text.join(about, "  "), state: .Live, problem: said.clone(), now, colors: a.colors, limits: a.settings.limits, bare: a.bare, crumbs: if a.crumbs { crumbs_of(a.pages) } else { "" } }
+    let f = Frame { context: std.text.join(about, "  "), state: .Live, problem: said.clone(), now, colors: a.colors, limits: a.settings.limits, bare: a.bare, crumbs: if a.crumbs { crumbs_of(a.pages) } else { "" }, taken: a.actions.width() }
     if !a.pages[top].reader.is_empty() {
         a.pages[top].reader[0].paint(mut g, f)
     } else {

@@ -3,7 +3,7 @@
 namespace ekg.kubectl
 
 @derive(Copy, Eq, Show)
-pub enum Visit { Shell, Attach, Edit, Run }
+pub enum Visit { Shell, Attach, Edit, Copy, Run }
 
 /// bash where there is one, else sh.
 priv const SHELL: str = "command -v bash >/dev/null && exec bash || exec sh"
@@ -13,10 +13,25 @@ pub struct Session {
     pub visit: Visit
     pub program: str = "kubectl"
     pub args: Vec<str>
+    /// Commands its output goes through, as a shell would have them.
+    pub pipes: Vec<str> = []
+    /// The user's own command, which runs as written.
+    pub theirs: bool = false
+    /// What it prints is the news, without `about`.
+    pub speaks: bool = false
     /// What the user reads above it.
     pub banner: str
     /// The object it is about, for the message afterwards.
     pub about: str
+    /// Where a download goes.
+    pub into: str = ""
+}
+
+/// The command as the user would type it, for reading only.
+pub fn Session.line(s: Session) -> str {
+    let out = "${s.program} ${std.text.join(s.args, " ")}"
+    for p in s.pipes { out.push(" | $p") }
+    out
 }
 
 /// How a session ended.
@@ -29,6 +44,11 @@ pub struct Ending {
     /// Everything it wrote to stderr, and when it ran quietly to stdout.
     pub said: str
     pub printed: str = ""
+    /// What to call it when it goes wrong, for one that ran out of sight or was the user's.
+    pub command: str = ""
+    pub theirs: bool = false
+    /// Only what it printed is news.
+    pub speaks: bool = false
 }
 
 pub struct Tunnel {
@@ -70,7 +90,20 @@ pub fn attach_session(pod: ekg.kube.Target, container: str) -> Session {
 pub fn edit_session(t: ekg.kube.Target) -> Session {
     let args: Vec<str> = ["edit", t.for_kubectl()]
     if !t.namespace_name.is_empty() { args.push("-n"); args.push(t.namespace_name.clone()) }
-    Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "", args: move args }
+    Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "Reading ${t.kind.word()} ${t.label()} for your editor.", args: move args }
+}
+
+/// Copies a file or a folder into a container or out of it. `far` is the path in the container and
+/// `near` the one here.
+pub fn copy_session(pod: ekg.kube.Target, container: str, far: str, near: str, down: bool, keep_owner: bool) -> Session {
+    let there = "${pod.namespace_name}/${pod.name}:$far"
+    let (from, to) = if down { (there, near.clone()) } else { (near.clone(), there) }
+    Session {
+        visit: .Copy, about: if down { "$far of ${pod.label()} to $near" } else { "$near to $far of ${pod.label()}" }, banner: ""
+        // As many retries as K9s asks for: each goes on where the last one stopped.
+        into: if down { near.clone() } else { "" }
+        args: ["cp", from, to, "-c", container.clone(), "--no-preserve=${!keep_owner}", "--retries=999"]
+    }
 }
 
 /// The editor to use, as `$KUBE_EDITOR`. kubectl runs it, and we listen to kubectl's stderr, so
@@ -94,13 +127,29 @@ pub fn useful_lines(said: str) -> Vec<str> {
     out
 }
 
+/// One line about a command that went well: what it was, and the last thing one of the user's
+/// printed.
+priv fn Ending.outcome(e: Ending) -> str {
+    let printed = useful_lines(e.printed)
+    if printed.is_empty() || !e.theirs { return e.about.clone() }
+    let last = printed[printed.len() - 1].clone()
+    if e.speaks { last } else { "${e.about}: $last" }
+}
+
 /// What the user has to be told: a title and lines for bad news, or an empty title and one line,
 /// or nothing.
 pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     let lines = useful_lines(e.said)
     if e.code < 0 { return ("Could not start ${e.about}", lines) }
     match e.visit {
-        .Run => if e.code == 0 { ("", [e.about.clone()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
+        .Run => if e.code == 0 { ("", [e.outcome()]) } else { ("Failed: ${if e.theirs || e.command.is_empty() { e.about } else { e.command }}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
+        .Copy => {
+            // tar says what it could not copy, which kubectl passes on to stdout and may still call
+            // a success.
+            let bad: Vec<str> = []
+            for l in useful_lines("${e.printed}\n${e.said}") { if !l.contains("removing leading '/'") { bad.push(l.clone()) } }
+            if e.code == 0 && bad.is_empty() { ("", ["copied ${e.about}"]) } else { ("Not copied: ${e.about}", if bad.is_empty() { ["It ended with code ${e.code}."] } else { bad }) }
+        }
         .Edit => {
             if e.said.contains("stored to") { return ("Not applied: ${e.about}", lines) }
             if e.said.contains("cancelled") || e.said.contains("no changes") { return ("", ["nothing changed in ${e.about}"]) }
@@ -129,6 +178,10 @@ test "only real failures are reported after a session" {
     assert edit.verdict().0 == "Not applied: pod a" && edit.verdict().1.len() == 2
     edit.said = "Edit cancelled, no changes made.\n"
     assert edit.verdict().0.is_empty()
+    let copy = Ending { visit: .Copy, about: "/x", code: 0, seconds: 0, said: "tar: removing leading '/' from member names\n" }
+    assert copy.verdict() == ("", ["copied /x"])
+    copy.printed = "tar: /x: No such file or directory\n"
+    assert copy.verdict().0 == "Not copied: /x"
 }
 
 test "the editor is found in K9s's order" {

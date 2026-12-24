@@ -222,7 +222,8 @@ priv fn write_line(mut out: str, mut starts: Vec<u64>, r: ekg.kube.Row) -> u64 {
     head
 }
 
-priv fn Table.has(t: Table, r: ekg.kube.Row) -> bool {
+/// Whether a row belongs on the page at all, before any filter.
+pub fn Table.has(t: Table, r: ekg.kube.Row) -> bool {
     match t.within {
         .Every => true
         .OwnedBy { uid } => r.owner.uid == uid
@@ -451,6 +452,8 @@ pub struct Frame {
     pub hints: Vec<Hint> = []
     /// The way here, at the end of the bottom line. Empty for none.
     pub crumbs: str = ""
+    /// Columns at the end of the bottom line that a message is about to cover.
+    pub taken: u64 = 0
     /// Without the bottom line, unless something is typed there.
     pub bare: bool = false
 }
@@ -630,7 +633,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
         if t.typing { terminal.set_cursor(mut g, next, foot, true) }
         if !t.sieve.problem.is_empty() && next + 3 < g.cols { let _ = terminal.put_str_clipped(mut g, next + 2, foot, g.cols - next - 3, "not a pattern yet: ${t.sieve.problem}", terminal.style_fg(p.bad)) }
-    } else if !bare { paint_hints(mut g, f.hints, f.crumbs, p) }
+    } else if !bare { paint_hints(mut g, f.hints, f, p) }
 }
 
 priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {

@@ -6,7 +6,7 @@ priv fn plan_words(p: Plan) -> str {
     match p {
         .Delete => "delete", .Kill => "delete without a grace period", .Scale => "scale", .Restart => "restart", .Image => "set images", .Rollback => "roll back"
         .Cordon => "cordon", .Uncordon => "uncordon", .Drain => "drain", .Trigger => "run now", .Suspend => "suspend or resume", .Resume => "resume"
-        .Shell => "shell", .Attach => "attach", .NodeShell => "shell on the node", .Forward => "port-forward", .CloseForward => "stop", .Edit => "edit", .Run => "run"
+        .Shell => "shell", .Attach => "attach", .NodeShell => "shell on the node", .Forward => "port-forward", .CloseForward => "stop", .Edit => "edit", .Copy => "copy files", .Sweep => "delete the finished ones", .Run => "run"
     }
 }
 
@@ -42,7 +42,7 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if k.group == OWN {
         match k.plural {
-            "releases" => return [("Enter", "revisions"), ("v", "values"), ("y", "manifest"), ("d", "notes"), ("Ctrl-D", "uninstall")]
+            "releases" => return [("Enter r", "revisions"), ("v", "values"), ("y", "manifest"), ("d", "notes"), ("Ctrl-D", "uninstall")]
             "revisions" => return [("Enter v", "values"), ("y", "manifest"), ("d", "notes"), ("r", "roll back to it")]
             "dir" => return [("Enter", "open"), ("a", "apply"), ("d", "delete what it describes"), ("e", "edit")]
             "users" | "groups" => return [("Enter", "what they may do")]
@@ -64,8 +64,11 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
     if pods || ekg.kube.picks_pods(k) || k.plural == "cronjobs" { out.push(("l", "logs")); out.push(("p", "previous logs")) }
-    if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("F", "port-forward")) }
-    for code in "esaritcuF".chars() {
+    if k.plural == "containers" {
+        if !a.actions.read_only { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")) }
+        out.push(("F", "port-forward"))
+    }
+    for code in "esaritczuF".chars() {
         if plan_for(k, code, false) is .Some(p) { if a.actions.read_only && !(p is .Forward) { continue }; let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
     }
     for code in "dkl".chars() {
@@ -115,7 +118,7 @@ priv fn open_help(mut a: App) -> Wish {
     let mine: Vec<(str, str)> = []
     for i in 0..a.favorites.len() { if i < 9 { mine.push(("${i + 1}", "namespace ${a.favorites[i]}")) } }
     for k in a.settings.hotkeys { mine.push((k.key.clone(), k.description.clone())) }
-    for p in a.settings.plugins { if !reading && fits_scope(p, kind) { mine.push((p.key.clone(), p.description.clone())) } }
+    for p in a.settings.plugins { if !reading && fits_scope(p, kind) && !(p.dangerous && a.actions.read_only) { mine.push((p.key.clone(), p.description.clone())) } }
     if !mine.is_empty() { h.heading("Yours"); h.keys(mine, false) }
     h.heading("Commands")
     let commands: Vec<(str, str)> = [(":pods web /api", "a kind, in a namespace, with a filter"), (":pods app=web", "with labels; quote them when they hold spaces: 'app in (a, b)'"), (":pods -f shp", "with letters in this order"), (":pods @prod", "on another cluster"), (":ns web", "go to a namespace")]

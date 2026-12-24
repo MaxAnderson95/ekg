@@ -53,7 +53,7 @@ priv fn mixed(f: Feed, r: u64) -> Row {
     let from: view Row = f.rows[r]
     Row {
         namespace_name: from.namespace_name.clone(), name: from.name.clone(), uid: from.uid.clone(), version: from.version.clone(), created: from.created
-        cells: [f.kind.name.clone(), status_of(f, r), ready_of(f, r)], health: from.health, owner: from.owner.clone(), pods: from.pods.clone(), what: f.kind.whole()
+        cells: [f.kind.name.clone(), status_of(f, r), ready_of(f, r)], health: from.health, owner: from.owner.clone(), pods: from.pods.clone(), what: f.kind.whole(), finished: from.finished
     }
 }
 

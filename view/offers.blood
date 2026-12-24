@@ -11,6 +11,8 @@ pub struct Offer {
     /// Refused in read-only mode.
     pub changes: bool = true
     pub inputs: Vec<ekg.settings.Input> = []
+    /// Once the inputs are in, shows the whole command and asks again.
+    pub confirm: bool = false
     pub session: ekg.kubectl.Session
     /// Runs without the terminal, and only its outcome is shown.
     pub quiet: bool = true
@@ -18,7 +20,8 @@ pub struct Offer {
 
 /// The dialog for an offer, with a field for each input.
 pub fn Offer.dialog(o: Offer) -> Dialog {
-    let d = if o.danger { Dialog.warn(o.title, o.lines.clone(), o.verb) } else { Dialog.ask(o.title, o.lines.clone(), o.verb) }
+    // Inputs are filled in first; the question whether to go ahead comes after them.
+    let d = if o.danger && !(o.confirm && !o.inputs.is_empty()) { Dialog.warn(o.title, o.lines.clone(), o.verb) } else { Dialog.ask(o.title, o.lines.clone(), o.verb) }
     for i in o.inputs {
         match i.kind {
             "bool" => d.add_check(i.label, i.preset == "true")
@@ -46,9 +49,18 @@ pub fn Offer.fill(mut o: Offer, d: Dialog) -> Option<(u64, str)> {
     .None
 }
 
+/// The question that is left once the inputs are filled in; answers false when none is.
+priv fn ask_again(mut o: Offer) -> bool {
+    if !o.confirm || o.inputs.is_empty() { return false }
+    o.inputs = []
+    o.lines = [o.session.line()]
+    true
+}
+
 priv fn is_name(b: u8) -> bool { b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' }
 
-/// Replaces `$NAME` and `${NAME}`. A name nobody knows stays as it is, for the shell to read.
+/// Replaces `$NAME` and `${NAME}`, and with a `!` before the name turns true into false and back.
+/// A name nobody knows stays as it is, for the shell to read.
 priv fn expand(text: str, known: Vec<(str, str)>) -> str {
     let out: Vec<u8> = []
     let raw: [u8] = text
@@ -57,6 +69,8 @@ priv fn expand(text: str, known: Vec<(str, str)>) -> str {
         if raw[i] != '$' || i + 1 >= raw.len() { out.push(raw[i]); i += 1; continue }
         let braced = raw[i + 1] == '{'
         let from = if braced { i + 2 } else { i + 1 }
+        let inverse = from < raw.len() && raw[from] == '!'
+        if inverse { from += 1 }
         let to = from
         while to < raw.len() && (if braced { raw[to] != '}' } else { is_name(raw[to]) }) { to += 1 }
         let name = std.text.from_utf8_lossy(raw[from..to])
@@ -65,7 +79,8 @@ priv fn expand(text: str, known: Vec<(str, str)>) -> str {
         while !found && !name.is_empty() {
             for k in known {
                 if k.0 != std.text.ascii_upper_str(name) { continue }
-                let value: [u8] = k.1
+                let word = if inverse { std.text.ascii_lower_str(k.1) } else { "" }
+                let value: [u8] = if word == "true" { "false" } else if word == "false" { "true" } else { k.1 }
                 out.push_bytes(value)
                 found = true
                 break
@@ -79,23 +94,23 @@ priv fn expand(text: str, known: Vec<(str, str)>) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// What a plugin's `$NAME`s stand for on this page.
-priv fn App.variables(a: App, context: str) -> Vec<(str, str)> {
-    let top = a.pages.len() - 1
-    let page: view Page = a.pages[top]
-    let out: Vec<(str, str)> = [
-        ("FILTER", page.table.filter.clone()), ("CONTEXT", context.clone()), ("KUBECONFIG", a.sources.clone())
-        ("RESOURCE_GROUP", page.kind.group.clone()), ("RESOURCE_VERSION", page.kind.version.clone()), ("RESOURCE_NAME", page.kind.plural.clone())
-    ]
-    for c in a.contexts { if c.name == context { out.push(("CLUSTER", c.cells[0].clone())); out.push(("USER", c.cells[1].clone())) } }
-    let .Some(i) = find_feed(a, page) else { return out }
-    let .Some(r) = page.table.selected(a.feeds[i].rows) else { return out }
+/// What the `$NAME`s of plugins and hotkeys stand for on row `r` of feed `i`, which is on screen.
+/// They are about the row's own kind where a table mixes several.
+priv fn App.variables(a: App, i: u64, r: u64) -> Vec<(str, str)> {
+    let page: view Page = a.pages[a.pages.len() - 1]
     let row: view ekg.kube.Row = a.feeds[i].rows[r]
+    let kind = kind_of(a, i, r)
+    let out: Vec<(str, str)> = [
+        ("FILTER", if page.table.filter.is_empty() { row.name.clone() } else { page.table.filter.clone() }), ("CONTEXT", a.context.clone()), ("KUBECONFIG", a.sources.clone())
+        ("RESOURCE_GROUP", kind.group.clone()), ("RESOURCE_VERSION", kind.version.clone()), ("RESOURCE_NAME", kind.plural.clone())
+        ("COL-NAME", row.name.clone()), ("COL-NAMESPACE", row.namespace_name.clone()), ("COL-AGE", if row.created == 0 { "" } else { age_text(a.actions.now - row.created) })
+    ]
+    for c in a.contexts { if c.name == a.context { out.push(("CLUSTER", c.cells[0].clone())); out.push(("USER", c.cells[1].clone())) } }
     out.push(("NAMESPACE", if row.namespace_name.is_empty() { page.namespace_name.clone() } else { row.namespace_name.clone() }))
     out.push(("NAME", row.name.clone()))
     if !page.pod.is_empty() { out.push(("POD", page.pod.clone())); out.push(("CONTAINER", row.name.clone())) }
     let columns = a.feeds[i].columns()
-    for k in 0..columns.len() { if k < row.cells.len() { out.push(("COL-${std.text.ascii_upper_str(columns[k].title)}", row.cells[k].clone())) } }
+    for k in 0..columns.len() { if k < row.cells.len() { out.push(("COL-${std.text.ascii_upper_str(columns[k].title)}", readable(row.cells[k], columns[k].sense, a.actions.now))) } }
     out
 }
 
@@ -104,29 +119,44 @@ priv fn fits_scope(p: ekg.settings.Plugin, k: ekg.kube.Kind) -> bool {
         let word = std.text.ascii_lower_str(s)
         if word == "all" || word == k.plural || word == k.singular || word == std.text.ascii_lower_str(k.name) || k.short.contains(word) || k.whole() == word { return true }
         if ekg.kube.nicknames(k.plural).contains(word) { return true }
+        if (k.group == OWN || k.verbs.is_empty()) && own_word(word) == k.plural { return true }
+        // K9s's name for what we call revisions.
+        if k.group == OWN && k.plural == "revisions" && (word == "history" || word == "helm-history") { return true }
     }
     false
 }
 
-/// Runs the plugin a key belongs to on this page. Answers false when there is none.
+/// Runs the plugin a key belongs to on the row under the cursor. Answers false when there is none.
 pub fn App.plug(mut a: App, code: u32, mods: u8, overriding: bool) -> bool {
     let top = a.pages.len() - 1
     if !a.pages[top].reader.is_empty() { return false }
-    let kind = a.pages[top].kind.clone()
+    let page = a.pages[top].kind.clone()
     for p in a.settings.plugins {
-        if p.overrides != overriding || !means_key(p.key, code, mods) || !fits_scope(p, kind) { continue }
-        let known = a.variables(a.context)
+        if p.overrides != overriding || !means_key(p.key, code, mods) { continue }
+        let .Some((i, r)) = under_cursor(a) else { return false }
+        if !fits_scope(p, page) && (!has_objects(a.pages[top]) || !fits_scope(p, kind_of(a, i, r))) { continue }
+        if a.feeds[i].as_of != 0 { a.note = FROM_EARLIER; return true }
+        let known = a.variables(i, r)
         let args: Vec<str> = []
         for x in p.args { args.push(expand(x, known)) }
-        let line = "${p.command} ${std.text.join(args, " ")}"
+        let session = ekg.kubectl.Session { visit: .Run, program: p.command.clone(), args: move args, pipes: p.pipes.clone(), theirs: true, speaks: p.speaks, banner: "", about: p.description.clone() }
         a.actions.offer(Offer {
-            title: p.description.clone(), lines: if p.confirm { [line] } else { [] }, verb: if p.confirm || !p.inputs.is_empty() { "Run" } else { "" }
-            danger: p.dangerous, changes: p.dangerous, inputs: p.inputs.clone(), quiet: p.background
-            session: ekg.kubectl.Session { visit: .Run, program: p.command.clone(), args: move args, banner: "", about: p.description.clone() }
+            title: p.description.clone(), lines: if p.confirm && p.inputs.is_empty() { [session.line()] } else { [] }, verb: if p.confirm || !p.inputs.is_empty() { "Run" } else { "" }
+            danger: p.dangerous, changes: p.dangerous, inputs: p.inputs.clone(), confirm: p.confirm, quiet: p.background, session: move session
         })
         return true
     }
     false
+}
+
+/// The command line of the hotkey this is, with the names in it filled in. Empty when it is none.
+pub fn App.hotkey(a: App, code: u32, mods: u8, overriding: bool) -> str {
+    for h in a.settings.hotkeys {
+        if h.overrides != overriding || !means_key(h.key, code, mods) { continue }
+        if under_cursor(a) is .Some((i, r)) { return expand(h.command, a.variables(i, r)) }
+        return h.command.clone()
+    }
+    ""
 }
 
 priv fn run(program: str, move args: Vec<str>, about: str) -> ekg.kubectl.Session { ekg.kubectl.Session { visit: .Run, program: program.clone(), args: move args, banner: "", about: about.clone() } }
@@ -163,7 +193,7 @@ pub fn App.act_on_own(mut a: App, code: u32, ctrl: bool) -> bool {
         Offer { title: "Delete what ${row.name} describes?", lines: ["Its objects are deleted from ${a.context}. The file stays."], verb: "Delete", danger: true, session: run("kubectl", ["delete", "-f", row.uid.clone()], "deleted ${row.name}") }
     }
     else if page == "dir" && !ctrl && code == 'e' && row.cells[0] != "folder" {
-        Offer { title: "", quiet: false, changes: false, session: run("sh", ["-c", r#"eval "$KUBE_EDITOR \"\$1\"""#, "sh", row.uid.clone()], row.name) }
+        Offer { title: "", quiet: false, changes: false, session: run("sh", ["-c", r#"eval "$KUBE_EDITOR \"\$1\"""#, "sh", row.uid.clone()], "edited ${row.name}") }
     }
     else { return false }
     a.actions.offer(o)
@@ -174,4 +204,6 @@ test "plugin variables, as K9s writes them" {
     let known: Vec<(str, str)> = [("NAME", "web"), ("NAMESPACE", "prod"), ("COL-%CPU/L", "12"), ("COL-IP", "10.0.0.1")]
     assert expand(r"-n $NAMESPACE $NAME-x ${NAME}y", known) == "-n prod web-x weby"
     assert expand(r"${COL-%CPU/L} $COL-IP $HOME $", known) == r"12 10.0.0.1 $HOME $"
+    let flags: Vec<(str, str)> = [("INPUT_ON", "true"), ("INPUT_N", "1")]
+    assert expand(r"--on=$INPUT_ON --off=$!INPUT_ON ${!INPUT_ON} $!INPUT_N $!NO", flags) == r"--on=true --off=false false 1 $!NO"
 }

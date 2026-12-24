@@ -174,7 +174,13 @@ priv fn open_users(mut a: App) -> Wish {
 priv fn enter_own(mut a: App, kind: ekg.kube.Kind, row: ekg.kube.Row, at_role: str) -> Option<Wish> {
     if kind.group == OWN {
         match kind.plural {
-            "releases" => open_own(mut a, "revisions", "revision", true, row.namespace_name, row.name, "revisions of ${row.namespace_name}/${row.name}", "")
+            "releases" => {
+                open_own(mut a, "revisions", "revision", true, row.namespace_name, row.name, "revisions of ${row.namespace_name}/${row.name}", "")
+                // The newest first.
+                let top = a.pages.len() - 1
+                a.pages[top].table.sort_by = 3
+                a.pages[top].table.falling = true
+            }
             "revisions" => return .Some(open_release(mut a, .Values))
             "users" => open_permissions(mut a, "User", "", row.name)
             "groups" => open_permissions(mut a, "Group", "", row.name)

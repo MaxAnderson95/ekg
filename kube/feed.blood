@@ -173,6 +173,9 @@ pub fn Feed.settle(mut f: Feed) {
     }
 }
 
+/// Whether its rows are the outcome of a few answers, which nothing keeps up to date.
+pub fn Feed.is_worked_out(f: Feed) -> bool { !f.report.is_empty() }
+
 /// Asks everything again.
 pub fn Feed.refresh(mut f: Feed) {
     f.generation = 0
@@ -194,9 +197,14 @@ pub fn Feed.columns(f: Feed) -> Vec<Column> {
     out
 }
 
-/// The cell of row `r` under a title; empty when there is no such column.
+/// The cell of row `r` under a title; empty when there is no such column. A table that mixes kinds
+/// also knows the columns each row has in a table of its own kind.
 pub fn Feed.cell(f: Feed, r: u64, title: str) -> str {
     for k in 0..f.layout.columns.len() { if f.layout.columns[k].title == title && k < f.rows[r].cells.len() { return f.rows[r].cells[k].clone() } }
+    for p in f.parts {
+        if p.kind.whole() != f.rows[r].what { continue }
+        for i in 0..p.rows.len() { if p.rows[i].uid == f.rows[r].uid { return p.cell(i, title) } }
+    }
     ""
 }
 

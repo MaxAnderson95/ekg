@@ -1,0 +1,38 @@
+/// Whether a download left anything here. `kubectl cp` calls it a success when the path is not in the
+/// container at all, and most of the time ends before it passes on what tar said about it.
+namespace ekg.kubectl
+
+/// Nobody waits for more entries than this to be looked at.
+priv const MOST: u64 = 2000
+
+/// File systems may round a time down, some of them to whole seconds.
+priv const ROUNDING: i64 = 1_000_000_000
+
+/// Whether something at `path` or under it was written since `start`, in wall-clock nanoseconds. In
+/// a folder too big to look through the answer is yes, as kubectl said.
+priv fn has_arrived(path: str, start: i64) -> bool needs { std.sys.Fs } {
+    let left: Vec<str> = [path.clone()]
+    let seen: u64 = 0
+    while !left.is_empty() {
+        let one = left[left.len() - 1].clone()
+        left.truncate(left.len() - 1)
+        let s = std.sys.Fs.stat(one) catch { _ => continue }
+        if s.modified.ns >= start - ROUNDING { return true }
+        if s.kind is .Dir { for e in std.sys.Fs.list(one) catch { _ => continue } { if !(e.kind is .Symlink) { left.push("$one/${e.name}") } } }
+        seen += 1
+        if seen + left.len() > MOST { return true }
+    }
+    false
+}
+
+test "a download that left nothing is noticed" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d/sub")?
+        std.sys.Fs.write("/d/sub/f", [1])?
+        let then = std.sys.Fs.stat("/d/sub/f")?.modified.ns
+        assert has_arrived("/d", then) && has_arrived("/d/sub/f", then)
+        assert !has_arrived("/d", then + 5 * ROUNDING) && !has_arrived("/none", 0)
+        for i in 0u64..MOST { std.sys.Fs.write("/d/$i", [1])? }
+        assert has_arrived("/d", then + 5 * ROUNDING)
+    }
+}
