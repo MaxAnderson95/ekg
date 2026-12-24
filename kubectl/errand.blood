@@ -3,7 +3,7 @@
 namespace ekg.kubectl
 
 @derive(Copy, Eq, Show)
-pub enum Visit { Shell, Attach, Edit, Run }
+pub enum Visit { Shell, Attach, Edit, Copy, Run }
 
 /// bash where there is one, else sh.
 priv const SHELL: str = "command -v bash >/dev/null && exec bash || exec sh"
@@ -73,6 +73,18 @@ pub fn edit_session(t: ekg.kube.Target) -> Session {
     Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "", args: move args }
 }
 
+/// Copies a file or a folder into a container or out of it. `far` is the path in the container and
+/// `near` the one here.
+pub fn copy_session(pod: ekg.kube.Target, container: str, far: str, near: str, down: bool, keep_owner: bool) -> Session {
+    let there = "${pod.namespace_name}/${pod.name}:$far"
+    let (from, to) = if down { (there, near.clone()) } else { (near.clone(), there) }
+    Session {
+        visit: .Copy, about: if down { "$far of ${pod.label()} to $near" } else { "$near to $far of ${pod.label()}" }, banner: ""
+        // As many retries as K9s asks for: each goes on where the last one stopped.
+        args: ["cp", from, to, "-c", container.clone(), "--no-preserve=${!keep_owner}", "--retries=999"]
+    }
+}
+
 /// The editor to use, as `$KUBE_EDITOR`. kubectl runs it, and we listen to kubectl's stderr, so
 /// the editor's own goes straight to the terminal. The quotes make kubectl use a shell for that.
 pub fn editor_of(env: Vec<str>) -> str {
@@ -101,6 +113,13 @@ pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     if e.code < 0 { return ("Could not start ${e.about}", lines) }
     match e.visit {
         .Run => if e.code == 0 { ("", [e.about.clone()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
+        .Copy => {
+            // tar says what it could not copy, which kubectl passes on to stdout and may still call
+            // a success.
+            let bad: Vec<str> = []
+            for l in useful_lines("${e.printed}\n${e.said}") { if !l.contains("removing leading '/'") { bad.push(l.clone()) } }
+            if e.code == 0 && bad.is_empty() { ("", ["copied ${e.about}"]) } else { ("Not copied: ${e.about}", if bad.is_empty() { ["It ended with code ${e.code}."] } else { bad }) }
+        }
         .Edit => {
             if e.said.contains("stored to") { return ("Not applied: ${e.about}", lines) }
             if e.said.contains("cancelled") || e.said.contains("no changes") { return ("", ["nothing changed in ${e.about}"]) }
@@ -129,6 +148,10 @@ test "only real failures are reported after a session" {
     assert edit.verdict().0 == "Not applied: pod a" && edit.verdict().1.len() == 2
     edit.said = "Edit cancelled, no changes made.\n"
     assert edit.verdict().0.is_empty()
+    let copy = Ending { visit: .Copy, about: "/x", code: 0, seconds: 0, said: "tar: removing leading '/' from member names\n" }
+    assert copy.verdict() == ("", ["copied /x"])
+    copy.printed = "tar: /x: No such file or directory\n"
+    assert copy.verdict().0 == "Not copied: /x"
 }
 
 test "the editor is found in K9s's order" {

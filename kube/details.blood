@@ -13,8 +13,9 @@ pub struct Details {
     /// The one `kubectl.kubernetes.io/default-container` prefers.
     pub favourite: str = ""
     pub ports: Vec<Port> = []
-    /// K9s's own annotation for which ports to offer.
+    /// K9s's own annotations: which ports to offer, and which to forward without asking.
     pub wanted_ports: str = ""
+    pub auto_ports: str = ""
     pub replicas: u64 = 0
     pub paused: bool = false
     pub suspended: bool = false
@@ -47,19 +48,27 @@ priv fn read_containers(spec: std.json.Cursor, mut d: Details) fails { std.json.
     }
 }
 
+/// Reads what annotations say. Those of a template come after its owner's, and win.
+priv fn read_notes(meta: std.json.Cursor, mut d: Details) fails { std.json.Bad } {
+    let .Some(notes) = meta.opt_field("annotations")? else { return }
+    d.favourite = notes.str_or("kubectl.kubernetes.io/default-container", d.favourite)?
+    d.wanted_ports = notes.str_or("k9scli.io/port-forwards", d.wanted_ports)?
+    d.auto_ports = notes.str_or("k9scli.io/auto-port-forwards", d.auto_ports)?
+}
+
 /// Reads a pod, a service, a `scale`, or anything with a pod template in it.
 pub fn read_details(body: [u8]) -> Details fails { std.json.Bad } {
     let d = Details {}
     let root = std.json.Cursor.new(body)
-    if root.field("metadata")?.opt_field("annotations")? is .Some(notes) {
-        d.favourite = notes.str_or("kubectl.kubernetes.io/default-container", "")?
-        d.wanted_ports = notes.str_or("k9scli.io/port-forwards", "")?
-    }
+    read_notes(root.field("metadata")?, mut d)?
     let .Some(spec) = root.opt_field("spec")? else { return d }
     d.replicas = spec.u64_or("replicas", 0)?
     d.paused = spec.bool_or("paused", false)?
     d.suspended = spec.bool_or("suspend", false)?
-    if spec.opt_field("template")? is .Some(template) { read_containers(template.field("spec")?, mut d)? } else { read_containers(spec, mut d)? }
+    if spec.opt_field("template")? is .Some(template) {
+        if template.opt_field("metadata")? is .Some(meta) { read_notes(meta, mut d)? }
+        read_containers(template.field("spec")?, mut d)?
+    } else { read_containers(spec, mut d)? }
     if spec.opt_field("ports")? is .Some(found) {
         let each = found
         while each.next_elem()? is .Some(p) {
@@ -117,28 +126,48 @@ priv fn local_for(port: str) -> str {
     if n > 0 && n < 1024 { "${8000 + n}" } else { port.clone() }
 }
 
-/// What to offer in a port-forward: the remote ports and the local ones, comma-separated.
-pub fn Details.offer(d: Details) -> (str, str) {
+/// The remote ports and the local ones an annotation names, comma-separated. It is written
+/// `[container::][local:]port`, with commas between several. Those of containers other than `inside`
+/// are left out, unless that is empty.
+priv fn Details.read_ports(d: Details, note: str, inside: str) -> (str, str) {
     let remote: Vec<str> = []
     let local: Vec<str> = []
-    // `[container::][local:]port`, comma-separated.
-    for want in d.wanted_ports.split(",") {
+    for want in note.split(",") {
         let spec = want.trim()
         if spec.is_empty() { continue }
         let halves = spec.split("::")
+        let whose = if halves.len() > 1 { halves[0].clone() } else { "" }
+        if !inside.is_empty() && !whose.is_empty() && whose != inside { continue }
         let parts = halves[halves.len() - 1].split(":")
         let port = parts[parts.len() - 1].clone()
-        for p in d.ports { if p.name == port { port = "${p.number}" } }
-        local.push(if parts.len() > 1 { parts[0].clone() } else { local_for(port) })
+        for p in d.ports { if p.name == port && (whose.is_empty() || whose == p.container) { port = "${p.number}"; break } }
+        local.push(if parts.len() > 1 && !parts[0].is_empty() { parts[0].clone() } else { local_for(port) })
         remote.push(port)
-    }
-    if remote.is_empty() && !d.ports.is_empty() {
-        let n = "${d.ports[0].number}"
-        local.push(local_for(n))
-        remote.push(n)
     }
     (std.text.join(remote, ","), std.text.join(local, ","))
 }
+
+/// The declared ports, those of the container `inside` first.
+pub fn Details.ports_from(d: Details, inside: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for mine in [true, false] { for p in d.ports { if (p.container == inside) == mine { out.push(p.clone()) } } }
+    out
+}
+
+/// What to offer in a port-forward from a pod, or from one container when `inside` names it: the
+/// remote ports and the local ones.
+pub fn Details.offer(d: Details, inside: str) -> (str, str) {
+    let noted = d.read_ports(d.wanted_ports, inside)
+    if !noted.0.is_empty() { return noted }
+    let ports = d.ports_from(inside)
+    if ports.is_empty() || !inside.is_empty() && ports[0].container != inside { return ("", "") }
+    let n = "${ports[0].number}"
+    let l = local_for(n)
+    (n, l)
+}
+
+/// What to forward without asking; empty when nothing says so.
+pub fn Details.automatic(d: Details) -> (str, str) { d.read_ports(d.auto_ports, "") }
 
 /// Pairs local ports with remote ones the way kubectl takes them. A local port left out means any
 /// free one.
@@ -168,9 +197,17 @@ test "reads containers, ports and who is running" {
     let raw: [u8] = b"{\"metadata\":{\"annotations\":{\"k9scli.io/port-forwards\":\"web::9000:http, 53\"}},\"spec\":{\"initContainers\":[{\"name\":\"prep\",\"image\":\"i:1\"}],\"containers\":[{\"name\":\"web\",\"image\":\"w:1\",\"ports\":[{\"name\":\"http\",\"containerPort\":80},{\"containerPort\":53,\"protocol\":\"UDP\"}]},{\"name\":\"side\",\"image\":\"s:1\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"web\",\"state\":{\"running\":{\"startedAt\":\"x\"}}},{\"name\":\"side\",\"state\":{\"waiting\":{}}}]}}"
     let d = read_details(raw) catch { _ => Details {} }
     assert d.containers.len() == 3 && d.containers[2].init && d.running == ["web"] && d.ports.len() == 1
-    assert d.offer() == ("80,53", "9000,8053")
+    assert d.offer("") == ("80,53", "9000,8053") && d.offer("side") == ("53", "8053")
     d.wanted_ports = ""
-    assert d.offer() == ("80", "8080")
+    assert d.offer("") == ("80", "8080") && d.offer("side") == ("", "") && d.automatic().0.is_empty()
+    d.ports.push(Port { container: "side", name: "admin", number: 9090 })
+    assert d.offer("side") == ("9090", "9090") && d.ports_from("side")[0].name == "admin"
+}
+
+test "the annotations of a pod template win, and may name ports nobody declared" {
+    let raw: [u8] = b"{\"metadata\":{\"annotations\":{\"k9scli.io/port-forwards\":\"web::1:2\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"k9scli.io/auto-port-forwards\":\"web::9000:81,web::82\"}},\"spec\":{\"containers\":[{\"name\":\"web\"}]}}}}"
+    let d = read_details(raw) catch { _ => Details {} }
+    assert d.automatic() == ("81,82", "9000,8082") && d.offer("") == ("2", "1")
 }
 
 test "pairs ports and refuses what cannot be one" {

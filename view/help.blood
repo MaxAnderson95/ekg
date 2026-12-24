@@ -6,7 +6,7 @@ priv fn plan_words(p: Plan) -> str {
     match p {
         .Delete => "delete", .Kill => "delete without a grace period", .Scale => "scale", .Restart => "restart", .Image => "set images", .Rollback => "roll back"
         .Cordon => "cordon", .Uncordon => "uncordon", .Drain => "drain", .Trigger => "run now", .Suspend => "suspend or resume", .Resume => "resume"
-        .Shell => "shell", .Attach => "attach", .NodeShell => "shell on the node", .Forward => "port-forward", .CloseForward => "stop", .Edit => "edit", .Run => "run"
+        .Shell => "shell", .Attach => "attach", .NodeShell => "shell on the node", .Forward => "port-forward", .CloseForward => "stop", .Edit => "edit", .Copy => "copy files", .Sweep => "delete the finished ones", .Run => "run"
     }
 }
 
@@ -63,8 +63,8 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     out.push(("d", "describe"))
     out.push(("y", "YAML"))
     if pods || ekg.kube.picks_pods(k) { out.push(("l", "logs")); out.push(("p", "previous logs")) }
-    if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("F", "port-forward")) }
-    for code in "esaritcuF".chars() {
+    if k.plural == "containers" { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")); out.push(("F", "port-forward")) }
+    for code in "esaritczuF".chars() {
         if plan_for(k, code, false) is .Some(p) { let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
     }
     for code in "dkl".chars() {

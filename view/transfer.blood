@@ -1,0 +1,64 @@
+/// `t`: copying files between a container and this machine. What is asked, and what kubectl is
+/// then told to do.
+namespace ekg.view
+
+/// The question for a pod whose `containers` run; `inside` is the one to start on.
+priv fn transfer_dialog(about: str, containers: Vec<str>, inside: str) -> Dialog {
+    let d = Dialog.ask("Copy files: $about", ["A whole folder may be copied too. Files that are already there are replaced. A path on this machine starts from where ekg was started."], "Copy")
+    let pick: u64 = 0
+    for i in 0..containers.len() { if containers[i] == inside { pick = i } }
+    d.add_choice("Direction", ["Download from the container", "Upload to the container"], 0)
+    d.add_choice("Container", containers.clone(), pick)
+    d.add_text("Path in the container", "")
+    d.add_text("Path on this machine", "")
+    d.add_check("Keep owner and permissions", true)
+    d
+}
+
+/// The last part of a path, whether or not a slash follows it.
+priv fn last_part(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path[end - 1..end] == "/" { end -= 1 }
+    let whole = path[0..end].clone()
+    let parts = whole.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Where a download goes. kubectl wants the file's own name, not just the folder.
+priv fn landing(near: str, far: str) -> str {
+    let name = last_part(far)
+    if near.is_empty() { return "./$name" }
+    if near.ends_with("/") { return "$near$name" }
+    let last = last_part(near)
+    if last == "." || last == ".." || near == "~" { "$near/$name" } else { near.clone() }
+}
+
+/// The copy that was agreed to, or the field that makes no sense and why.
+priv fn transfer_of(pod: ekg.kube.Target, containers: Vec<str>, d: Dialog) -> Result<ekg.kubectl.Session, (u64, str)> {
+    let down = d.picked(0) == 0
+    let far = d.text(2)
+    let near = d.text(3)
+    if far.is_empty() { return .Err((2, "Which path in the container?")) }
+    if down && last_part(far).is_empty() { return .Err((2, "Which folder? All of / is too much.")) }
+    if !down && near.is_empty() { return .Err((3, "Which file or folder here?")) }
+    if near.contains(":") { return .Err((3, "kubectl cannot copy to or from a path with a colon in it.")) }
+    .Ok(ekg.kubectl.copy_session(pod, containers[d.picked(1)], far, if down { landing(near, far) } else { near }, down, d.is_checked(4)))
+}
+
+test "a download lands under its own name when only a folder is given" {
+    let cases: Vec<(str, str)> = [("", "./hosts"), ("/tmp/", "/tmp/hosts"), (".", "./hosts"), ("a/..", "a/../hosts"), ("~", "~/hosts"), ("/tmp/h", "/tmp/h")]
+    for c in cases { assert landing(c.0, "/etc/hosts") == c.1 }
+    assert last_part("/var/log/") == "log" && last_part("x") == "x" && last_part("/") == ""
+}
+
+test "a copy says both ends the way kubectl reads them" {
+    let pod = ekg.kube.Target { kind: ekg.kube.Kind { plural: "pods" }, namespace_name: "web", name: "api", uid: "" }
+    let d = transfer_dialog("web/api", ["a", "b"], "b")
+    assert transfer_of(pod, ["a", "b"], d) is .Err(_)
+    d.fields[2].text = "/etc/hosts"
+    if transfer_of(pod, ["a", "b"], d) is .Ok(s) { assert s.args[1] == "web/api:/etc/hosts" && s.args[2] == "./hosts" && s.args[4] == "b" && s.args[5] == "--no-preserve=false" } else { assert false }
+    d.fields[0].pick = 1
+    assert transfer_of(pod, ["a", "b"], d) is .Err(_)
+    d.fields[3].text = "~/h"
+    if transfer_of(pod, ["a", "b"], d) is .Ok(s) { assert s.args[1] == "~/h" && s.args[2] == "web/api:/etc/hosts" } else { assert false }
+}

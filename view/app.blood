@@ -385,6 +385,12 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
     let .Some(at) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }
     let kind = kind_of(a, i, at)
     if !a.actions.wants(kind, code, ctrl) { return false }
+    if a.actions.takes_page(kind, code, ctrl) {
+        let all: Vec<ekg.kube.Row> = []
+        for r in a.feeds[i].rows { if r.what == a.feeds[i].rows[at].what && a.pages[top].table.has(r) { all.push(r.clone()) } }
+        a.actions.sweep(kind, all, a.pages[top].table.title)
+        return true
+    }
     let (which, hidden) = a.pages[top].table.targets(a.feeds[i].rows)
     let marked: Vec<ekg.kube.Row> = []
     for r in which {
@@ -396,13 +402,13 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
     true
 }
 
-/// A shell, attaching or a port-forward from the list of a pod's containers.
+/// A shell, attaching, copying files or a port-forward from the list of a pod's containers.
 priv fn App.act_on_container(mut a: App, code: u32, ctrl: bool) -> bool {
-    if ctrl || code != 's' && code != 'a' && code != 'F' { return false }
+    if ctrl || code != 's' && code != 'a' && code != 't' && code != 'F' { return false }
     let .Some(c) = a.container_here() else { return false }
     let .Some(pods) = a.catalog.find("pods") else { return false }
     let row = ekg.kube.Row { namespace_name: c.namespace_name.clone(), name: c.pod.clone() }
-    if code == 'F' { a.actions.begin(pods, [row.clone()], 0, row, code, ctrl); return true }
+    if code == 'F' || code == 't' { a.actions.begin_inside(pods, row, c.container, code); return true }
     a.actions.enter(ekg.kube.Target { kind: pods, namespace_name: c.namespace_name, name: c.pod, uid: "" }, c.container, code == 'a')
     true
 }
