@@ -25,10 +25,24 @@ pub struct Flags {
     as_group: Vec<str>,
     @cli.Command(help: "Do not check the server's certificate")
     insecure_skip_tls_verify: bool,
+    @cli.Command(value_name: "FILE", help: "Client certificate for the API server")
+    client_certificate: Option<str>,
+    @cli.Command(value_name: "FILE", help: "Client key for the API server")
+    client_key: Option<str>,
+    @cli.Command(value_name: "FILE", help: "Certificate authority of the API server")
+    certificate_authority: Option<str>,
+    @cli.Command(value_name: "DIR", help: "Where to save tables, logs and YAML")
+    screen_dump_dir: Option<str>,
+    @cli.Command(help: "Start without the line of keys at the bottom")
+    headless: bool,
+    @cli.Command(help: "Start without the way here at the bottom")
+    crumbsless: bool,
     @cli.Command(help: "Refuse every change to the cluster")
     readonly: bool,
     @cli.Command(help: "Allow changes even when the config says read-only")
     write: bool,
-    @cli.Command(positional: true, value_name: "info|version", help: "Print where the settings come from, or the version")
+    @cli.Command(positional: true, value_name: "info|version|completion", help: "Print where the settings come from, the version, or completions for a shell")
     what: Option<str>,
+    @cli.Command(positional: true, value_name: "bash|zsh|fish", help: "The shell to print completions for")
+    shell: Option<str>,
 }

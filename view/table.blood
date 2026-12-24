@@ -352,8 +352,16 @@ pub struct Frame {
     pub context: str
     pub state: ekg.kube.FeedState
     pub problem: str
+    /// When these rows were true, as `Feed.as_of` says it.
+    pub as_of: i64 = 0
     pub now: i64
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
+    /// The keys worth knowing on a table, for the bottom line; a text brings its own.
+    pub hints: Vec<Hint> = []
+    /// The way here, at the end of the bottom line. Empty for none.
+    pub crumbs: str = ""
+    /// Without the bottom line, unless something is typed there.
+    pub bare: bool = false
 }
 
 priv const GAP: u64 = 2
@@ -410,7 +418,7 @@ priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f
     let x = terminal.put_str(mut g, 1, 0, title, terminal.style_full(p.strong, .Default, terminal.ATTR_BOLD))
     x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
     let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
-        match f.state { .Live => ("", p.muted), .Loading => ("loading", p.busy), .Stale => ("disconnected", p.bad) }
+        match f.state { .Live => ("", p.muted), .Loading => (if f.as_of > 0 { "as of ${age_text(f.now - f.as_of)} ago, loading" } else { "loading" }, p.busy), .Stale => ("disconnected", p.bad) }
     }
     if x + 2 < g.cols { let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone)) }
     let where_len = f.context.str_width()
@@ -423,7 +431,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)
     if g.rows < 5 || g.cols < 20 { return }
-    t.page = g.rows - 3
+    let bare = f.bare && !t.typing && t.filter.is_empty()
+    t.page = if bare { g.rows - 2 } else { g.rows - 3 }
     t.now = f.now
     follow(mut t)
     let muted = terminal.style_fg(p.muted)
@@ -527,9 +536,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
         if t.typing { terminal.set_cursor(mut g, next, foot, true) }
         if !t.sieve.problem.is_empty() && next + 3 < g.cols { let _ = terminal.put_str_clipped(mut g, next + 2, foot, g.cols - next - 3, "not a pattern yet: ${t.sieve.problem}", terminal.style_fg(p.bad)) }
-    } else {
-        let _ = terminal.put_str_clipped(mut g, 1, foot, g.cols - 1, "/ filter   j k move   g G ends   q quit", muted)
-    }
+    } else if !bare { paint_hints(mut g, f.hints, f.crumbs, p) }
 }
 
 priv fn heat(sense: ekg.kube.Sense, s: str, p: Palette) -> terminal.Color {

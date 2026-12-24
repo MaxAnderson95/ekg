@@ -120,7 +120,7 @@ priv fn dial(mut l: Link, now: u64) needs { std.sys.Net, ekg.net.tls.Native } {
 
 /// Moves everything along without waiting, appending what arrived to `events`. Answers whether
 /// more is already there to read.
-pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, now: u64, mut events: Vec<ekg.net.Event>) -> bool needs { std.sys.Clock, std.sys.Net, ekg.net.tls.Native } {
+pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, now: u64, mut events: Vec<ekg.net.Event>) -> bool needs { std.sys.Clock, std.sys.Net, ekg.net.tls.Native, std.os.Libc } {
     while (answers.try_recv()) is .Ok(answer) {
         if answer.serial != l.serial { continue }
         l.asking = false

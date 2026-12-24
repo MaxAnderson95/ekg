@@ -79,6 +79,13 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     out
 }
 
+/// What fits on the bottom line of a table.
+priv fn table_hints(a: App, k: ekg.kube.Kind) -> Vec<Hint> {
+    let out: Vec<Hint> = [Hint { text: "? help" }, Hint { text: ": go to" }, Hint { text: "/ filter" }]
+    for pair in keys_of(a, k) { if !pair.0.is_empty() { out.push(Hint { text: "${pair.0} ${pair.1}" }) } }
+    out
+}
+
 priv fn open_help(mut a: App) -> Wish {
     let top = a.pages.len() - 1
     let kind = a.pages[top].kind.clone()
@@ -94,14 +101,14 @@ priv fn open_help(mut a: App) -> Wish {
         h.keys(sorts, false)
         h.heading("Table")
         h.keys([
-            ("/", "filter: words, !not, -f fuzzy, -l app=x"), ("Esc", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
+            ("/", "filter: words, !not, -f fuzzy, -l app=x"), ("Esc q", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
             ("Ctrl-W", "every column"), ("Ctrl-Z", "only what has problems"), ("w", "the same kind in its namespace"), ("0", "all namespaces"), ("1-9", "favourite namespaces")
             ("c n", "copy the name, the namespace"), ("Ctrl-S", "save as CSV"), ("Ctrl-R", "ask again")
         ], false)
     }
     h.heading("Everywhere")
     h.keys([
-        (":", "command"), ("?", "this page"), ("j k ↑ ↓", "move"), ("g G", "first, last"), ("Ctrl-F Ctrl-B", "page down, up"), ("[ ]", "earlier, later command"), ("-", "last command"), ("f", "port-forwards")
+        (":", "command"), ("?", "this page"), ("Ctrl-E", "the key line on and off"), ("Ctrl-G", "the way here on and off"), ("j k ↑ ↓", "move"), ("g G", "first, last"), ("Ctrl-F Ctrl-B", "page down, up"), ("[ ]", "earlier, later command"), ("-", "last command"), ("f", "port-forwards")
         ("Ctrl-A", "every kind and its short names"), ("Ctrl-C", "quit")
     ], false)
     let mine: Vec<(str, str)> = []

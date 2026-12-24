@@ -40,7 +40,7 @@ pub fn Ahead.look(mut a: Ahead, mut l: ekg.kube.Link, at: Option<(Subject, str)>
     if a.path != path { a.path = path.clone(); a.since = now; a.done = false }
     if a.done || now < a.since + REST_NS { return }
     a.done = true
-    if version.is_empty() || !s.kind.can("get") || s.kind.plural == "secrets" { return }
+    if !s.kind.can("get") || s.kind.plural == "secrets" { return }
     for k in a.kept { if k.path == path && k.version == version { return } }
     a.kept.retain { k => k.path != path }
     if a.kept.len() >= KEPT { let _ = try a.kept.remove(0) }
@@ -82,8 +82,11 @@ pub fn Ahead.take(mut a: Ahead, path: str, version: str, form: Form) -> ekg.kube
 }
 
 test "a copy counts only for the version it was asked for" {
-    let done = ekg.kube.Fetch { stream: 3, status: 200, ended: true }
-    let coming = ekg.kube.Fetch { stream: 5 }
+    let done = ekg.kube.Fetch.none()
+    done.stream = 3
+    done.ended = true
+    let coming = ekg.kube.Fetch.none()
+    coming.stream = 5
     let a = Ahead { kept: [Early { path: "/p", version: "7", yaml: done.clone(), json: coming, message: ekg.kube.Fetch.none() }] }
     assert a.take("/p", "8", .Yaml).stream == 0 && a.take("/q", "7", .Yaml).stream == 0
     assert a.take("/p", "7", .Yaml).stream == 3 && a.take("/p", "7", .Yaml).stream == 3
