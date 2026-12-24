@@ -49,8 +49,9 @@ seen working against the live cluster and compared with `kubectl`. `dev/latency.
 times launch and keypresses, `dev/first_paint.py` the first rows, `dev/switch.py` going to another kind, and `dev/proxy.py` puts a slow link or a CONNECT
 proxy in between. `dev/fault/main.go` is an API server that misbehaves: refusals, GOAWAY, watches that end at once. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
 
-The test cluster is `KUBECONFIG=/tmp/opencode/kind/kubeconfig` (kind, two nodes, about 5,000 pods). It is
-shared: make your own namespace for anything you change or delete.
+Test on a throwaway [kind](https://kind.sigs.k8s.io) cluster, never on one somebody uses, and set
+`K9S_CONFIG_DIR` to an empty folder so that your own K9s settings stay out of it. Speed only shows with
+many objects: the timings in the README are from about 4,900 pods.
 
 ## Blood traps met here
 
