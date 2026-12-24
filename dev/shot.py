@@ -1,5 +1,5 @@
 """Turns `tmux capture-pane -e -p` text on stdin into a PNG: shot.py OUT.png COLS ROWS < TEXT"""
-import html, os, re, subprocess, sys, tempfile
+import html, os, re, shutil, subprocess, sys, tempfile
 
 out, cols, rows = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 FG, BG = "#d1d5db", "#0f1218"
@@ -52,9 +52,10 @@ for part in re.split(r"(\x1b\[[0-9;]*m)", sys.stdin.read()):
             fg = BASIC[c - 90]
 
 page = f"""<meta charset=utf8><style>body{{margin:0;background:{BG};padding:14px}}
-pre{{margin:0;font:15px/20px 'JetBrains Mono','DejaVu Sans Mono','Liberation Mono',monospace;color:{FG}}}</style><pre>{''.join(body)}</pre>"""
+pre{{margin:0;font:15px/20px 'JetBrains Mono',Menlo,'DejaVu Sans Mono','Liberation Mono',monospace;color:{FG}}}</style><pre>{''.join(body)}</pre>"""
+chrome = shutil.which("google-chrome") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 with tempfile.TemporaryDirectory() as folder:
     path = f"{folder}/page.html"
     open(path, "w").write(page)
-    subprocess.run(["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={folder}/profile", "--force-device-scale-factor=1.5",
+    subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={folder}/profile", "--force-device-scale-factor=1.5",
                     f"--window-size={cols * 9 + 34},{rows * 20 + 28}", f"--screenshot={out}", f"file://{path}"], check=True, capture_output=True)

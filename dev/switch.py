@@ -1,7 +1,7 @@
 """Time from typing a command until text matching AFTER is on the screen, over RUNS launches, three
 seconds after BEFORE showed. Also prints the resident memory by then.
 Usage: switch.py BEFORE COMMAND AFTER RUNS PROGRAM [ARGS...]"""
-import fcntl, os, pty, re, select, signal, struct, sys, termios, time
+import fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
 before, command, after = re.compile(sys.argv[1].encode()), sys.argv[2].encode(), re.compile(sys.argv[3].encode())
 runs, argv = int(sys.argv[4]), sys.argv[5:]
@@ -34,7 +34,7 @@ for _ in range(runs):
     os.write(fd, b"\r")
     if until(fd, after, 20):
         times.append((time.time() - start) * 1000)
-    memory.append(int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{pid}/status").read())[1]) / 1024)
+    memory.append(int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)])) / 1024)
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
 print("ms:", " ".join(f"{t:.0f}" for t in sorted(times)), " MiB:", " ".join(f"{m:.0f}" for m in memory))
