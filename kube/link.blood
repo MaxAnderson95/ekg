@@ -1,0 +1,168 @@
+/// Keeps us connected to one cluster: signs in, dials, renews credentials before they run out,
+/// and dials again when the connection dies. Views only send requests and watch `generation`.
+namespace ekg.kube
+
+priv const SECOND: u64 = 1_000_000_000
+/// A credential is renewed this many seconds before it stops working.
+priv const RENEW_EARLY: i64 = 60
+priv const LONGEST_WAIT: u64 = 10 * SECOND
+
+pub struct Ask { config: Config, context: str, serial: u64 }
+pub struct Answer { serial: u64, got: Result<Access, str> }
+
+/// Does the slow sign-in work (credential plugins, DNS) on another thread until `asks` closes.
+pub fn sign_in_desk(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Process, std.sys.Dns } {
+    loop {
+        let ask = asks.recv() catch { _ => return }
+        let got: Result<Access, str> = try { .Ok(ask.config.access(ask.context)?) } catch { Error { detail } => .Err(detail) }
+        let _ = answers.send(Answer { serial: ask.serial, got: move got })
+    }
+}
+
+pub linear struct Link {
+    pub context: str
+    /// Goes up with every new connection. Streams from an older one are gone, so whoever had
+    /// some asks again.
+    pub generation: u64
+    /// Why we are not connected; empty while all is well.
+    pub problem: str
+    priv config: Config
+    /// None or one: Blood changes a list's element in place, but not an option's payload.
+    priv client: Vec<ekg.net.Client>
+    priv access: Option<Access>
+    priv asking: bool
+    /// Tells answers for this context from those for one we have left.
+    priv serial: u64
+    priv tries: u64
+    priv retry_at: u64
+}
+
+pub fn Link.new(config: Config, context: str) -> Link {
+    Link {
+        context: context.clone(), generation: 0, problem: "", config: config.clone(), client: std.Vec.new_linear<ekg.net.Client>(), access: .None,
+        asking: false, serial: 0, tries: 0, retry_at: 0
+    }
+}
+
+pub fn Link.is_up(l: Link) -> bool { !l.client.is_empty() && l.tries == 0 }
+
+/// 0 at first, then half a second doubling to ten.
+priv fn pause(tries: u64) -> u64 {
+    if tries <= 1 { return 0 }
+    if tries > 6 { return LONGEST_WAIT }
+    let wait = (SECOND / 2) << (tries - 2)
+    if wait > LONGEST_WAIT { LONGEST_WAIT } else { wait }
+}
+
+priv fn drop_client(mut l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
+    let old = std.mem.replace(mut l.client, std.Vec.new_linear<ekg.net.Client>())
+    std.Vec.drain_with<ekg.net.Client>(move old) { move c => ekg.net.Client.close(move c) }
+}
+
+priv fn failed(mut l: Link, why: str, now: u64) {
+    l.problem = why.clone()
+    l.tries += 1
+    l.retry_at = now + pause(l.tries)
+}
+
+priv fn ask(mut l: Link, asks: std.sync.Channel<Ask>) {
+    l.asking = true
+    l.serial += 1
+    let _ = asks.send(Ask { config: l.config.clone(), context: l.context.clone(), serial: l.serial })
+}
+
+/// Leaves for another context. Nothing blocks; the next `turn` starts signing in.
+pub fn Link.switch_to(mut l: Link, context: str) needs { std.sys.Net, ekg.net.tls.Native } {
+    drop_client(mut l)
+    l.context = context.clone()
+    l.access = .None
+    l.asking = false
+    l.serial += 1
+    l.tries = 0
+    l.retry_at = 0
+    l.problem = ""
+}
+
+/// Queues a request, answering its stream, or 0 while there is no connection.
+pub fn Link.send(mut l: Link, r: ekg.net.Request) -> u32 {
+    if l.client.is_empty() { 0 } else { l.client[0].send(r) catch { _ => 0 } }
+}
+
+pub fn Link.cancel(mut l: Link, stream: u32) {
+    if stream != 0 && !l.client.is_empty() { l.client[0].cancel(stream) }
+}
+
+/// The socket to poll, if any, and whether it also waits to write.
+pub fn Link.waits_on(l: Link) -> Option<(i32, bool)> {
+    if l.client.is_empty() { .None } else { .Some((l.client[0].raw_fd(), l.client[0].wants_write())) }
+}
+
+/// The longest the owner may sleep, in milliseconds, before calling `turn` again.
+pub fn Link.patience(l: Link, now: u64) -> i32 {
+    if l.asking { return 10 }
+    if !l.client.is_empty() { return 1000 }
+    if l.retry_at <= now { return 0 }
+    let left = (l.retry_at - now) / 1_000_000 + 1
+    if left > 1000 { 1000 } else { left.to_i32() }
+}
+
+priv fn dial(mut l: Link, now: u64) needs { std.sys.Net, ekg.net.tls.Native } {
+    drop_client(mut l)
+    let made: Result<ekg.net.Client, ekg.net.Error> = if l.access is .Some(a) { try ekg.net.Client.dial(a.target) } else { return }
+    match move made {
+        .Ok(c) => { std.Vec.push_linear<ekg.net.Client>(mut l.client, move c); l.generation += 1 }
+        .Err(e) => failed(mut l, e.detail, now)
+    }
+}
+
+/// Moves everything along without waiting, appending what arrived to `events`. Answers whether
+/// more is already there to read.
+pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, now: u64, mut events: Vec<ekg.net.Event>) -> bool needs { std.sys.Clock, std.sys.Net, ekg.net.tls.Native } {
+    while (answers.try_recv()) is .Ok(answer) {
+        if answer.serial != l.serial { continue }
+        l.asking = false
+        match answer.got {
+            .Ok(access) => {
+                // A fresh token serves the open connection; a fresh certificate needs a new one.
+                let keep = if l.access is .Some(a) { !l.client.is_empty() && a.target.tls.cert == access.target.tls.cert } else { false }
+                let token = access.target.token.clone()
+                l.access = .Some(access.clone())
+                if keep { l.client[0].set_token(token) } else { dial(mut l, now) }
+            }
+            .Err(why) => failed(mut l, why, now)
+        }
+    }
+    let soon = std.time.wall_ns() / 1_000_000_000 + RENEW_EARLY
+    let stale = if l.access is .Some(a) { a.expires != 0 && a.expires < soon } else { true }
+    if l.client.is_empty() {
+        if l.asking || now < l.retry_at { return false }
+        // The first redial trusts what we signed in with; after that, sign in from scratch.
+        if stale || l.tries > 1 { ask(mut l, asks); return false }
+        dial(mut l, now)
+    } else if stale && !l.asking && now >= l.retry_at { ask(mut l, asks) }
+
+    let before = events.len()
+    if l.client.is_empty() { return false }
+    let went: Result<bool, ekg.net.Error> = try l.client[0].pump(now, mut events)
+    for i in before..events.len() {
+        // The server no longer believes us: forget the credential.
+        if events[i] is .Head { status: 401, .. } && !l.asking { l.access = .None; l.problem = "the server rejected our credentials" }
+    }
+    match went {
+        .Ok(more) => {
+            if events.len() > before && l.access is .Some(_) { l.tries = 0; l.problem = "" }
+            more
+        }
+        .Err(e) => { drop_client(mut l); failed(mut l, e.detail, now); false }
+    }
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
+    let Link { client, .. } = move l
+    std.Vec.drain_with<ekg.net.Client>(move client) { move c => ekg.net.Client.close(move c) }
+}
+
+test "waits longer after each failure, up to ten seconds" {
+    assert pause(1) == 0 && pause(2) == SECOND / 2 && pause(4) == 2 * SECOND
+    assert pause(6) == 8 * SECOND && pause(7) == LONGEST_WAIT && pause(500) == LONGEST_WAIT
+}

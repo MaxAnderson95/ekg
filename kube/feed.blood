@@ -26,6 +26,8 @@ pub struct Feed {
     pub revision: u64 = 0
     pub problem: str = ""
     priv version: str = ""
+    /// The connection our streams belong to.
+    priv generation: u64 = 0
     priv page: Body = Body {}
     priv full: Body = Body {}
     priv watch: Body = Body {}
@@ -33,11 +35,22 @@ pub struct Feed {
 
 pub fn Feed.new(path: str) -> Feed { Feed { path: path.clone() } }
 
-pub fn Feed.start(mut f: Feed, mut c: ekg.net.Client) fails { ekg.net.Error } {
+pub fn Feed.start(mut f: Feed, mut l: Link) {
     f.state = .Loading
-    f.page = Body { stream: c.send(ekg.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO })? }
-    f.full = Body { stream: c.send(ekg.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true })? }
+    f.page = Body { stream: l.send(ekg.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO }) }
+    f.full = Body { stream: l.send(ekg.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true }) }
     f.watch = Body {}
+}
+
+/// Asks for what is missing after a new connection: everything the first time, and afterwards
+/// only the changes since the last one we saw, so the rows never leave the screen.
+pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
+    if f.generation == l.generation { return }
+    f.generation = l.generation
+    f.page = Body {}
+    f.full = Body {}
+    f.watch = Body {}
+    if f.version.is_empty() { f.start(mut l) } else { open_watch(mut f, mut l) }
 }
 
 priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
@@ -113,13 +126,13 @@ priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
     } catch { _ => .None }
 }
 
-priv fn open_watch(mut f: Feed, mut c: ekg.net.Client) fails { ekg.net.Error } {
+priv fn open_watch(mut f: Feed, mut l: Link) {
     let path = "${f.path}?watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}"
-    f.watch = Body { stream: c.send(ekg.net.Request { path, accept: "$PROTO;stream=watch" })? }
+    f.watch = Body { stream: l.send(ekg.net.Request { path, accept: "$PROTO;stream=watch" }) }
 }
 
 /// Takes an event if it belongs to this feed.
-pub fn Feed.on_event(mut f: Feed, mut c: ekg.net.Client, e: ekg.net.Event) -> bool fails { ekg.net.Error } {
+pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
     match e {
         .Head { stream, status, gzip } => {
             if stream == f.page.stream { f.page.status = status; f.page.gzip = gzip }
@@ -132,7 +145,7 @@ pub fn Feed.on_event(mut f: Feed, mut c: ekg.net.Client, e: ekg.net.Event) -> bo
             else if stream == f.full.stream { f.full.raw.append_copy(bytes) }
             else if stream == f.watch.stream {
                 f.watch.raw.append_copy(bytes)
-                if f.watch.status == 200 && !take_events(mut f) { f.start(mut c)? }
+                if f.watch.status == 200 && !take_events(mut f) { f.start(mut l) }
             }
             else { return false }
         }
@@ -155,11 +168,11 @@ pub fn Feed.on_event(mut f: Feed, mut c: ekg.net.Client, e: ekg.net.Event) -> bo
                 f.version = take_list(mut f, body)
                 f.state = .Live
                 f.problem = ""
-                open_watch(mut f, mut c)?
+                open_watch(mut f, mut l)
             } else if stream == f.watch.stream {
                 // Servers close watches every few minutes; carry on from the last version seen.
-                if f.watch.status == 200 { open_watch(mut f, mut c)? }
-                else if f.watch.status == 410 { f.start(mut c)? }
+                if f.watch.status == 200 { open_watch(mut f, mut l) }
+                else if f.watch.status == 410 { f.start(mut l) }
                 else {
                     f.state = .Stale
                     f.problem = "the server refused to watch this (${f.watch.status})"
@@ -172,8 +185,8 @@ pub fn Feed.on_event(mut f: Feed, mut c: ekg.net.Client, e: ekg.net.Event) -> bo
 }
 
 /// Stops the feed's requests; the rows stay.
-pub fn Feed.stop(mut f: Feed, mut c: ekg.net.Client) {
-    for id in [f.page.stream, f.full.stream, f.watch.stream] { if id != 0 { c.cancel(id) } }
+pub fn Feed.stop(mut f: Feed, mut l: Link) {
+    for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
     f.page = Body {}
     f.full = Body {}
     f.watch = Body {}

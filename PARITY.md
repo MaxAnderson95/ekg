@@ -7,8 +7,8 @@ The bar is what someone administering a cluster would miss. Left out on purpose:
 vulnerability scans, the charts view, and the browser for saved screens.
 
 ## Foundation
-- [ ] Reconnect after a dropped connection, with backoff, keeping rows on screen
-- [ ] Renew plugin credentials before they expire, without freezing the screen
+- [x] Reconnect after a dropped connection, with backoff, keeping rows on screen
+- [x] Renew plugin credentials before they expire, without freezing the screen
 - [ ] Sign-in: client certificate, token, token file, credential plugin
 - [ ] Every resource type the server offers, custom resources included
 - [ ] Contexts: list, switch, rename, delete

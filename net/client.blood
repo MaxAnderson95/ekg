@@ -8,6 +8,9 @@ namespace ekg.net
 priv const PUMP_BUDGET: u64 = 262_144
 priv const READ_SIZE: u64 = 65_536
 priv const STREAM_WINDOW: u32 = 8_388_608
+/// Silence for this long gets a ping, and as long again without an answer ends the connection.
+/// A laptop that slept, or a VPN that dropped, leaves a socket that never reports an error.
+priv const QUIET_NS: u64 = 10_000_000_000
 
 pub struct Error { pub detail: str }
 
@@ -46,11 +49,15 @@ pub linear struct Client {
     priv token: str
     /// Why the connection could not even be started; `pump` reports it.
     priv refused: str
+    priv heard: u64
+    priv pinged: bool
 }
 
 pub struct Target {
     pub host: str
     pub port: u16
+    /// Filled in by `Target.resolve`, which may block; `dial` never does.
+    pub addr: Option<std.sys.SocketAddr> = .None
     pub token: str = ""
     pub tls: tls.Config
 }
@@ -84,10 +91,15 @@ priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.D
     std.sys.SocketAddr.v6(v6, port)
 }
 
+/// Looks the host up. Can take seconds when DNS is unwell, so it belongs off the screen's thread.
+pub fn Target.resolve(mut t: Target) needs { std.sys.Dns } fails { Error } {
+    t.addr = .Some(address_of(t.host, t.port)?)
+}
+
 priv struct Started { fd: std.os.Fd, phase: Phase }
 
-priv fn start(target: Target) -> Started needs { std.sys.Net, std.sys.Dns } fails { Error } {
-    let addr = address_of(target.host, target.port)?
+priv fn start(target: Target) -> Started needs { std.sys.Net } fails { Error } {
+    let .Some(addr) = target.addr else { fail Error { detail: "${target.host} was never looked up" } }
     let started = try { std.sys.Net.connect_start(addr)? } catch {
         e => fail io_error("${target.host}:${target.port}", e)
     }
@@ -100,7 +112,7 @@ priv fn start(target: Target) -> Started needs { std.sys.Net, std.sys.Dns } fail
 /// Starts the connection and returns at once. It never fails here: whatever goes wrong, from an
 /// unknown host to a rejected certificate, is the next `pump`'s error, so there is one place to
 /// recover. Requests may be queued straight away.
-pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, tls.Native } fails { Error } {
+pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } fails { Error } {
     let refused = ""
     let started: Result<Started, Error> = try start(target)
     let begun = match move started {
@@ -127,7 +139,7 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, t
     let h2 = http.H2Conn.open(.Client, config, mut tx)
     Client {
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
-        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), refused
+        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), refused, heard: 0, pinged: false
     }
 }
 
@@ -172,6 +184,9 @@ pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
     c.want_write = true
     id
 }
+
+/// Uses a renewed token from the next request on. Streams already open keep running.
+pub fn Client.set_token(mut c: Client, token: str) { c.token = token.clone() }
 
 /// Stops caring about a stream: a watch whose view is gone, a log follow that ended.
 pub fn Client.cancel(mut c: Client, stream: u32) {
@@ -239,11 +254,24 @@ priv fn decode(mut c: Client, mut events: Vec<Event>) fails { Error } {
     c.at = 0
 }
 
+/// Notices a peer that has silently gone away.
+priv fn check_pulse(mut c: Client, now: u64) fails { Error } {
+    if c.heard == 0 { c.heard = now }
+    if now < c.heard + QUIET_NS { return }
+    if now >= c.heard + 2 * QUIET_NS { fail Error { detail: "${c.authority} stopped answering" } }
+    if c.pinged || !(c.phase is .Open) { return }
+    c.pinged = true
+    // A PING frame: 8 bytes long, type 6, no flags, stream 0. The connection has no call for it.
+    c.tx.push_bytes(b"\x00\x00\x08\x06\x00\x00\x00\x00\x00ekgpulse")
+    c.want_write = true
+}
+
 /// Moves whatever can move without waiting. Answers whether more input may already be waiting,
 /// in which case the owner should come back without polling.
-pub fn Client.pump(mut c: Client, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native } fails { Error } {
+pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native } fails { Error } {
     if !c.refused.is_empty() { fail Error { detail: c.refused.clone() } }
     c.want_write = false
+    check_pulse(mut c, now)?
     if c.phase is .Dialing {
         std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(c.authority, e) }
         c.phase = .Handshaking
@@ -268,7 +296,7 @@ pub fn Client.pump(mut c: Client, mut events: Vec<Event>) -> bool needs { std.sy
         let got: u64 = if step is .Done(n) { n } else { 0 }
         c.rx.truncate(start + got)
         match step {
-            .Done(n) => taken += n
+            .Done(n) => { taken += n; c.heard = now; c.pinged = false }
             .WantRead => break false
             .WantWrite => { c.want_write = true; break false }
             .Closed => {

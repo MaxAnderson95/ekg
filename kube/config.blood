@@ -40,6 +40,8 @@ pub struct Config {
     pub current: str = ""
     priv clusters: Map<str, Cluster> = Map.new()
     priv users: Map<str, User> = Map.new()
+    /// Our environment as `NAME=value`, for credential plugins, which run off the main thread.
+    priv env: Vec<str> = []
 }
 
 /// What `connect` needs, with credentials already fetched.
@@ -137,6 +139,11 @@ pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Error }
     let listed = std.sys.Env.var("KUBECONFIG") ?? ""
     let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
     let c = Config {}
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? ""
+        let value = entry.value.to_str() ?? ""
+        if !name.is_empty() { c.env.push("$name=$value") }
+    }
     let read: u64 = 0
     for f in files {
         if f.is_empty() { continue }
@@ -157,15 +164,10 @@ priv fn read_pem(inline: str, file: str) -> str needs { std.sys.Fs } fails { Err
 priv struct Credential { token: str, cert: str, key: str, expires: i64 }
 
 /// Runs a credential plugin (`aws eks get-token`, `kubelogin`, ...) and reads its answer.
-priv fn run_plugin(p: ExecPlugin, cluster: Cluster) -> Credential needs { std.sys.Process, std.sys.Env } fails { Error } {
+priv fn run_plugin(p: ExecPlugin, cluster: Cluster, inherited: Vec<str>) -> Credential needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command(p.command)
     for a in p.args { std.sys.arg(mut cmd, a) }
-    let env: Vec<str> = []
-    for entry in std.sys.Env.vars_bytes() {
-        let name = entry.key.to_str() ?? ""
-        let value = entry.value.to_str() ?? ""
-        if !name.is_empty() { env.push("$name=$value") }
-    }
+    let env = inherited.clone()
     for pair in p.env { env.push("${pair.0}=${pair.1}") }
     let info = "{\"apiVersion\":\"${p.api_version}\",\"kind\":\"ExecCredential\",\"spec\":{\"interactive\":false,\"cluster\":{\"server\":${std.json.encode(cluster.server)}}}}"
     env.push("KUBERNETES_EXEC_INFO=$info")
@@ -202,9 +204,9 @@ priv fn split_server(server: str) -> (str, u16) fails { Error } {
     (host, port.to_u16())
 }
 
-/// Resolves a context to an address and credentials. May run a credential plugin, so it can take
-/// a while.
-pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+/// Resolves a context to an address and credentials. May run a credential plugin and look up a
+/// host, so it can take a while.
+pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Dns } fails { Error } {
     let .Some(i) = c.find(name) else { fail Error { detail: "no context named $name" } }
     let ctx: view Context = c.contexts[i]
     let .Some(cluster) = c.clusters.get_view(ctx.cluster) else { fail Error { detail: "context $name: no cluster ${ctx.cluster}" } }
@@ -218,7 +220,7 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
         key = read_pem(user.key, user.key_file)?
         token = if user.token.is_empty() { read_pem("", user.token_file)?.trim() } else { user.token.clone() }
         if user.exec is .Some(plugin) {
-            let got = run_plugin(plugin, cluster)?
+            let got = run_plugin(plugin, cluster, c.env)?
             cert = got.cert.clone()
             key = got.key.clone()
             token = got.token.clone()
@@ -229,5 +231,7 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
         ca: read_pem(cluster.ca, cluster.ca_file)?, cert, key
         server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure
     }
-    Access { target: ekg.net.Target { host, port, token, tls: move tls }, expires }
+    let target = ekg.net.Target { host, port, token, tls: move tls }
+    target.resolve() catch { ekg.net.Error { detail } => fail Error { detail } }
+    Access { target: move target, expires }
 }
