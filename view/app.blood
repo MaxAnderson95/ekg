@@ -137,11 +137,15 @@ pub fn App.under_cursor(a: App) -> Option<Subject> {
         let .Some(pods) = a.catalog.find("pods") else { return .None }
         return .Some(Subject { kind: pods, namespace_name: page.namespace_name.clone(), name: page.pod.clone() })
     }
+    if !has_objects(page) { return .None }
     let .Some(r) = page.table.selected(a.feeds[i].rows) else { return .None }
     let kind = kind_of(a, i, r)
     if kind.verbs.is_empty() { return .None }
     .Some(Subject { kind, namespace_name: a.feeds[i].rows[r].namespace_name.clone(), name: a.feeds[i].rows[r].name.clone() })
 }
+
+/// Whether the rows of a page are objects. Those of the pulse stand for whole kinds.
+priv fn has_objects(p: Page) -> bool { p.kind.group != OWN || p.kind.plural != "pulse" }
 
 /// The kind of one row, which a mixed table keeps in the row itself.
 priv fn kind_of(a: App, feed: u64, row: u64) -> ekg.kube.Kind {
@@ -381,6 +385,7 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
         a.actions.begin(kind, [row.clone()], 0, row, code, ctrl)
         return true
     }
+    if !has_objects(a.pages[top]) { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
     let .Some(at) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }
     let kind = kind_of(a, i, at)
@@ -424,6 +429,9 @@ pub fn App.returned(mut a: App, e: ekg.kubectl.Ending) {
     if a.pages[top].kind.group == OWN && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].refresh() }
 }
 
+/// The user's own keys, aliases and plugins as they are in the context about to be entered.
+pub fn App.know_settings(mut a: App, s: ekg.settings.Settings) { a.settings = s.clone() }
+
 /// The kubeconfig changed under us.
 pub fn App.know_contexts(mut a: App, config: ekg.kube.Config) {
     a.contexts = context_rows(config)
@@ -455,6 +463,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         let typing = a.pages[top].table.typing || reading && a.pages[top].reader[0].is_typing()
         if !typing {
             a.actions.forget_news()
+            let mine = if reading { "" } else { a.hotkey(code, mods, true) }
+            if !mine.is_empty() { return a.command_line(mine) }
             if a.plug(code, mods, true) || a.act(code, ctrl) { return .Repaint }
             if ctrl && code == 'r' && !reading { if find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].refresh() }; return .Repaint }
             if ctrl && code == 'a' { return a.run("aliases") }
@@ -469,7 +479,8 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         }
         if !reading && !a.pages[top].table.typing && !ctrl {
             let page = a.pages[top].kind.plural.clone()
-            if a.pages[top].kind.group == OWN && (page == "releases" || page == "revisions") && (code == 'v' || code == 'y' || code == 'd') {
+            if a.pages[top].kind.group == OWN && (page == "releases" || page == "revisions") && (code == 'v' || code == 'y' || code == 'd' || code == 'r') {
+                if code == 'r' { return a.enter() }
                 return open_release(mut a, if code == 'v' { .Values } else if code == 'y' { .Manifest } else { .Notes })
             }
             if code == 'u' && page == "namespaces" { return a.use_namespace() }
@@ -478,7 +489,7 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
             if code == 'c' || code == 'n' { return a.copy_name(code == 'n') }
             if code == 'y' { return a.open_doc(.Yaml, false) }
             if code == 'd' { return a.open_doc(.Described, false) }
-            if code == 'x' && a.pages[top].kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
+            if code == 'x' && a.under_cursor() is .Some(s) && s.kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
             if code == 'l' || code == 'p' { return a.open_logs(code == 'p') }
             if code == 'o' { return open_node(mut a) }
             if code == 'z' { return open_replica_sets(mut a) }
@@ -489,9 +500,6 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
                 let n = (code - '1').to_u64()
                 if n < a.favorites.len() { let place = a.favorites[n].clone(); a.go_to_namespace(place); return .Repaint }
             }
-            for h in a.settings.hotkeys {
-                if means_key(h.key, code, mods) { let command = h.command.clone(); return a.command_line(command) }
-            }
             if code == terminal.KEY_ENTER { return a.enter() }
             if code == terminal.KEY_ESCAPE && a.pages[top].table.filter.is_empty() {
                 return a.back()
@@ -501,7 +509,11 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     for r in mut a.pages[top].reader { return match r.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
     let act = a.pages[top].table.on_event(a.feeds[i].rows, e)
-    if act is .Nothing && !a.pages[top].table.typing && e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE && a.plug(code, mods, false) { return .Repaint }
+    if act is .Nothing && !a.pages[top].table.typing && e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        if a.plug(code, mods, false) { return .Repaint }
+        let mine = a.hotkey(code, mods, false)
+        if !mine.is_empty() { return a.command_line(mine) }
+    }
     narrow(mut a)
     match act { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
 }

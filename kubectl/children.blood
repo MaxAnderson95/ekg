@@ -60,6 +60,7 @@ priv fn why_not(program: str, e: std.sys.IoError) -> str { if e.kind is .NotFoun
 
 /// The command line of a session, pointed at the context we are on when it is one that takes one.
 priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Command {
+    if s.theirs { return c.their_command(context, s) }
     let cmd = std.sys.command(s.program)
     // `kubectl config` edits the file and has nothing to connect to.
     if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
@@ -70,14 +71,40 @@ priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Comma
     cmd
 }
 
+/// The flags that keep a command of the user's on our cluster, when it would go to another one if
+/// left alone: K9s runs it as written, against whatever the kubeconfig points at.
+priv fn Children.steering(c: Children, context: str, s: Session) -> Vec<str> {
+    if s.program != "kubectl" && s.program != "helm" { return [] }
+    let own: str = if s.program == "helm" { "--kube-context" } else { "--context" }
+    if !s.args.is_empty() && s.args[0] == "config" { return [] }
+    for a in s.args { if a.starts_with(own) { return [] } }
+    if context == c.config.current && c.config.kubectl_flags(context).len() == 2 { return [] }
+    if s.program == "helm" { [own, context.clone()] } else { c.config.kubectl_flags(context) }
+}
+
+priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys.Command {
+    let cmd = std.sys.command(if s.pipes.is_empty() { s.program } else { "sh" })
+    if !s.pipes.is_empty() { for a in ["-c", "\"$0\" \"$@\" | ${std.text.join(s.pipes, " | ")}", s.program.clone()] { std.sys.arg(mut cmd, a) } }
+    // After its own words, because a kubectl plugin's name has to come first, but before a `--`.
+    let extra = c.steering(context, s)
+    for a in s.args {
+        if a == "--" { for x in extra { std.sys.arg(mut cmd, x) }; extra = [] }
+        std.sys.arg(mut cmd, a)
+    }
+    for x in extra { std.sys.arg(mut cmd, x) }
+    cmd.env = .Some(c.env.clone())
+    cmd
+}
+
 priv fn home_of(env: Vec<str>) -> str { for e in env { if e.starts_with("HOME=") { return e[5..e.len()].clone() } } else { "" } }
 
 /// Runs a command out of sight. `listen` tells how it ended.
 pub fn Children.quietly(mut c: Children, context: str, s: Session) needs { std.sys.Process } {
     let cmd = c.command(context, s)
-    let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "" } }
+    let chore = Chore { id: c.next_id, ending: Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "", speaks: s.speaks } }
     c.next_id += 1
-    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    // Out of sight there is nobody to answer it.
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
     match move made {
         .Ok(child) => std.Vec.push_linear<Running>(mut c.running, Running { id: chore.id, child: move child })
         .Err(e) => { chore.ending.said = why_not(s.program, e); chore.id = 0 }
@@ -260,6 +287,17 @@ test "a tunnel's row shows where it listens, then why it died" {
     hear(mut c.records[0], "", "error: lost connection to pod\n")
     c.records[0].ended = true
     assert c.rows()[0].cells[4] == "error: lost connection to pod" && c.rows()[0].uid == "7"
+    let Children { running, .. } = move c
+    std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
+}
+
+test "a command of the user's is steered to our cluster only when it would miss it" {
+    let c = Children { config: ekg.kube.Config.empty(), env: [], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+    c.config.current = "here"
+    let s = Session { visit: .Run, args: ["argo", "list"], theirs: true, banner: "", about: "" }
+    assert c.steering("here", s).is_empty() && c.steering("there", s) == ["--context", "there"]
+    s.args.push("--context=else")
+    assert c.steering("there", s).is_empty()
     let Children { running, .. } = move c
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }

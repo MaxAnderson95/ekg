@@ -45,7 +45,7 @@ priv fn open_replica_sets(mut a: App) -> Wish {
 /// `o`: the node a pod runs on.
 priv fn open_node(mut a: App) -> Wish {
     let .Some((i, r)) = under_cursor(a) else { return .Nothing }
-    if a.feeds[i].kind.plural != "pods" { return .Nothing }
+    if kind_of(a, i, r).plural != "pods" { return .Nothing }
     let node = a.feeds[i].cell(r, "NODE")
     if node.is_empty() { a.note = "${a.feeds[i].rows[r].name} is not on a node yet"; return .Repaint }
     open_related(mut a, "nodes", "", ekg.kube.by_field("metadata.name", node), .Every, "named $node")

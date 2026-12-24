@@ -2,25 +2,8 @@
 /// A file that is missing changes nothing; one that is broken is reported in `problems`.
 namespace ekg.settings
 
-pub struct Hotkey { pub key: str, pub description: str, pub command: str }
-
-pub struct Input { pub name: str, pub label: str, pub kind: str, pub required: bool, pub preset: str, pub options: Vec<str> }
-
-pub struct Plugin {
-    pub name: str
-    pub key: str
-    pub description: str
-    /// Kinds it applies to, as plural or short names; `all` for every one.
-    pub scopes: Vec<str>
-    pub command: str
-    pub args: Vec<str>
-    pub background: bool
-    pub confirm: bool
-    pub dangerous: bool
-    /// Replaces our own action on the same key.
-    pub overrides: bool
-    pub inputs: Vec<Input>
-}
+/// `overrides` when it takes the key from whatever we do with it.
+pub struct Hotkey { pub name: str, pub key: str, pub description: str, pub command: str, pub overrides: bool }
 
 /// 0xRRGGBB, or -1 for the terminal's own colour.
 @derive(Copy, Eq, Show)
@@ -57,7 +40,10 @@ pub struct Settings {
     /// Typed word to `group/version/plural`, `version/plural`, or another command line.
     pub aliases: Map<str, str> = Map.new()
     pub hotkeys: Vec<Hotkey> = []
+    /// Those of `plugins.yaml`, and with `in_context` everything that holds there.
     pub plugins: Vec<Plugin> = []
+    /// Those of the plugin folders, which win over any other.
+    priv loose: Vec<Plugin> = []
     pub problems: Vec<str> = []
 }
 
@@ -70,12 +56,12 @@ pub struct Place {
     pub read_only: Option<bool> = .None
 }
 
-/// Where K9s keeps its files, most specific first.
+/// Where K9s keeps its files, most specific first. `K9S_CONFIG_DIR` is for all of them.
 pub fn folders() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let home = std.sys.Env.var("HOME") ?? ""
     let own = std.sys.Env.var("K9S_CONFIG_DIR") ?? ""
-    if !own.is_empty() { out.push(own.clone()) }
+    if !own.is_empty() { return [own] }
     for pair in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share")] {
         let base = std.sys.Env.var(pair.0) ?? ""
         out.push(if base.is_empty() { "$home/${pair.1}/k9s" } else { "$base/k9s" })
@@ -84,19 +70,17 @@ pub fn folders() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Every version of a file across the folders, parsed.
+/// A file from the first folder that has it, parsed. None or one.
 priv fn documents(mut s: Settings, name: str) -> Vec<yaml.Doc> needs { std.sys.Fs } {
-    let out: Vec<yaml.Doc> = []
-    let problems: Vec<str> = []
     for dir in s.dirs {
         let body = std.sys.Fs.read_text("$dir/$name") catch { _ => continue }
-        out.push(yaml.parse(body) catch { yaml.Error { line, msg, .. } => { problems.push("$dir/$name line $line: $msg"); continue } })
+        return [yaml.parse(body) catch { yaml.Error { line, msg, .. } => { s.problems.push("$dir/$name line $line: $msg"); return [] } }]
     }
-    for p in problems { s.problems.push(p.clone()) }
-    out
+    []
 }
 
-pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
+/// Reads the settings in `dirs`, and the plugins that lie loose in `plugin_dirs`.
+pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
     let s = Settings { dirs: dirs.clone() }
     for d in documents(mut s, "config.yaml") {
         let k = ekg.doc.child(d, d.root_id(), "k9s")
@@ -122,39 +106,39 @@ pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
         s.memory_warn = ekg.doc.number(d, memory, "warn", s.memory_warn.to_i64()).to_u64()
         s.memory_critical = ekg.doc.number(d, memory, "critical", s.memory_critical.to_i64()).to_u64()
     }
-    for d in documents(mut s, "aliases.yaml") {
-        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "aliases")) { s.aliases.insert(e.0.clone(), ekg.doc.scalar(d, e.1)) }
-    }
-    for d in documents(mut s, "hotkeys.yaml") {
-        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "hotKeys")) {
-            let at: Option<yaml.NodeId> = .Some(e.1)
-            s.hotkeys.push(Hotkey { key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", e.0), command: ekg.doc.text(d, at, "command", "") })
-        }
-    }
-    for d in documents(mut s, "plugins.yaml") {
-        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "plugins")) { s.plugins.push(read_plugin(d, e.0, e.1)) }
-    }
+    s.read_words("")
+    s.loose = loose_plugins(plugin_dirs, mut s.problems)
     s
 }
 
-priv fn read_plugin(d: yaml.Doc, name: str, node: yaml.NodeId) -> Plugin {
-    let at: Option<yaml.NodeId> = .Some(node)
-    let inputs: Vec<Input> = []
-    if ekg.doc.child(d, at, "inputs") is .Some(list) {
-        for i in 0..d.child_count(list) {
-            let one = d.at(list, i)
-            inputs.push(Input {
-                name: ekg.doc.text(d, one, "name", ""), label: ekg.doc.text(d, one, "label", ekg.doc.text(d, one, "name", "")), kind: ekg.doc.text(d, one, "type", "string")
-                required: ekg.doc.flag(d, one, "required", false), preset: ekg.doc.text(d, one, "default", ""), options: ekg.doc.texts(d, one, "options")
-            })
+/// Adds the aliases, hotkeys and plugins in the folder `under` those of the settings.
+priv fn Settings.read_words(mut s: Settings, under: str) needs { std.sys.Fs } {
+    for d in documents(mut s, "${under}aliases.yaml") {
+        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "aliases")) { s.aliases.insert(e.0.clone(), ekg.doc.scalar(d, e.1)) }
+    }
+    for d in documents(mut s, "${under}hotkeys.yaml") {
+        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "hotKeys")) {
+            let at: Option<yaml.NodeId> = .Some(e.1)
+            s.hotkeys.retain { h => h.name != e.0 }
+            s.hotkeys.push(Hotkey { name: e.0.clone(), overrides: ekg.doc.flag(d, at, "override", false), key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", e.0), command: ekg.doc.text(d, at, "command", "") })
         }
     }
-    Plugin {
-        name: name.clone(), key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", name), scopes: ekg.doc.texts(d, at, "scopes")
-        command: ekg.doc.text(d, at, "command", ""), args: ekg.doc.texts(d, at, "args"), background: ekg.doc.flag(d, at, "background", false)
-        confirm: ekg.doc.flag(d, at, "confirm", false), dangerous: ekg.doc.flag(d, at, "dangerous", false), overrides: ekg.doc.flag(d, at, "override", false), inputs
+    for dir in s.dirs {
+        let more = plugins_at("$dir/${under}plugins.yaml", mut s.problems)
+        if more.is_empty() { continue }
+        adopt(mut s.plugins, more)
+        break
     }
 }
+
+/// The settings as they are in one context, whose own files come after the general ones.
+pub fn Settings.in_context(s: Settings, cluster: str, context: str) -> Settings needs { std.sys.Fs } {
+    let out = s.clone()
+    out.read_words(place_of(cluster, context))
+    adopt(mut out.plugins, s.loose)
+    out
+}
+
 
 /// K9s replaces what a path cannot hold in cluster and context names.
 priv fn as_folder(name: str) -> str {
@@ -163,9 +147,12 @@ priv fn as_folder(name: str) -> str {
     out
 }
 
+/// The folder with a context's own files, inside one of ours.
+priv fn place_of(cluster: str, context: str) -> str { "clusters/${as_folder(cluster)}/${as_folder(context)}/" }
+
 pub fn Settings.place(s: Settings, cluster: str, context: str) -> Place needs { std.sys.Fs } {
     for dir in s.dirs {
-        let body = std.sys.Fs.read_text("$dir/clusters/${as_folder(cluster)}/${as_folder(context)}/config.yaml") catch { _ => continue }
+        let body = std.sys.Fs.read_text("$dir/${place_of(cluster, context)}config.yaml") catch { _ => continue }
         let d = yaml.parse(body) catch { _ => continue }
         let k = ekg.doc.child(d, d.root_id(), "k9s")
         let place = ekg.doc.child(d, k, "namespace")
@@ -232,7 +219,11 @@ test "reads K9s's own files, anchors included" {
         put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
         put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
         put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
-        let s = load(["/k", "/none"])
+        put("/k/clusters/c/x-y/aliases.yaml", "aliases: {dp: pods}\n")?
+        put("/k/clusters/c/x-y/hotkeys.yaml", "hotKeys: {one: {shortCut: Shift-1, command: pods}}\n")?
+        put("/k/hotkeys.yaml", "hotKeys: {one: {shortCut: Shift-1, command: svc}}\n")?
+        put("/other/config.yaml", "k9s: {readOnly: false}\n")?
+        let s = load(["/k", "/other"], [])
         assert s.problems.is_empty()
         assert s.read_only
         assert s.skin == "v"
@@ -241,6 +232,9 @@ test "reads K9s's own files, anchors included" {
         assert (s.aliases.get_cloned("sec") ?? "") == "v1/secrets"
         let c = s.colors(s.skin)
         assert c.ground == 0x102030 && c.text == 0xFFFFFF && s.problems.is_empty()
+        let here = s.in_context("c", "x/y")
+        assert (here.aliases.get_cloned("dp") ?? "") == "pods" && (here.aliases.get_cloned("sec") ?? "") == "v1/secrets"
+        assert s.hotkeys[0].command == "svc" && here.hotkeys.len() == 1 && here.hotkeys[0].command == "pods"
         let p = s.place("c", "x/y")
         assert p.namespace_name == "web" && p.favorites.len() == 2 && p.view == "v1/pods"
     }

@@ -197,7 +197,9 @@ priv fn Actions.run_quietly(mut s: Actions, one: ekg.kubectl.Session) {
 }
 
 priv fn target_of(k: ekg.kube.Kind, r: ekg.kube.Row) -> ekg.kube.Target {
-    ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid: r.uid.clone() }
+    // A tree makes ids up for what it only knows by name; the server's own never have a slash.
+    let uid = if r.uid.contains("/") { "" } else { r.uid.clone() }
+    ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid }
 }
 
 priv fn Actions.read(mut s: Actions, one: ekg.kube.Target -> ekg.net.Request) {
@@ -493,6 +495,7 @@ priv fn Actions.accept(mut s: Actions) {
         .Run => {
             if s.offers.is_empty() { return }
             if s.offers[0].fill(d) is .Some(wrong) { d.reject(wrong.0, wrong.1); s.dialog = [move d]; return }
+            if ask_again(mut s.offers[0]) { s.dialog = [s.offers[0].dialog()]; return }
             s.launch()
             return
         }

@@ -42,7 +42,7 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if k.group == OWN {
         match k.plural {
-            "releases" => return [("Enter", "revisions"), ("v", "values"), ("y", "manifest"), ("d", "notes"), ("Ctrl-D", "uninstall")]
+            "releases" => return [("Enter r", "revisions"), ("v", "values"), ("y", "manifest"), ("d", "notes"), ("Ctrl-D", "uninstall")]
             "revisions" => return [("Enter v", "values"), ("y", "manifest"), ("d", "notes"), ("r", "roll back to it")]
             "dir" => return [("Enter", "open"), ("a", "apply"), ("d", "delete what it describes"), ("e", "edit")]
             "users" | "groups" => return [("Enter", "what they may do")]
@@ -107,7 +107,7 @@ priv fn open_help(mut a: App) -> Wish {
     let mine: Vec<(str, str)> = []
     for i in 0..a.favorites.len() { if i < 9 { mine.push(("${i + 1}", "namespace ${a.favorites[i]}")) } }
     for k in a.settings.hotkeys { mine.push((k.key.clone(), k.description.clone())) }
-    for p in a.settings.plugins { if !reading && fits_scope(p, kind) { mine.push((p.key.clone(), p.description.clone())) } }
+    for p in a.settings.plugins { if !reading && fits_scope(p, kind) && !(p.dangerous && a.actions.read_only) { mine.push((p.key.clone(), p.description.clone())) } }
     if !mine.is_empty() { h.heading("Yours"); h.keys(mine, false) }
     h.heading("Commands")
     let commands: Vec<(str, str)> = [(":pods web /api", "a kind, in a namespace, with a filter"), (":ns web", "go to a namespace")]

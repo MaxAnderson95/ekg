@@ -13,10 +13,23 @@ pub struct Session {
     pub visit: Visit
     pub program: str = "kubectl"
     pub args: Vec<str>
+    /// Commands its output goes through, as a shell would have them.
+    pub pipes: Vec<str> = []
+    /// The user's own command, which runs as written.
+    pub theirs: bool = false
+    /// What it prints is the news, without `about`.
+    pub speaks: bool = false
     /// What the user reads above it.
     pub banner: str
     /// The object it is about, for the message afterwards.
     pub about: str
+}
+
+/// The command as the user would type it, for reading only.
+pub fn Session.line(s: Session) -> str {
+    let out = "${s.program} ${std.text.join(s.args, " ")}"
+    for p in s.pipes { out.push(" | $p") }
+    out
 }
 
 /// How a session ended.
@@ -29,6 +42,8 @@ pub struct Ending {
     /// Everything it wrote to stderr, and when it ran quietly to stdout.
     pub said: str
     pub printed: str = ""
+    /// Only what it printed is news.
+    pub speaks: bool = false
 }
 
 pub struct Tunnel {
@@ -106,13 +121,21 @@ pub fn useful_lines(said: str) -> Vec<str> {
     out
 }
 
+/// One line about a command that went well: what it was, and the last thing it printed.
+priv fn Ending.outcome(e: Ending) -> str {
+    let printed = useful_lines(e.printed)
+    if printed.is_empty() { return e.about.clone() }
+    let last = printed[printed.len() - 1].clone()
+    if e.speaks { last } else { "${e.about}: $last" }
+}
+
 /// What the user has to be told: a title and lines for bad news, or an empty title and one line,
 /// or nothing.
 pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
     let lines = useful_lines(e.said)
     if e.code < 0 { return ("Could not start ${e.about}", lines) }
     match e.visit {
-        .Run => if e.code == 0 { ("", [e.about.clone()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
+        .Run => if e.code == 0 { ("", [e.outcome()]) } else { ("Failed: ${e.about}", if lines.is_empty() { ["It ended with code ${e.code}."] } else { lines }) }
         .Copy => {
             // tar says what it could not copy, which kubectl passes on to stdout and may still call
             // a success.

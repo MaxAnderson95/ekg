@@ -1,0 +1,140 @@
+/// The plugins the user wrote for K9s. A file holds them in one of three ways: under `plugins:`,
+/// as a bare map of names, or a single one that is named after its file.
+namespace ekg.settings
+
+pub struct Input { pub name: str, pub label: str, pub kind: str, pub required: bool, pub preset: str, pub options: Vec<str> }
+
+pub struct Plugin {
+    pub name: str
+    pub key: str
+    pub description: str
+    /// Kinds it applies to, as plural or short names; `all` for every one.
+    pub scopes: Vec<str>
+    pub command: str
+    pub args: Vec<str>
+    /// Commands its output goes through, one after another.
+    pub pipes: Vec<str>
+    pub background: bool
+    pub confirm: bool
+    pub dangerous: bool
+    /// Replaces our own action on the same key.
+    pub overrides: bool
+    /// What it prints is the news, without any words of ours.
+    pub speaks: bool
+    pub inputs: Vec<Input>
+}
+
+/// Where K9s looks for loose plugin files, whatever `K9S_CONFIG_DIR` says.
+pub fn plugin_folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    let out: Vec<str> = []
+    for base in (if shared.is_empty() { "/usr/local/share:/usr/share" } else { shared }).split(":") { if !base.is_empty() { out.push("$base/k9s/plugins") } }
+    for pair in [("XDG_DATA_HOME", ".local/share"), ("XDG_CONFIG_HOME", ".config")] {
+        let base = std.sys.Env.var(pair.0) ?? ""
+        out.push(if base.is_empty() { "$home/${pair.1}/k9s/plugins" } else { "$base/k9s/plugins" })
+    }
+    out.push("$home/Library/Application Support/k9s/plugins")
+    out
+}
+
+/// Every YAML file under a folder, in the order of their names. `depth` ends a loop of links.
+priv fn files_under(folder: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(folder) catch { _ => return }
+    let names: Vec<str> = []
+    for f in found { names.push(f.name.clone()) }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for name in names {
+        let path = "$folder/$name"
+        let kind = (std.sys.Fs.stat(path) catch { _ => continue }).kind
+        if kind is .Dir { if depth > 0 { files_under(path, depth - 1, mut out) } }
+        else if name.ends_with(".yaml") || name.ends_with(".yml") { out.push(path) }
+    }
+}
+
+/// The plugins of every file under these folders.
+priv fn loose_plugins(folders: Vec<str>, mut problems: Vec<str>) -> Vec<Plugin> needs { std.sys.Fs } {
+    let out: Vec<Plugin> = []
+    for folder in folders {
+        let files: Vec<str> = []
+        files_under(folder, 8, mut files)
+        for path in files { adopt(mut out, plugins_at(path, mut problems)) }
+    }
+    out
+}
+
+/// Adds plugins; one replaces an earlier one of the same name.
+priv fn adopt(mut all: Vec<Plugin>, more: Vec<Plugin>) {
+    for p in more { all.retain { old => old.name != p.name }; all.push(p.clone()) }
+}
+
+/// The plugins in one file; none when there is no such file.
+priv fn plugins_at(path: str, mut problems: Vec<str>) -> Vec<Plugin> needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let d = yaml.parse(body) catch { yaml.Error { line, msg, .. } => { problems.push("$path line $line: $msg"); return [] } }
+    let root = d.root_id()
+    let found: Vec<Plugin> = []
+    if ekg.doc.child(d, root, "plugins") is .Some(under) {
+        for e in ekg.doc.entries(d, .Some(under)) { found.push(read_plugin(d, e.0, e.1)) }
+    } else if ekg.doc.child(d, root, "shortCut") is .Some(_) {
+        if root is .Some(whole) { let parts = path.split("/"); let file = parts[parts.len() - 1].clone(); let name = file[0..file.rfind(".") ?? file.len()].clone(); found.push(read_plugin(d, name, whole)) }
+    } else { for e in ekg.doc.entries(d, root) { found.push(read_plugin(d, e.0, e.1)) } }
+    let good: Vec<Plugin> = []
+    for p in found { let why = p.fault(); if why.is_empty() { good.push(p.clone()) } else { problems.push("$path: plugin ${p.name} $why") } }
+    good
+}
+
+/// What makes a plugin useless, or nothing.
+priv fn Plugin.fault(p: Plugin) -> str {
+    if p.key.is_empty() { return "has no shortCut" }
+    if p.command.is_empty() { return "has no command" }
+    if p.scopes.is_empty() { return "has no scopes" }
+    for k in 0..p.inputs.len() {
+        let i: view Input = p.inputs[k]
+        for other in 0..k { if p.inputs[other].name == i.name { return "asks for ${i.name} twice" } }
+        if i.kind == "dropdown" && i.options.is_empty() { return "gives no options for ${i.name}" }
+        if i.preset.is_empty() { continue }
+        if i.kind == "dropdown" && !i.options.contains(i.preset) { return "has a default for ${i.name} that is not among its options" }
+        if i.kind == "bool" && i.preset != "true" && i.preset != "false" { return "has a default for ${i.name} that is neither true nor false" }
+        let number: Option<f64> = try { .Some(std.num.parse_f64(i.preset)?) } catch { _ => .None }
+        if i.kind == "number" && number is .None { return "has a default for ${i.name} that is not a number" }
+    }
+    ""
+}
+
+priv fn read_plugin(d: yaml.Doc, name: str, node: yaml.NodeId) -> Plugin {
+    let at: Option<yaml.NodeId> = .Some(node)
+    let inputs: Vec<Input> = []
+    if ekg.doc.child(d, at, "inputs") is .Some(list) {
+        for i in 0..d.child_count(list) {
+            let one = d.at(list, i)
+            inputs.push(Input {
+                name: ekg.doc.text(d, one, "name", ""), label: ekg.doc.text(d, one, "label", ekg.doc.text(d, one, "name", "")), kind: ekg.doc.text(d, one, "type", "string")
+                required: ekg.doc.flag(d, one, "required", false), preset: ekg.doc.text(d, one, "default", ""), options: ekg.doc.texts(d, one, "options")
+            })
+        }
+    }
+    Plugin {
+        name: name.clone(), key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", name), scopes: ekg.doc.texts(d, at, "scopes")
+        command: ekg.doc.text(d, at, "command", ""), args: ekg.doc.texts(d, at, "args"), pipes: ekg.doc.texts(d, at, "pipes"), background: ekg.doc.flag(d, at, "background", false)
+        confirm: ekg.doc.flag(d, at, "confirm", !inputs.is_empty()), dangerous: ekg.doc.flag(d, at, "dangerous", false), overrides: ekg.doc.flag(d, at, "override", false)
+        speaks: ekg.doc.flag(d, at, "overwriteOutput", false), inputs
+    }
+}
+
+test "plugins in each of K9s's three forms, where a later one replaces an earlier one" {
+    provide { std.sys.MemFs() } {
+        put("/k/plugins.yaml", "plugins:\n  one: {shortCut: a, scopes: [po], command: first}\n  two: {shortCut: b, scopes: [po], command: x, inputs: [{name: n, type: bool, default: maybe}]}\n")?
+        put("/k/clusters/c/x/plugins.yaml", "plugins:\n  one: {shortCut: a, scopes: [po], command: second}\n")?
+        put("/p/deep/er/single.yaml", "shortCut: c\nscopes: [all]\ncommand: x\ninputs: [{name: n}]\n")?
+        put("/p/many.yml", "three: {shortCut: d, scopes: [svc], command: x, confirm: false, inputs: [{name: n}]}\n")?
+        put("/p/readme.md", "not a plugin")?
+        let s = load(["/k"], ["/p", "/none"])
+        assert s.problems == ["/k/plugins.yaml: plugin two has a default for n that is neither true nor false"]
+        let here = s.in_context("c", "x")
+        let names: Vec<str> = []
+        for p in here.plugins { names.push("${p.name} ${p.command} ${p.confirm}") }
+        assert names == ["one second false", "single x true", "three x false"]
+        assert s.in_context("c", "y").plugins[0].command == "first"
+    }
+}

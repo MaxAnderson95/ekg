@@ -11,8 +11,10 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
     let first = if starting { pick(flags.command ?? "", usual_view) } else { usual_view.clone() }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
-    let mine = settings.clone()
-    app.enter_context(context, namespace_name, first, place.favorites, mine.colors(skin))
+    let mine = settings.in_context(config.cluster_of(context), context)
+    let colors = mine.colors(skin)
+    app.know_settings(mine)
+    app.enter_context(context, namespace_name, first, place.favorites, colors)
     app.actions.read_only = !flags.write && (flags.readonly || (place.read_only ?? settings.read_only))
 }
 
@@ -148,7 +150,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 priv const VERSION: str = "0.1.0"
 
 /// `ekg version` and `ekg info`.
-priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lines: Vec<str> = []
     match what {
         "version" => lines.push("ekg $VERSION")
@@ -156,7 +158,7 @@ priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
             lines.push("ekg $VERSION")
             lines.push("Settings are read from K9s's own folders, the first one that has each file:")
             for f in folders { lines.push("  $f") }
-            for p in settings.load(folders).problems { lines.push("Problem: $p") }
+            for p in settings.load(folders, settings.plugin_folders()).problems { lines.push("Problem: $p") }
         }
         _ => { std.sys.Stdio.eprintln("ekg: unknown command $what (try --help)"); return 2 }
     }
@@ -177,7 +179,7 @@ pub fn main() -> u8 {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
         }
-        let told = settings.load(folders)
+        let told = settings.load(folders, settings.plugin_folders())
         let host = terminal.Host.open()
         if !host.is_tty() {
             let _ = terminal.Host.close(move host)
