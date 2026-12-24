@@ -51,15 +51,27 @@ pub struct Column {
     pub hidden: bool = false
 }
 
+/// What the server sends for a kind, and what becomes of it.
+@derive(Copy)
+priv enum Shape {
+    /// The server's own rows.
+    Table
+    /// Protobuf messages, a row each.
+    Decoded { by: Decoder }
+    /// One pod's message, a row per container.
+    Containers
+    /// Whole messages, a bare row each with the message in `raw`.
+    Whole
+}
+
 pub struct Feed {
     pub kind: Kind
+    priv shape: Shape = .Table
     /// Empty for every namespace.
     pub namespace_name: str
     /// Narrows the list on the server: `labelSelector=...` or `fieldSelector=...`, already escaped.
     pub selector: str
     priv layout: Layout = Layout {}
-    /// None when the server lays the rows out.
-    priv decoder: Option<Decoder> = .None
     priv meter: Meter = Meter {}
     pub rows: Vec<Row> = []
     priv index: Map<str, u64> = Map.new()
@@ -76,9 +88,16 @@ pub struct Feed {
 }
 
 pub fn Feed.new(kind: Kind, namespace_name: str, selector: str) -> Feed {
-    let f = Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), decoder: decoder_of(kind), meter: Meter.new(kind, namespace_name, selector) }
-    if f.decoder is .Some(d) { f.layout.columns = d.columns() }
-    f
+    let shape: Shape = if kind.plural == containers_kind().plural && kind.group.is_empty() { .Containers }
+        else if decoder_of(kind) is .Some(d) { .Decoded { by: d } } else { .Table }
+    let columns: Vec<Column> = match shape { .Containers => container_columns(), .Decoded { by } => by.columns(), _ => [] }
+    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), shape, meter: Meter.new(kind, namespace_name, selector), layout: Layout { columns } }
+}
+
+/// Keeps every object's whole protobuf message in its row's `raw`, for callers that read more than
+/// a table shows. Built-in kinds only: custom resources have no protobuf.
+pub fn Feed.whole(kind: Kind, namespace_name: str, selector: str) -> Feed {
+    Feed { kind: kind.clone(), shape: .Whole, namespace_name: namespace_name.clone(), selector: selector.clone() }
 }
 
 pub fn Feed.columns(f: Feed) -> Vec<Column> {
@@ -111,8 +130,9 @@ pub fn Feed.shows(f: Feed, kind: Kind, namespace_name: str, selector: str) -> bo
 
 priv fn request(f: Feed, params: str, suffix: str, gzip: bool) -> ekg.net.Request {
     let more = if f.selector.is_empty() { "" } else { "&${f.selector}" }
-    let accept = if f.decoder is .Some(_) { PROTO } else { TABLE }
-    ekg.net.Request { path: "${f.kind.path(f.namespace_name)}?$params$more", accept: "$accept$suffix", gzip }
+    let accept = if f.shape is .Table { TABLE } else { PROTO }
+    let path = if f.shape is .Containers { Kind { plural: "pods" }.path(f.namespace_name) } else { f.kind.path(f.namespace_name) }
+    ekg.net.Request { path: "$path?$params$more", accept: "$accept$suffix", gzip }
 }
 
 priv fn start(mut f: Feed, mut l: Link) {
@@ -123,7 +143,7 @@ priv fn start(mut f: Feed, mut l: Link) {
 }
 
 priv fn open_watch(mut f: Feed, mut l: Link) {
-    let suffix = if f.decoder is .Some(_) { ";stream=watch" } else { "" }
+    let suffix = if f.shape is .Table { "" } else { ";stream=watch" }
     f.watch = Fetch.start(mut l, request(f, "watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}", suffix, false))
 }
 
@@ -155,6 +175,20 @@ priv fn drop_row(mut f: Feed, key: str) {
     let _ = try f.rows.swap_remove(i)
 }
 
+/// Puts in what an object's message says.
+priv fn put_object(mut f: Feed, object: [u8]) {
+    if f.shape is .Containers {
+        f.rows = container_rows(read_pod(object))
+        f.problem = ""
+        return
+    }
+    let r = if f.shape is .Decoded { by } { by.row(object) } else {
+        let meta = read_meta(wire.first(object, 1))
+        Row { namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone(), version: meta.version.clone(), created: meta.created, raw: std.slice.to_vec(object) }
+    }
+    put(mut f, move r)
+}
+
 /// The object inside the `k8s\0` envelope every protobuf response wears.
 priv fn unwrap_object(src: [u8]) -> [u8] from { src } {
     if src.len() < 4 { return src[0..0] }
@@ -164,7 +198,7 @@ priv fn unwrap_object(src: [u8]) -> [u8] from { src } {
 /// Puts every listed object in, answering the list's version.
 priv fn take_list(mut f: Feed, body: [u8]) -> str {
     f.revision += 1
-    let .Some(decoder) = f.decoder else {
+    if f.shape is .Table {
         let t = read_table(body, mut f.layout) catch { _ => { f.problem = "the server's answer made no sense"; return "" } }
         for r in t.rows { put(mut f, r.clone()) }
         return t.version.clone()
@@ -174,9 +208,22 @@ priv fn take_list(mut f: Feed, body: [u8]) -> str {
     let at: u64 = 0
     while wire.next(list, mut at) is .Some(field) {
         if field.num == 1 { version = wire.text(wire.first(field.bytes, 2)) }
-        if field.num == 2 { put(mut f, decoder.row(field.bytes)) }
+        if field.num == 2 { put_object(mut f, field.bytes) }
     }
+    if f.shape is .Containers && f.rows.is_empty() { f.problem = "the pod no longer exists" }
     version
+}
+
+/// The same as `apply` for an object that comes as a message.
+priv fn apply_object(mut f: Feed, kind: str, object: [u8]) {
+    let meta = read_meta(wire.first(object, 1))
+    if !meta.version.is_empty() { f.version = meta.version.clone() }
+    if kind == "DELETED" {
+        if f.shape is .Containers { f.rows.clear(); f.problem = "the pod no longer exists" }
+        else { drop_row(mut f, "${meta.namespace_name}/${meta.name}") }
+    }
+    else if kind == "ADDED" || kind == "MODIFIED" { put_object(mut f, object) }
+    f.revision += 1
 }
 
 priv fn apply(mut f: Feed, kind: str, version: str, move r: Row) {
@@ -192,7 +239,7 @@ priv fn take_events(mut f: Feed) -> bool {
     let buf = std.mem.take(mut f.watch.raw)
     let at: u64 = 0
     let good = true
-    if f.decoder is .Some(decoder) {
+    if !(f.shape is .Table) {
         while at + 4 <= buf.len() {
             let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
             if at + 4 + len > buf.len() { break }
@@ -200,9 +247,7 @@ priv fn take_events(mut f: Feed) -> bool {
             at += 4 + len
             let kind = wire.text(wire.first(frame, 1))
             if kind == "ERROR" { good = false; break }
-            let row = decoder.row(unwrap_object(wire.first(wire.first(frame, 2), 1)))
-            let version = row.version.clone()
-            apply(mut f, kind, version, move row)
+            apply_object(mut f, kind, unwrap_object(wire.first(wire.first(frame, 2), 1)))
         }
     } else {
         // One JSON document per line.

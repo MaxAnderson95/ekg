@@ -14,27 +14,10 @@ priv struct Page {
     base: str = ""
     /// The feed revision the table was last arranged for; 0 before the first.
     seen: u64 = 0
-    /// When this is not empty the page reads `text` and has no table: the object's path.
-    object: str = ""
-    text: Text = Text {}
-    /// The YAML as it came, and whether to show its managed fields.
-    yaml: str = ""
-    managed: bool = false
-    fetch: ekg.kube.Fetch
-    generation: u64 = 0
-    problem: str = ""
-}
-
-/// The YAML without the bookkeeping nobody reads.
-priv fn without_managed(yaml: str) -> str {
-    let out: Vec<str> = []
-    let inside = false
-    for line in yaml.split("\n") {
-        if inside && (line.starts_with("  - ") || line.starts_with("   ")) { continue }
-        inside = line == "  managedFields:"
-        if !inside { out.push(line.clone()) }
-    }
-    std.text.join(out, "\n")
+    /// The pod whose containers these are, on such a page.
+    pod: str = ""
+    /// None, or the one thing being read; then there is no table.
+    reader: Vec<Reader> = []
 }
 
 pub struct App {
@@ -52,6 +35,8 @@ pub struct App {
     priv colors: ekg.settings.Colors = ekg.settings.Colors {}
     /// A command that ran into a catalog still loading, tried again when it arrives.
     priv waiting: str = ""
+    /// Closed pages whose streams still have to be stopped.
+    priv leaving: Vec<Reader> = []
 }
 
 priv fn context_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "contexts", namespaced: false } }
@@ -77,7 +62,7 @@ pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: 
     let table = Table.new(title)
     table.show_namespace = kind.namespaced && place.is_empty()
     table.filter = filter.clone()
-    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), base: selector.clone(), fetch: ekg.kube.Fetch.none() })
+    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), base: selector.clone() })
     a.use_feed()
     narrow(mut a)
 }
@@ -85,7 +70,7 @@ pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: 
 /// Makes the top page's feed exist and marks it as the latest used.
 pub fn App.use_feed(mut a: App) {
     let top = a.pages.len() - 1
-    if !a.pages[top].object.is_empty() { return }
+    if !a.pages[top].reader.is_empty() { return }
     if find_feed(a, a.pages[top]) is .Some(i) {
         let last = a.feeds.len() - 1
         if i != last { a.feeds.swap(i, last) }
@@ -100,57 +85,86 @@ pub fn App.use_feed(mut a: App) {
 }
 
 /// What the program around the app has to do.
-pub enum Wish { Nothing, Repaint, Quit, Context { name: str } }
+pub enum Wish { Nothing, Repaint, Quit, Context { name: str }, Copy { text: str }, Save { name: str, text: str } }
 
 /// Asks for whatever the pages need and nobody has asked for yet. Runs before every wait, so a
 /// new page's request leaves at once.
-pub fn App.tend(mut a: App, mut l: ekg.kube.Link) {
+pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     a.catalog.keep_up(mut l)
     while a.feeds.len() > WARM {
         a.feeds[0].stop(mut l)
         let _ = try a.feeds.remove(0)
     }
     for i in 0..a.feeds.len() { a.feeds[i].keep_up(mut l) }
+    for r in mut a.leaving { r.pause(mut l) }
+    a.leaving.clear()
     let top = a.pages.len() - 1
-    if a.pages[top].object.is_empty() && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].measure(mut l, std.perf.now_ns()) }
-    if a.pages[top].object.is_empty() || a.pages[top].generation == l.generation { return }
-    a.pages[top].generation = l.generation
-    a.pages[top].fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: a.pages[top].object.clone(), accept: "application/yaml", gzip: true })
+    if a.pages[top].reader.is_empty() && find_feed(a, a.pages[top]) is .Some(i) { a.feeds[i].measure(mut l, std.perf.now_ns()) }
+    for i in 0..top { for r in mut a.pages[i].reader { r.pause(mut l) } }
+    for r in mut a.pages[top].reader { r.tend(mut l, now) }
 }
 
-/// Takes what arrived for a text page. Answers whether it changed.
-priv fn App.read_text(mut a: App, e: ekg.net.Event) -> bool {
+/// The object under the cursor; for a container, its pod.
+priv fn App.under_cursor(a: App) -> Option<Subject> {
     let top = a.pages.len() - 1
-    if !a.pages[top].fetch.on_event(e) || !a.pages[top].fetch.ended { return false }
-    let ok = a.pages[top].fetch.is_ok()
-    let status = a.pages[top].fetch.status
-    let body = a.pages[top].fetch.take_body()
-    a.pages[top].fetch = ekg.kube.Fetch.none()
-    a.pages[top].problem = if ok { "" } else if status == 404 { "it no longer exists" } else if status == 403 { "not allowed to read it" } else { "the server answered $status" }
-    if ok { a.pages[top].yaml = std.text.from_utf8_lossy(body); a.dress_text() }
-    true
+    let .Some(i) = find_feed(a, a.pages[top]) else { return .None }
+    if a.feeds[i].kind.verbs.is_empty() { return .None }
+    let page: view Page = a.pages[top]
+    if !page.pod.is_empty() {
+        let .Some(pods) = a.catalog.find("pods") else { return .None }
+        return .Some(Subject { kind: pods, namespace_name: page.namespace_name.clone(), name: page.pod.clone() })
+    }
+    let .Some(r) = page.table.selected(a.feeds[i].rows) else { return .None }
+    .Some(Subject { kind: page.kind.clone(), namespace_name: a.feeds[i].rows[r].namespace_name.clone(), name: a.feeds[i].rows[r].name.clone() })
 }
 
-priv fn App.dress_text(mut a: App) {
-    let top = a.pages.len() - 1
-    let shown = if a.pages[top].managed { a.pages[top].yaml.clone() } else { without_managed(a.pages[top].yaml) }
-    a.pages[top].text.set(shown)
+/// Which container the page is about, for a shell or a log. On a list of pods `container` is
+/// empty, meaning the pod's own choice.
+pub struct ContainerPlace { pub namespace_name: str, pub pod: str, pub container: str }
+
+pub fn App.container_here(a: App) -> Option<ContainerPlace> {
+    let page: view Page = a.pages[a.pages.len() - 1]
+    for r in page.reader {
+        let .Some(one) = r.container() else { return .None }
+        return .Some(ContainerPlace { namespace_name: page.namespace_name.clone(), pod: one.0, container: one.1 })
+    }
+    let .Some(s) = a.under_cursor() else { return .None }
+    if s.kind.plural != "pods" || !s.kind.group.is_empty() { return .None }
+    if page.pod.is_empty() { return .Some(ContainerPlace { namespace_name: s.namespace_name, pod: s.name, container: "" }) }
+    let .Some(i) = find_feed(a, page) else { return .None }
+    let .Some(r) = page.table.selected(a.feeds[i].rows) else { return .None }
+    .Some(ContainerPlace { namespace_name: s.namespace_name, pod: s.name, container: a.feeds[i].rows[r].name.clone() })
 }
 
-/// The YAML of the object under the cursor.
-priv fn App.open_yaml(mut a: App) -> Wish {
-    let top = a.pages.len() - 1
-    let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
-    if a.feeds[i].kind.verbs.is_empty() { return .Nothing }
-    let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return .Nothing }
-    let name = a.feeds[i].rows[r].name.clone()
-    let place = a.feeds[i].rows[r].namespace_name.clone()
-    let kind = a.pages[top].kind.clone()
-    let single = if kind.singular.is_empty() { kind.plural.clone() } else { kind.singular.clone() }
-    let title = if place.is_empty() { "$single $name" } else { "$single $place/$name" }
-    let object = "${kind.path(place)}/$name"
-    a.pages.push(Page { table: Table.new(""), kind, namespace_name: place, selector: "", object, fetch: ekg.kube.Fetch.none(), text: Text { title, dress: .Yaml } })
+priv fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
+    r.wear(a.colors)
+    a.pages.push(Page { table: Table.new(""), kind: about.kind.clone(), namespace_name: about.namespace_name.clone(), selector: "", reader: [move r] })
     .Repaint
+}
+
+/// YAML or a description of what is under the cursor; `decoded` shows a secret's values.
+priv fn App.open_doc(mut a: App, style: Style, decoded: bool) -> Wish {
+    let .Some(s) = a.under_cursor() else { return .Nothing }
+    a.read(s, Reader.of_doc(Doc.new(s, style, decoded)))
+}
+
+priv fn App.open_logs(mut a: App, previous: bool) -> Wish {
+    let .Some(s) = a.under_cursor() else { return .Nothing }
+    if a.container_here() is .Some(c) {
+        let whose = if c.container.is_empty() { "${c.namespace_name}/${c.pod}" } else { "${c.namespace_name}/${c.pod} ${c.container}" }
+        return a.read(s, Reader.of_logs(Logs.new(whose, ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous))))
+    }
+    if !ekg.kube.picks_pods(s.kind) { a.note = "${s.kind.plural} have no logs"; return .Repaint }
+    a.read(s, Reader.of_logs(Logs.new(s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, previous))))
+}
+
+priv fn App.open_containers(mut a: App, namespace_name: str, pod: str) {
+    a.open(ekg.kube.containers_kind(), namespace_name, ekg.kube.only_named(pod), "")
+    let top = a.pages.len() - 1
+    a.pages[top].pod = pod.clone()
+    // In the order they run.
+    a.pages[top].table.sort_by = 3
+    a.pages[top].table.title = "containers of $namespace_name/$pod"
 }
 
 /// Gives every feed what the connection brought. Answers whether the screen changed.
@@ -158,7 +172,9 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
     let known = a.catalog.revision
     let changed = false
     for e in events {
-        if a.read_text(e) { changed = true; continue }
+        let read = false
+        for r in mut a.pages[a.pages.len() - 1].reader { read = r.take(mut l, e) }
+        if read { changed = true; continue }
         // The latest feed is the one being looked at and the likeliest owner.
         let i = a.feeds.len()
         let taken = false
@@ -177,7 +193,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
 /// Brings the top table up to date with its feed.
 pub fn App.refresh(mut a: App) -> bool {
     let top = a.pages.len() - 1
-    if !a.pages[top].object.is_empty() { return false }
+    if !a.pages[top].reader.is_empty() { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
     if a.pages[top].seen == a.feeds[i].revision && a.pages[top].seen != 0 { return false }
     a.pages[top].seen = a.feeds[i].revision
@@ -185,6 +201,9 @@ pub fn App.refresh(mut a: App) -> bool {
     a.pages[top].table.arrange(a.feeds[i].rows)
     true
 }
+
+/// Shows how a wish went, until the next key.
+pub fn App.say(mut a: App, what: str) { a.note = what.clone() }
 
 /// Forgets everything about the cluster we were on and starts afresh on `view`, a command line.
 pub fn App.enter_context(mut a: App, namespace_name: str, view: str, favorites: Vec<str>, colors: ekg.settings.Colors) {
@@ -260,7 +279,9 @@ priv fn App.enter(mut a: App) -> Wish {
     let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return .Nothing }
     let name = a.feeds[i].rows[r].name.clone()
     let kind = a.pages[top].kind.clone()
+    if !a.pages[top].pod.is_empty() { return a.open_logs(false) }
     match kind.plural {
+        "pods" => { let place = a.feeds[i].rows[r].namespace_name.clone(); a.open_containers(place, name) }
         "contexts" => return .Context { name }
         "namespaces" => { a.namespace_name = name.clone(); let pods = a.catalog.find("pods") ?? kind; a.open(pods, name, "", "") }
         "nodes" => { let pods = a.catalog.find("pods") ?? kind; a.open(pods, "", ekg.kube.by_field("spec.nodeName", name), "") }
@@ -277,6 +298,8 @@ priv fn App.enter(mut a: App) -> Wish {
 /// Leaves the top page for the one under it.
 priv fn App.back(mut a: App) -> Wish {
     if a.pages.len() > 1 {
+        let closed = std.mem.take(mut a.pages[a.pages.len() - 1].reader)
+        for r in move closed { a.leaving.push(move r) }
         let _ = try a.pages.pop()
         a.use_feed()
         let _ = a.refresh()
@@ -289,16 +312,22 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         let ctrl = (mods & terminal.MOD_CTRL) != 0
         if a.command is .Some(_) && !(ctrl && code == 'c') { return a.command_key(code, ctrl) }
-        let reading = !a.pages[top].object.is_empty()
-        if !a.pages[top].table.typing && !a.pages[top].text.is_typing() && !ctrl {
+        let reading = !a.pages[top].reader.is_empty()
+        if reading && !a.pages[top].reader[0].is_typing() {
+            let r: view Reader = a.pages[top].reader[0]
+            if ctrl && code == 's' { return .Save { name: r.file_name(), text: r.whole() } }
+            if !ctrl && code == 'c' { return .Copy { text: r.whole() } }
+        }
+        if !a.pages[top].table.typing && !(reading && a.pages[top].reader[0].is_typing()) && !ctrl {
             a.note = ""
             if code == ':' { a.command = .Some(""); return .Repaint }
-            if reading && (code == 'q' || code == terminal.KEY_ESCAPE && !a.pages[top].text.is_searching()) { return a.back() }
-            if reading && code == 'm' { a.pages[top].managed = !a.pages[top].managed; a.dress_text(); return .Repaint }
-            if reading && code == 'r' { a.pages[top].generation = 0; return .Repaint }
+            if reading && (code == 'q' || code == terminal.KEY_ESCAPE && !a.pages[top].reader[0].is_searching()) { return a.back() }
         }
         if !reading && !a.pages[top].table.typing && !ctrl {
-            if code == 'y' { return a.open_yaml() }
+            if code == 'y' { return a.open_doc(.Yaml, false) }
+            if code == 'd' { return a.open_doc(.Described, false) }
+            if code == 'x' && a.pages[top].kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
+            if code == 'l' || code == 'p' { return a.open_logs(code == 'p') }
             if code == 'o' { return open_node(mut a) }
             if code == 'z' { return open_replica_sets(mut a) }
             if code == 'J' { return open_owner(mut a) }
@@ -316,7 +345,7 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
             }
         }
     }
-    if !a.pages[top].object.is_empty() { return match a.pages[top].text.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
+    for r in mut a.pages[top].reader { return match r.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
     let act = a.pages[top].table.on_event(a.feeds[i].rows, e)
     narrow(mut a)
@@ -387,10 +416,8 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     let top = a.pages.len() - 1
     let _ = a.refresh()
     let said = if trouble.is_empty() { a.note.clone() } else { trouble.clone() }
-    if !a.pages[top].object.is_empty() {
-        let problem = if said.is_empty() { a.pages[top].problem.clone() } else { said }
-        let state: ekg.kube.FeedState = if a.pages[top].yaml.is_empty() && problem.is_empty() { .Loading } else { .Live }
-        a.pages[top].text.paint(mut g, Frame { context: context.clone(), state, problem, now, colors: a.colors })
+    if !a.pages[top].reader.is_empty() {
+        a.pages[top].reader[0].paint(mut g, Frame { context: context.clone(), state: .Live, problem: said, now, colors: a.colors })
     } else {
         let .Some(i) = find_feed(a, a.pages[top]) else { return }
         let problem = if said.is_empty() { a.feeds[i].problem.clone() } else { said }

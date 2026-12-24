@@ -39,7 +39,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, s
             if !host.show(mut screen, bytes) { return }
             dirty = false
         }
-        app.tend(mut link)
+        app.tend(mut link, std.perf.now_ns())
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
         if link.waits_on() is .Some(socket) {
@@ -68,6 +68,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, s
                         events.clear()
                         dirty = true
                     }
+                    .Copy { text } => { app.say(keep.copy(mut host, text)); dirty = true }
+                    .Save { name, text } => { app.say(keep.save(link.context, name, text)); dirty = true }
                     .Nothing => {}
                 }
             }

@@ -1,0 +1,218 @@
+/// The containers inside a pod message: what they are, what they are doing, and which run of each
+/// has a log to read.
+namespace ekg.kube
+
+@derive(Copy, Eq, Show)
+pub enum Role { Init, Sidecar, Main, Debug }
+
+pub struct Container {
+    pub name: str = ""
+    pub image: str = ""
+    pub role: Role = .Main
+    pub ready: bool = false
+    pub running: bool = false
+    /// `Running`, or why it is not: `CrashLoopBackOff`, `Completed`, `ExitCode:3`.
+    pub state: str = ""
+    pub restarts: i64 = 0
+    pub started: i64 = 0
+    /// The run whose log the kubelet gives when asked, and the one before it; empty when there is
+    /// none. A new value means the container started again.
+    pub run: str = ""
+    pub run_before: str = ""
+    pub ports: str = ""
+    pub probes: str = ""
+    /// Resource name and amount.
+    pub requests: Vec<(str, str)> = []
+    pub limits: Vec<(str, str)> = []
+}
+
+pub struct Pod {
+    pub meta: Meta
+    /// The one the owner marked as the interesting one, usually beside injected sidecars.
+    pub favourite: str = ""
+    pub containers: Vec<Container> = []
+    pub phase: str = ""
+    /// The persistent volume claims it mounts.
+    pub claims: Vec<str> = []
+}
+
+/// What the scheduler counts for a resource, in thousandths: the containers that run together, or
+/// one init container that needs more than those.
+pub fn Pod.total(p: Pod, resource: str, limits: bool) -> i64 {
+    let together: i64 = 0
+    let alone: i64 = 0
+    for c in p.containers {
+        for a in if limits { c.limits } else { c.requests } {
+            if a.0 != resource { continue }
+            let n = milli.parse(a.1)
+            if c.role is .Init { alone = std.num.max<i64>(alone, together + n) } else { together += n }
+        }
+    }
+    std.num.max<i64>(alone, together)
+}
+
+pub fn containers_kind() -> Kind { Kind { plural: "containers", singular: "container", name: "Container", verbs: ["list", "watch"] } }
+
+/// The value under `key` in a `map<string, string>` field.
+priv fn map_value(src: [u8], num: u32, key: str) -> str {
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num == num && wire.text(wire.first(f.bytes, 1)) == key { return wire.text(wire.first(f.bytes, 2)) }
+    }
+    ""
+}
+
+priv fn amounts(src: [u8], num: u32) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num == num { out.push((wire.text(wire.first(f.bytes, 1)), wire.text(wire.first(wire.first(f.bytes, 2), 1)))) }
+    }
+    out
+}
+
+priv fn read_ports(src: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num != 6 { continue }
+        let name = wire.text(wire.first(f.bytes, 1))
+        let protocol = wire.text(wire.first(f.bytes, 4))
+        if !out.is_empty() { out.push(",") }
+        if !name.is_empty() { out.push("$name:") }
+        out.push("${wire.number(f.bytes, 3)}")
+        if !protocol.is_empty() && protocol != "TCP" { out.push("/$protocol") }
+    }
+    out
+}
+
+priv fn read_container(src: [u8], role: Role) -> Container {
+    let c = Container { name: wire.text(wire.first(src, 1)), image: wire.text(wire.first(src, 2)), role, state: "Waiting" }
+    if role is .Init && wire.text(wire.first(src, 24)) == "Always" { c.role = .Sidecar }
+    c.ports = read_ports(src)
+    for probe in [(10u32, "live"), (11u32, "ready"), (22u32, "startup")] {
+        if wire.first(src, probe.0).len() > 0 { c.probes.push(if c.probes.is_empty() { probe.1.clone() } else { ",${probe.1}" }) }
+    }
+    let resources = wire.first(src, 8)
+    c.limits = amounts(resources, 1)
+    c.requests = amounts(resources, 2)
+    c
+}
+
+/// Follows the kubelet's own choice of which run's log to give, so that we only ask when there is
+/// one.
+priv fn read_status(mut c: Container, src: [u8]) {
+    let state = wire.first(src, 2)
+    let ended = wire.first(state, 3)
+    let running = wire.first(state, 2)
+    c.ready = wire.number(src, 4) != 0
+    c.restarts = wire.number(src, 5)
+    c.running = running.len() > 0
+    c.run_before = wire.text(wire.first(wire.first(wire.first(src, 3), 3), 7))
+    if c.running {
+        c.state = "Running"
+        c.run = wire.text(wire.first(src, 8))
+        c.started = wire.number(wire.first(running, 1), 1)
+        return
+    }
+    let why = stopped_reason(state)
+    if !why.is_empty() { c.state = why }
+    c.started = wire.number(wire.first(ended, 5), 1)
+    c.run = wire.text(wire.first(ended, 7))
+    if c.run.is_empty() { c.run = c.run_before.clone() }
+}
+
+/// Reads a pod message.
+pub fn read_pod(src: [u8]) -> Pod {
+    let meta = wire.first(src, 1)
+    let p = Pod { meta: read_meta(meta), favourite: map_value(meta, 12, "kubectl.kubernetes.io/default-container") }
+    let spec = wire.first(src, 2)
+    // The order they run in, whichever order the message has.
+    for part in [(20u32, Role.Init), (2u32, Role.Main), (34u32, Role.Debug)] {
+        let at: u64 = 0
+        while wire.next(spec, mut at) is .Some(f) {
+            if f.num != part.0 { continue }
+            p.containers.push(read_container(if part.0 == 34 { wire.first(f.bytes, 1) } else { f.bytes }, part.1))
+        }
+    }
+    let at: u64 = 0
+    while wire.next(spec, mut at) is .Some(f) {
+        if f.num != 1 { continue }
+        let claim = wire.text(wire.first(wire.first(wire.first(f.bytes, 2), 10), 1))
+        if !claim.is_empty() { p.claims.push(claim) }
+    }
+    let status = wire.first(src, 3)
+    p.phase = wire.text(wire.first(status, 1))
+    at = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num != 8 && f.num != 10 && f.num != 13 { continue }
+        let name = wire.text(wire.first(f.bytes, 1))
+        for c in mut p.containers { if c.name == name { read_status(mut c, f.bytes) } }
+    }
+    p
+}
+
+pub fn container_columns() -> Vec<Column> {
+    [
+        Column { title: "#", right: true }, Column { title: "TYPE" }, Column { title: "IMAGE", optional: true }, Column { title: "READY" }
+        Column { title: "STATE", tone: true }, Column { title: "RESTARTS", right: true }, Column { title: "PROBES", optional: true }
+        Column { title: "CPU R:L", right: true }, Column { title: "MEM R:L", right: true }, Column { title: "PORTS", optional: true }
+    ]
+}
+
+priv fn amount_named(from: Vec<(str, str)>, name: str) -> str {
+    for a in from { if a.0 == name { return a.1.clone() } }
+    "-"
+}
+
+/// One table row per container, in the order they run.
+pub fn container_rows(p: Pod) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..p.containers.len() {
+        let c: view Container = p.containers[i]
+        let kind: str = match c.role { .Init => "init", .Sidecar => "sidecar", .Main => "main", .Debug => "debug" }
+        let health: Health = if c.running { if c.ready || c.role is .Debug { .Good } else { .Busy } }
+            else if c.state == "Completed" { .Done }
+            else if c.state == "Waiting" || c.state == "ContainerCreating" || c.state == "PodInitializing" { .Busy }
+            else { .Bad }
+        out.push(Row {
+            namespace_name: p.meta.namespace_name.clone(), name: c.name.clone(), uid: c.name.clone(), version: p.meta.version.clone(), created: c.started, health
+            cells: [
+                "${i + 1}", kind, c.image.clone(), if c.ready { "yes" } else { "no" }, c.state.clone(), "${c.restarts}", c.probes.clone()
+                "${amount_named(c.requests, "cpu")}:${amount_named(c.limits, "cpu")}", "${amount_named(c.requests, "memory")}:${amount_named(c.limits, "memory")}", c.ports.clone()
+            ]
+        })
+    }
+    out
+}
+
+priv fn field(num: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [(num << 3) | 2, body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+priv fn message(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+test "a crashed container's log is its last run's, and one that never ran has none" {
+    let spec = message([field(2, field(1, b"web")), field(2, field(1, b"new"))])
+    let last = field(3, field(3, field(7, b"run1")))
+    let waiting = field(2, field(1, field(1, b"CrashLoopBackOff")))
+    let status = message([field(8, message([field(1, b"web"), waiting, last]))])
+    let p = read_pod(message([field(1, field(1, b"pod")), field(2, spec), field(3, status)]))
+    assert p.meta.name == "pod" && p.containers.len() == 2
+    assert p.containers[0].run == "run1" && p.containers[0].state == "CrashLoopBackOff" && !p.containers[0].running
+    assert p.containers[1].run.is_empty() && p.containers[1].state == "Waiting"
+}
+
+test "a running container's own run is the one to read" {
+    let state = field(2, field(2, field(1, b"\x08\x05")))
+    let status = field(8, message([field(1, b"web"), state, field(8, b"run2"), field(3, field(3, field(7, b"run1")))]))
+    let p = read_pod(message([field(2, field(2, field(1, b"web"))), field(3, status)]))
+    let c: view Container = p.containers[0]
+    assert c.running && c.run == "run2" && c.run_before == "run1" && c.started == 5
+}
