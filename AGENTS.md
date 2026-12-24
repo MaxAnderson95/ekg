@@ -9,7 +9,7 @@ the guide and its internals are not.
 - `net/`: `tls.blood` (OpenSSL), `client.blood` (one non-blocking HTTP/2 connection; every request is a stream on it).
 - `kube/link.blood`: `Link` signs in, dials, renews and reconnects. `Link.send` never blocks or fails; it answers 0 when there is no connection.
 - `kube/fetch.blood`: `Fetch`, one answer being put together. Use it for any one-off request.
-- `kube/feed.blood`: `Feed`, a list kept live by a watch. Pods come as protobuf (`pods.blood`), everything else as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
+- `kube/feed.blood`: `Feed`, a list kept live by a watch. Built-in kinds come as protobuf, each with its columns and row in one function pair picked by `decoder.blood`; everything else, config maps and secrets included, as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
 - `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
@@ -19,6 +19,8 @@ the guide and its internals are not.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
 - `settings/`: K9s's own files, read and never written.
+- `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
+- `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.
 - `view/app.blood`: pages, the command line, and who gets which key.
 - `main.blood`: the event loop.
 

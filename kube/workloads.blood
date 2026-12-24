@@ -46,7 +46,7 @@ priv fn replica_health(have: i64, want: i64) -> Health {
 priv fn condition(status: [u8], num: u32, kind: str) -> str {
     let at: u64 = 0
     while wire.next(status, mut at) is .Some(f) {
-        if f.num == num && wire.text(wire.first(f.bytes, 1)) == kind { return wire.text(wire.first(f.bytes, 2)) }
+        if f.num == num && wire.says(f.bytes, 1, kind) { return wire.text(wire.first(f.bytes, 2)) }
     }
     ""
 }
@@ -76,7 +76,7 @@ pub fn deployment_row(src: [u8]) -> Row {
     let (names, images) = template_cells(wire.first(spec, 3))
     let pods = selector_text(wire.first(spec, 2))
     let health = if available != want && condition(status, 6, "Progressing") == "False" { Health.Bad } else { replica_health(available, want) }
-    let row = row_of(meta, ["${wire.number(status, 7)}/$want", "${wire.number(status, 3)}", "$available", names, images, pods.clone()], health)
+    let row = row_of(move meta, ["${wire.number(status, 7)}/$want", "${wire.number(status, 3)}", "$available", names, images, pods.clone()], health)
     row.pods = pods
     row
 }
@@ -94,7 +94,7 @@ pub fn stateful_set_row(src: [u8]) -> Row {
     let ready = wire.number(wire.first(src, 3), 3)
     let (names, images) = template_cells(wire.first(spec, 3))
     let pods = selector_text(wire.first(spec, 2))
-    let row = row_of(meta, ["$ready/$want", wire.text(wire.first(spec, 5)), names, images, pods.clone()], replica_health(ready, want))
+    let row = row_of(move meta, ["$ready/$want", wire.text(wire.first(spec, 5)), names, images, pods.clone()], replica_health(ready, want))
     row.pods = pods
     row
 }
@@ -117,7 +117,7 @@ pub fn daemon_set_row(src: [u8]) -> Row {
     let template = wire.first(spec, 2)
     let (names, images) = template_cells(template)
     let pods = selector_text(wire.first(spec, 1))
-    let row = row_of(meta, [
+    let row = row_of(move meta, [
         "$want", "${wire.number(status, 1)}", "$ready", "${wire.number(status, 6)}", "${wire.number(status, 7)}"
         map_text(wire.first(template, 2), 7), names, images, pods.clone()
     ], replica_health(ready, want))
@@ -147,7 +147,7 @@ pub fn replica_set_row(src: [u8]) -> Row {
     let ready = wire.number(status, 4)
     let (names, images) = template_cells(wire.first(spec, 3))
     let pods = selector_text(wire.first(spec, 2))
-    let row = row_of(meta, ["$want", "${wire.number(status, 1)}", "$ready", names, images, pods.clone()], replica_health(ready, want))
+    let row = row_of(move meta, ["$want", "${wire.number(status, 1)}", "$ready", names, images, pods.clone()], replica_health(ready, want))
     row.pods = pods
     row
 }
@@ -184,7 +184,7 @@ pub fn job_row(src: [u8]) -> Row {
     }
     let (names, images) = template_cells(wire.first(spec, 6))
     let pods = selector_text(wire.first(spec, 4))
-    let row = row_of(meta, [word, progress, took, names, images, pods.clone()], health)
+    let row = row_of(move meta, [word, progress, took, names, images, pods.clone()], health)
     row.pods = pods
     row
 }
@@ -192,7 +192,7 @@ pub fn job_row(src: [u8]) -> Row {
 priv fn failed_at(status: [u8]) -> i64 {
     let at: u64 = 0
     while wire.next(status, mut at) is .Some(f) {
-        if f.num == 1 && wire.text(wire.first(f.bytes, 1)) == "Failed" { return time_at(f.bytes, 4) }
+        if f.num == 1 && wire.says(f.bytes, 1, "Failed") { return time_at(f.bytes, 4) }
     }
     0
 }
@@ -213,7 +213,7 @@ pub fn cron_job_row(src: [u8]) -> Row {
     let off = wire.number(spec, 4) != 0
     let job = wire.first(wire.first(spec, 5), 2)
     let (names, images) = template_cells(wire.first(job, 6))
-    row_of(meta, [
+    row_of(move meta, [
         wire.text(wire.first(spec, 1)), wire.text(wire.first(spec, 8)), if off { "true" } else { "false" }, "${wire.count(status, 1)}"
         moment(time_at(status, 4)), moment(time_at(status, 5)), names, images, selector_text(wire.first(job, 4))
     ], if off { .Done } else { .Good })

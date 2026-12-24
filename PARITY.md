@@ -22,19 +22,22 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [ ] History: `-` last, `[` back, `]` forward
 
 ## Tables
-- [ ] Columns as K9s for pods, nodes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs,
+- [x] Columns as K9s for pods, nodes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs,
       services, endpoints, endpointslices, configmaps, secrets, namespaces, events, pv, pvc, storageclasses,
       serviceaccounts, roles, bindings, networkpolicies, pdb, crds, containers; server columns for the rest
-- [ ] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds
-- [ ] Sort: shift-n/a/p/s/o and per-kind keys, shift-left/right column select
-- [ ] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
+- [x] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds
+- [x] Sort: shift-n/a/p/s and per-kind keys, shift-left/right column select
+- [x] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
 - [x] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark
-- [ ] Wide (ctrl-w), faults only (ctrl-z), header (ctrl-e), crumbs (ctrl-g), save (ctrl-s), refresh (ctrl-r)
-- [ ] Copy name `c`, copy namespace `n`, owner `shift-j`, used by `u`
+- [x] Wide (ctrl-w), faults only (ctrl-z)
+- [ ] Header (ctrl-e), crumbs (ctrl-g), save (ctrl-s), refresh (ctrl-r)
+- [x] Owner `shift-j`
+- [ ] Copy name `c`, copy namespace `n`, used by `u`
 
 ## Drill-down
-- [ ] Enter: workload to pods to containers to logs, service to pods, node to pods, namespace to pods,
-      crd to its objects, role to rules, context to pods; replicasets `z`, node `o`
+- [x] Enter: workload to pods, service to pods, cronjob to jobs to pods, claim to the pods using it, node to
+      pods, namespace to pods, crd to its objects; replicasets `z`, node `o`
+- [ ] Enter: pod to containers to logs, role to rules, context to pods
 
 ## Text views
 - [x] YAML `y` with managed fields `m`, secret decode `x`, search n/N, copy, save, fullscreen, live refresh `r`

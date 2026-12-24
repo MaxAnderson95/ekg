@@ -43,7 +43,7 @@ pub fn service_row(src: [u8]) -> Row {
     let at: u64 = 0
     while wire.next(spec, mut at) is .Some(f) { if f.num == 1 { ports.push(port_text(f.bytes)) } }
     let pods = map_text(spec, 2)
-    let row = row_of(meta, [
+    let row = row_of(move meta, [
         kind, wire.text(wire.first(spec, 3)), if waiting { "<pending>" } else { std.text.join(outside, ",") }, std.text.join(ports, ","), pods.clone()
     ], if waiting { .Busy } else { .Good })
     row.pods = pods
@@ -73,7 +73,7 @@ pub fn endpoint_slice_row(src: [u8]) -> Row {
         if wire.count(conditions, 1) == 0 || wire.number(conditions, 1) != 0 { ready += 1 }
         for a in wire.texts(f.bytes, 1) { addresses.push(a.clone()) }
     }
-    row_of(meta, [
+    row_of(move meta, [
         wire.text(wire.first(src, 4)), if ports.is_empty() { "<unset>" } else { std.text.join(ports, ",") }
         "$ready/$total", if addresses.is_empty() { "<unset>" } else { std.text.join(addresses, ",") }
     ], if total == 0 { .Busy } else { replica_health(ready, total) })
@@ -108,7 +108,7 @@ pub fn ingress_row(src: [u8]) -> Row {
         while wire.next(paths, mut next) is .Some(path) { if path.num == 1 { push_backend(mut backends, wire.first(path.bytes, 2)) } }
     }
     let class = wire.text(wire.first(spec, 4))
-    row_of(meta, [
+    row_of(move meta, [
         if class.is_empty() { "<none>" } else { class }, if hosts.is_empty() { "*" } else { std.text.join(hosts, ",") }
         std.text.join(ingress_points(wire.first(wire.first(src, 3), 1)), ","), if wire.count(spec, 2) > 0 { "80, 443" } else { "80" }, std.text.join(backends, ",")
     ], .Good)
@@ -163,7 +163,7 @@ pub fn network_policy_row(src: [u8]) -> Row {
     let pods = selector_text(wire.first(spec, 1))
     let into = traffic_cells(spec, 2)
     let out = traffic_cells(spec, 3)
-    let row = row_of(meta, [
+    let row = row_of(move meta, [
         if pods.is_empty() { "<none>" } else { pods.clone() }, std.text.join(wire.texts(spec, 4), ",")
         into[0].clone(), into[1].clone(), into[2].clone(), out[0].clone(), out[1].clone(), out[2].clone()
     ], .Good)

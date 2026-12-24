@@ -70,6 +70,12 @@ pub fn number(src: [u8], num: u32) -> i64 {
 
 pub fn text(src: [u8]) -> str { std.text.from_utf8_lossy(src) }
 
+/// Whether the string in field `num` is `want`, without copying it.
+pub fn says(src: [u8], num: u32, want: str) -> bool {
+    let raw: [u8] = want
+    first(src, num) == raw
+}
+
 /// How often field `num` occurs: the length of a repeated field, or whether an optional one is set.
 pub fn count(src: [u8], num: u32) -> u64 {
     let n: u64 = 0
@@ -96,5 +102,6 @@ test "walks nested fields and stops at damage" {
     assert number(src, 1) == 150
     let _ = next(src, mut at)
     assert next(src, mut at) is .None
+    assert says(src, 2, "hi") && !says(src, 2, "h") && says(src, 9, "")
     assert count(src, 1) == 1 && count(src, 9) == 0 && texts(src, 2).len() == 1
 }
