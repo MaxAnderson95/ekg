@@ -1,0 +1,220 @@
+/// TLS client sessions over the system OpenSSL, on sockets the caller has already connected.
+///
+/// Blood's own `pkg/tls` has no client certificates and calls itself unaudited, and this program
+/// carries cluster credentials, so the handshake and record layer belong to OpenSSL.
+namespace hound.tls
+
+priv const VERIFY_NONE: i32 = 0
+priv const VERIFY_PEER: i32 = 1
+priv const CTRL_EXTRA_CHAIN_CERT: i32 = 14
+priv const CTRL_MODE: i32 = 33
+priv const CTRL_SET_HOST_NAME: i32 = 55
+priv const CTRL_SET_MIN_PROTO: i32 = 123
+priv const TLS1_2: i64 = 0x0303
+/// Partial writes, and a retry may pass a buffer that has moved: the outgoing queue is a
+/// growable buffer, so its address changes between attempts.
+priv const MODE_PARTIAL_AND_MOVING: i64 = 3
+priv const ERROR_WANT_READ: i32 = 2
+priv const ERROR_WANT_WRITE: i32 = 3
+priv const ERROR_ZERO_RETURN: i32 = 6
+
+pub shareable extern service Native {
+    priv fn client_method() -> std.ffi.Ptr<u8> = "TLS_client_method"
+    priv fn ctx_new(method: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SSL_CTX_new"
+    priv fn ctx_free(ctx: std.ffi.MutPtr<u8>) = "SSL_CTX_free"
+    priv fn ctx_ctrl(ctx: std.ffi.MutPtr<u8>, cmd: i32, larg: i64, parg: std.ffi.MutPtr<u8>) -> i64 = "SSL_CTX_ctrl"
+    priv fn ctx_set_verify(ctx: std.ffi.MutPtr<u8>, mode: i32, callback: std.ffi.Ptr<u8>) = "SSL_CTX_set_verify"
+    priv fn ctx_default_paths(ctx: std.ffi.MutPtr<u8>) -> i32 = "SSL_CTX_set_default_verify_paths"
+    priv fn ctx_store(ctx: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> = "SSL_CTX_get_cert_store"
+    priv fn ctx_alpn(ctx: std.ffi.MutPtr<u8>, @ptr protos: [u8], len: u32) -> i32 = "SSL_CTX_set_alpn_protos"
+    priv fn ctx_use_cert(ctx: std.ffi.MutPtr<u8>, cert: std.ffi.MutPtr<u8>) -> i32 = "SSL_CTX_use_certificate"
+    priv fn ctx_use_key(ctx: std.ffi.MutPtr<u8>, key: std.ffi.MutPtr<u8>) -> i32 = "SSL_CTX_use_PrivateKey"
+    priv fn store_add(store: std.ffi.MutPtr<u8>, cert: std.ffi.MutPtr<u8>) -> i32 = "X509_STORE_add_cert"
+    priv fn bio_from(@ptr bytes: [u8], len: i32) -> Option<std.ffi.MutPtr<u8>> = "BIO_new_mem_buf"
+    priv fn bio_free(bio: std.ffi.MutPtr<u8>) -> i32 = "BIO_free"
+    priv fn pem_cert(bio: std.ffi.MutPtr<u8>, out: std.ffi.Ptr<u8>, callback: std.ffi.Ptr<u8>, arg: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_X509"
+    priv fn pem_key(bio: std.ffi.MutPtr<u8>, out: std.ffi.Ptr<u8>, callback: std.ffi.Ptr<u8>, arg: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "PEM_read_bio_PrivateKey"
+    priv fn cert_free(cert: std.ffi.MutPtr<u8>) = "X509_free"
+    priv fn key_free(key: std.ffi.MutPtr<u8>) = "EVP_PKEY_free"
+    priv fn ssl_new(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SSL_new"
+    priv fn ssl_free(ssl: std.ffi.MutPtr<u8>) = "SSL_free"
+    priv fn ssl_set_fd(ssl: std.ffi.MutPtr<u8>, fd: i32) -> i32 = "SSL_set_fd"
+    priv fn ssl_ctrl(ssl: std.ffi.MutPtr<u8>, cmd: i32, larg: i64, @ptr parg: [u8]) -> i64 = "SSL_ctrl"
+    priv fn ssl_set_host(ssl: std.ffi.MutPtr<u8>, @ptr name: [u8]) -> i32 = "SSL_set1_host"
+    priv fn ssl_connect(ssl: std.ffi.MutPtr<u8>) -> i32 = "SSL_connect"
+    priv fn ssl_read(ssl: std.ffi.MutPtr<u8>, @ptr mut into: [u8], len: i32) -> i32 = "SSL_read"
+    priv fn ssl_write(ssl: std.ffi.MutPtr<u8>, @ptr bytes: [u8], len: i32) -> i32 = "SSL_write"
+    priv fn ssl_error(ssl: std.ffi.MutPtr<u8>, ret: i32) -> i32 = "SSL_get_error"
+    priv fn ssl_verify_result(ssl: std.ffi.MutPtr<u8>) -> i64 = "SSL_get_verify_result"
+    priv fn verify_text(code: i64) -> std.ffi.CStr = "X509_verify_cert_error_string"
+    priv fn err_clear() = "ERR_clear_error"
+    priv fn err_get() -> u64 = "ERR_get_error"
+    priv fn err_text(code: u64, @ptr mut into: [u8], len: u64) = "ERR_error_string_n"
+}
+
+/// Who the client trusts and who it says it is. PEM text throughout.
+pub struct Config {
+    /// Certificate authorities; empty uses the system's.
+    pub ca: str = ""
+    pub cert: str = ""
+    pub key: str = ""
+    /// The name or address the server's certificate has to cover.
+    pub server_name: str
+    /// kubeconfig's `insecure-skip-tls-verify`.
+    pub insecure: bool = false
+}
+
+pub struct Error { pub detail: str }
+
+/// What one non-blocking step did.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Done(u64)
+    WantRead
+    WantWrite
+    Closed
+}
+
+pub linear struct Session {
+    priv ctx: std.ffi.MutPtr<u8>
+    priv ssl: std.ffi.MutPtr<u8>
+}
+
+priv fn last_error(what: str) -> Error needs { Native } {
+    let code = Native.err_get()
+    if code == 0 { return Error { detail: what.clone() } }
+    let raw: [u8; 256] = [0; 256]
+    Native.err_text(code, mut raw, 256)
+    let end: u64 = 0
+    while end < 256 && raw[end] != 0 { end += 1 }
+    // `error:0A000086:SSL routines::certificate verify failed` reads better from the last colon.
+    let text = std.text.from_utf8_lossy(raw[0..end])
+    let parts = text.split(":")
+    let reason: str = parts.pop() ?? text
+    Error { detail: "$what: $reason" }
+}
+
+priv fn c_text(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(0)
+    out
+}
+
+priv fn add_authorities(ctx: std.ffi.MutPtr<u8>, pem: str) needs { Native } fails { Error } {
+    let bytes: [u8] = pem
+    let .Some(bio) = Native.bio_from(bytes, bytes.len().to_i32()) else { fail last_error("certificate authority") }
+    defer { let _ = Native.bio_free(bio) }
+    let store = Native.ctx_store(ctx)
+    let count: u64 = 0
+    let none = std.ffi.Ptr.null<u8>()
+    while Native.pem_cert(bio, none, none, none) is .Some(cert) {
+        let _ = Native.store_add(store, cert)
+        Native.cert_free(cert)
+        count += 1
+    }
+    Native.err_clear()
+    if count == 0 { fail Error { detail: "certificate authority: no certificate in the PEM data" } }
+}
+
+priv fn use_identity(ctx: std.ffi.MutPtr<u8>, cert_pem: str, key_pem: str) needs { Native } fails { Error } {
+    let none = std.ffi.Ptr.null<u8>()
+    let cert_bytes: [u8] = cert_pem
+    let .Some(cert_bio) = Native.bio_from(cert_bytes, cert_bytes.len().to_i32()) else { fail last_error("client certificate") }
+    defer { let _ = Native.bio_free(cert_bio) }
+    let .Some(leaf) = Native.pem_cert(cert_bio, none, none, none) else { fail last_error("client certificate") }
+    let used = Native.ctx_use_cert(ctx, leaf)
+    Native.cert_free(leaf)
+    if used != 1 { fail last_error("client certificate") }
+    while Native.pem_cert(cert_bio, none, none, none) is .Some(link) {
+        // The context takes ownership of a chain certificate it accepts.
+        if Native.ctx_ctrl(ctx, CTRL_EXTRA_CHAIN_CERT, 0, link) != 1 { Native.cert_free(link) }
+    }
+    Native.err_clear()
+    let key_bytes: [u8] = key_pem
+    let .Some(key_bio) = Native.bio_from(key_bytes, key_bytes.len().to_i32()) else { fail last_error("client key") }
+    defer { let _ = Native.bio_free(key_bio) }
+    let .Some(key) = Native.pem_key(key_bio, none, none, none) else { fail last_error("client key") }
+    let matched = Native.ctx_use_key(ctx, key)
+    Native.key_free(key)
+    if matched != 1 { fail last_error("client key") }
+}
+
+priv fn configure(ctx: std.ffi.MutPtr<u8>, config: Config) needs { Native } fails { Error } {
+    let _ = Native.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_2, std.ffi.MutPtr.null<u8>())
+    let _ = Native.ctx_ctrl(ctx, CTRL_MODE, MODE_PARTIAL_AND_MOVING, std.ffi.MutPtr.null<u8>())
+    Native.ctx_set_verify(ctx, if config.insecure { VERIFY_NONE } else { VERIFY_PEER }, std.ffi.Ptr.null<u8>())
+    if config.ca.is_empty() {
+        let _ = Native.ctx_default_paths(ctx)
+    } else {
+        add_authorities(ctx, config.ca)?
+    }
+    if !config.cert.is_empty() { use_identity(ctx, config.cert, config.key)? }
+    if Native.ctx_alpn(ctx, b"\x02h2", 3) != 0 { fail last_error("ALPN") }
+}
+
+/// Prepares a session on the connected, non-blocking socket `fd`. The caller keeps the socket and
+/// closes it after `Session.close`.
+pub fn Session.open(fd: i32, config: Config) -> Session needs { Native } fails { Error } {
+    Native.err_clear()
+    let .Some(ctx) = Native.ctx_new(Native.client_method()) else { fail last_error("TLS context") }
+    errdefer Native.ctx_free(ctx)
+    configure(ctx, config)?
+    let .Some(ssl) = Native.ssl_new(ctx) else { fail last_error("TLS session") }
+    errdefer Native.ssl_free(ssl)
+    let name = c_text(config.server_name)
+    if !is_address(config.server_name) { let _ = Native.ssl_ctrl(ssl, CTRL_SET_HOST_NAME, 0, name.view_of()) }
+    if Native.ssl_set_host(ssl, name.view_of()) != 1 { fail last_error("server name") }
+    if Native.ssl_set_fd(ssl, fd) != 1 { fail last_error("socket") }
+    Session { ctx, ssl }
+}
+
+/// SNI carries host names only; an address there makes some servers refuse the handshake.
+priv fn is_address(host: str) -> bool {
+    if host.contains(":") { return true }
+    for c in host.chars() {
+        if c != '.' && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+
+priv fn step_of(s: Session, ret: i32, what: str) -> Step needs { Native } fails { Error } {
+    if ret > 0 { return .Done(ret.to_u64()) }
+    match Native.ssl_error(s.ssl, ret) {
+        e if e == ERROR_WANT_READ => .WantRead
+        e if e == ERROR_WANT_WRITE => .WantWrite
+        e if e == ERROR_ZERO_RETURN => .Closed
+        _ => fail last_error(what)
+    }
+}
+
+pub fn Session.handshake(s: Session) -> Step needs { Native } fails { Error } {
+    Native.err_clear()
+    let ret = Native.ssl_connect(s.ssl)
+    try { step_of(s, ret, "TLS handshake")? } catch {
+        Error { detail } => {
+            let verdict = Native.ssl_verify_result(s.ssl)
+            if verdict != 0 {
+                let why = Native.verify_text(verdict).to_str() ?? "certificate rejected"
+                fail Error { detail: "server certificate: $why" }
+            }
+            fail Error { detail }
+        }
+    }
+}
+
+pub fn Session.read(s: Session, mut into: [u8]) -> Step needs { Native } fails { Error } {
+    Native.err_clear()
+    step_of(s, Native.ssl_read(s.ssl, mut into, into.len().to_i32()), "TLS read")?
+}
+
+pub fn Session.write(s: Session, bytes: [u8]) -> Step needs { Native } fails { Error } {
+    Native.err_clear()
+    step_of(s, Native.ssl_write(s.ssl, bytes, bytes.len().to_i32()), "TLS write")?
+}
+
+pub fn Session.close(move s: Session) needs { Native } {
+    let Session { ctx, ssl } = move s
+    Native.ssl_free(ssl)
+    Native.ctx_free(ctx)
+}
