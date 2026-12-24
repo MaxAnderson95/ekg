@@ -33,15 +33,16 @@ Switching is that quick because ekg asks for a kind's list as soon as you have t
 ## Requirements
 
 - Linux or macOS, and a terminal with 256 colours or more
-- OpenSSL 3
+- OpenSSL 3 or 4; on a Mac, Homebrew's (`brew install openssl`)
 - `kubectl` on the `PATH` for shells, attaching, editing, copying files and port-forwards
 - `helm` on the `PATH` to roll back or uninstall a release (looking at releases does not need it)
 
 ## Install
 
-There are no releases yet. Build it with the Blood toolchain named in `package.blood`:
+There are no releases yet. Build it with the Blood toolchain named in `package.blood`. On a Mac the program uses Homebrew's OpenSSL where it lies, so build it again when Homebrew moves to another major version:
 
 ```sh
+blood pkg fetch
 blood build -o ekg
 install ekg ~/.local/bin/
 ```
@@ -55,6 +56,8 @@ ekg --context prod --readonly
 ekg info                   # where settings are read from, and what is wrong with them
 ekg completion zsh         # also bash and fish
 ```
+
+`c` copies. On a Mac it goes to the clipboard through `pbcopy`. On Linux, and over SSH, ekg asks the terminal to do it (OSC 52), which a tmux with its usual settings does not pass on.
 
 Press `?` on any page for the keys that work there. The ones to start with:
 
