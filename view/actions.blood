@@ -8,7 +8,7 @@ priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon
 
 /// A container of the chosen objects whose image can be set. The same name in several objects is
 /// one field.
-priv struct Slot { container: str, init: bool, image: str, mixed: bool = false }
+priv struct ImageSlot { container: str, init: bool, image: str, mixed: bool = false }
 
 /// Changes on their way to the server, and what to say once they are made: `past` the objects
 /// `tail`.
@@ -29,6 +29,10 @@ priv struct Visit {
 pub struct Actions {
     /// Turns every change down, and entering containers with it.
     pub read_only: bool = false
+    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
+    /// What the pod behind a node shell runs, and where.
+    pub shell_image: str = "busybox:1.36"
+    pub shell_namespace: str = "default"
     /// The time of the last frame, in Unix seconds.
     pub now: i64 = 0
     priv plan: Plan = .Delete
@@ -41,7 +45,7 @@ pub struct Actions {
     priv dialog: Vec<Dialog> = []
     priv details: Vec<ekg.kube.Details> = []
     priv bodies: Vec<Vec<u8>> = []
-    priv slots: Vec<Slot> = []
+    priv slots: Vec<ImageSlot> = []
     priv revisions: Vec<ekg.kube.Revision> = []
     priv works: Vec<Work> = []
     priv drains: Vec<ekg.kube.Drain> = []
@@ -235,8 +239,8 @@ priv fn Actions.ask(mut s: Actions) {
         }
         .NodeShell => {
             let d = Dialog.ask("Shell on $what", ["Runs a privileged pod there, with the machine's disk under /host, and deletes it when you leave."], "Open")
-            d.add_text("Image", "busybox:1.36")
-            d.add_text("Namespace", "default")
+            d.add_text("Image", s.shell_image)
+            d.add_text("Namespace", s.shell_namespace)
             d
         }
         .Forward => {
@@ -302,8 +306,8 @@ priv fn Actions.narrow_revisions(mut s: Actions) {
     s.ask()
 }
 
-priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<Slot> {
-    let out: Vec<Slot> = []
+priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<ImageSlot> {
+    let out: Vec<ImageSlot> = []
     for d in all {
         for c in d.containers {
             let seen = false
@@ -312,7 +316,7 @@ priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<Slot> {
                 seen = true
                 if out[i].image != c.image { out[i].mixed = true; out[i].image = "" }
             }
-            if !seen { out.push(Slot { container: c.name.clone(), init: c.init, image: c.image.clone() }) }
+            if !seen { out.push(ImageSlot { container: c.name.clone(), init: c.init, image: c.image.clone() }) }
         }
     }
     out
@@ -320,6 +324,7 @@ priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<Slot> {
 
 /// Opens a shell in a container, or attaches to it.
 pub fn Actions.enter(mut s: Actions, pod: ekg.kube.Target, container: str, attach: bool) {
+    if s.read_only { s.say("read-only: nothing here can be changed", false); return }
     s.errands.push(.Hand(if attach { ekg.kubectl.attach_session(pod, container) } else { ekg.kubectl.shell_session(pod, container) }))
 }
 
@@ -601,7 +606,7 @@ pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
 
 /// Forgets questions and answers about a cluster we have left.
-pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, now: s.now } }
+pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), now: s.now } }
 
 /// Paints the question, or on the last line how things are going.
 pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
@@ -610,11 +615,11 @@ pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
         let lines = s.drains[i].report()
         lines.push("")
         lines.push("x stops it. Esc hides this while it carries on; r on the node brings it back.")
-        Dialog.tell(capital(s.drains[i].progress()), move lines).paint(mut g)
+        Dialog.tell(capital(s.drains[i].progress()), move lines).paint(mut g, palette(s.colors))
         return
     }
-    if !s.dialog.is_empty() { s.dialog[0].paint(mut g); return }
-    let p = palette()
+    if !s.dialog.is_empty() { s.dialog[0].paint(mut g, palette(s.colors)); return }
+    let p = palette(s.colors)
     let (line, tone) = s.news(p)
     if line.is_empty() { return }
     let foot = g.rows - 1

@@ -1,0 +1,211 @@
+/// The logs page: keeps the last lines of every container it follows in order of time, and shows
+/// those the filter takes.
+namespace ekg.view
+
+priv struct Kept {
+    line: ekg.kube.LogLine
+    /// Drawn by us across the page, from no container.
+    rule: bool = false
+    /// The filter takes it, so the text has it too.
+    shown: bool = false
+}
+
+pub struct Logs {
+    pub follow: ekg.kube.Follow
+    pub text: Text
+    priv kept: Vec<Kept> = []
+    priv times: bool = false
+    /// Whether lines say where they are from. It takes seeing the pods to know.
+    priv named: bool = false
+    /// The next `tend` starts over.
+    priv again: bool = false
+}
+
+/// `subject` says whose logs these are.
+pub fn Logs.new(subject: str, move follow: ekg.kube.Follow) -> Logs {
+    let title = if follow.previous { "previous logs $subject" } else { "logs $subject" }
+    Logs { follow: move follow, text: Text { title, grows: true, follow: true } }
+}
+
+priv fn pod_color(number: u64) -> terminal.Color {
+    let colors: [u32; 8] = [0x5EEAD4, 0xFBBF77, 0xC4B5FD, 0x86EFAC, 0xF9A8D4, 0x93C5FD, 0xFDE68A, 0xFCA5A5]
+    terminal.hex_color(colors[number % 8])
+}
+
+/// The time to the millisecond, always as wide.
+priv fn time_text(at: i64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: at - at % 1_000_000_000 })
+    let millis = at % 1_000_000_000 / 1_000_000
+    let pad = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    "${whole[0..whole.len() - 1]}.$pad${millis}Z"
+}
+
+priv fn Logs.dress(v: Logs, k: Kept) -> Styled {
+    let p = palette(v.text.colors)
+    let s = Styled {}
+    if k.rule { s.push_ink(k.line.body, p.accent, false); return s }
+    if v.times {
+        s.push_ink(if k.line.at == 0 { "                        " } else { time_text(k.line.at) }, p.muted, false)
+        s.text.push(" ")
+    }
+    let from: view ekg.kube.LogSource = v.follow.sources[k.line.source]
+    let color = pod_color(from.pod_number)
+    if v.follow.is_wide() { s.push_ink(from.pod, color, false); s.text.push(" ") }
+    if v.named || k.line.note { s.push_ink(from.container, color, true); s.text.push(" ") }
+    if k.line.note { s.push_ink(k.line.body, p.busy, false) } else { s.push_foreign(k.line.body) }
+    s
+}
+
+/// Shows kept lines `from` onwards again; the text must end just before them.
+priv fn Logs.show(mut v: Logs, from: u64) {
+    for i in from..v.kept.len() {
+        let s = v.dress(v.kept[i])
+        let shown = v.kept[i].rule || v.text.needle.takes(s.text)
+        v.kept[i].shown = shown
+        if shown { v.text.push(move s) }
+    }
+}
+
+priv fn Logs.show_all(mut v: Logs) {
+    let first = v.text.first()
+    v.text.cut_back(v.text.len())
+    v.show(0)
+    // Where the reader was means little once other lines are shown.
+    if first > v.text.len() { v.text.follow = true }
+}
+
+priv fn Logs.count_shown(v: Logs, from: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..v.kept.len() { if v.kept[i].shown { n += 1 } }
+    n
+}
+
+/// Puts new lines where their time belongs, and forgets the oldest beyond the cap.
+priv fn Logs.settle(mut v: Logs) {
+    if v.follow.fresh.is_empty() { return }
+    let fresh = std.mem.take(mut v.follow.fresh)
+    let named = v.follow.is_wide() || v.follow.sources.len() > 1
+    if named != v.named { v.named = named; v.show_all() }
+
+    let earliest = fresh[0].at
+    for l in fresh { if l.at < earliest { earliest = l.at } }
+    let old = v.kept.len()
+    let from = old
+    while from > 0 && v.kept[from - 1].line.at > earliest { from -= 1 }
+    let moved = v.count_shown(from)
+    // The time of the line at the top of the screen, if new ones might push it down.
+    let steady = v.text.len() - moved
+    let top_at: i64 = 0
+    if !v.text.follow && v.text.first() >= steady {
+        let left = v.text.first() - steady
+        for i in from..old {
+            if !v.kept[i].shown { continue }
+            if left == 0 { top_at = v.kept[i].line.at; break }
+            left -= 1
+        }
+    }
+    for l in move fresh { v.kept.push(Kept { line: move l }) }
+    let late = v.kept.slice_mut(from, v.kept.len())
+    late.sort_by { a, b => a.line.at.cmp(b.line.at) }
+    v.text.cut_back(moved)
+    v.show(from)
+    if top_at != 0 {
+        let before: u64 = 0
+        for i in from..v.kept.len() { if v.kept[i].shown && v.kept[i].line.at < top_at { before += 1 } }
+        let first = v.text.first()
+        if steady + before > first { v.text.shift(steady + before - first) }
+    }
+    if v.kept.len() > ekg.kube.LOG_CAP + ekg.kube.LOG_CAP / 4 {
+        let extra = v.kept.len() - ekg.kube.LOG_CAP
+        let shown: u64 = 0
+        for i in 0..extra { if v.kept[i].shown { shown += 1 } }
+        v.kept.drop_front(extra)
+        v.text.cut_front(shown)
+    }
+}
+
+pub fn Logs.tend(mut v: Logs, mut l: ekg.kube.Link, now: u64) {
+    if v.again { v.again = false; v.follow.restart(mut l) }
+    v.follow.keep_up(mut l, now)
+}
+
+priv fn Logs.empty(mut v: Logs) {
+    v.kept.clear()
+    v.text.clear()
+    v.text.follow = !(v.follow.since is .Head)
+}
+
+priv fn Logs.start_over(mut v: Logs) -> Act {
+    v.follow.fresh.clear()
+    v.empty()
+    v.again = true
+    .Repaint
+}
+
+/// A line across the page, or an empty one, to find this moment again later.
+priv fn Logs.draw_rule(mut v: Logs, body: str) {
+    let at = if v.kept.is_empty() { 0 } else { v.kept[v.kept.len() - 1].line.at }
+    v.kept.push(Kept { line: ekg.kube.LogLine { at, source: 0, body: body.clone() }, rule: true })
+    v.show(v.kept.len() - 1)
+    v.text.follow = true
+}
+
+priv fn Logs.filter(mut v: Logs, typed: str) {
+    v.text.needle = Needle.new(typed, true)
+    v.show_all()
+}
+
+pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
+    let .Key { code, mods, kind, .. } = e else { return v.text.on_event(e) }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if kind == terminal.KEY_RELEASE || ctrl && !v.text.typing || ctrl && code == 'c' { return v.text.on_event(e) }
+    if v.text.typing {
+        let typed = v.text.needle.text.clone()
+        match type_into(mut typed, code, ctrl) {
+            .Same => return .Nothing
+            .Done => v.text.typing = false
+            .Dropped => { v.text.typing = false; v.filter("") }
+            .Changed => v.filter(typed)
+        }
+        return .Repaint
+    }
+    if code >= '0' && code <= '6' {
+        let minutes: [u64; 7] = [0, 0, 1, 5, 15, 30, 60]
+        v.follow.since = if code == '0' { .Tail } else if code == '1' { .Head } else { .Seconds { n: 60 * minutes[(code - '0').to_u64()] } }
+        return v.start_over()
+    }
+    if code == '/' { v.text.typing = true; return .Repaint }
+    if code == terminal.KEY_ESCAPE && v.text.is_searching() { v.filter(""); return .Repaint }
+    if code == 's' { v.text.follow = !v.text.follow; return .Repaint }
+    if code == 't' { v.times = !v.times; v.show_all(); return .Repaint }
+    if code == 'a' && (v.follow.all || v.follow.has_more()) && !v.follow.is_wide() { v.follow.all = !v.follow.all; return v.start_over() }
+    if code == 'm' { v.draw_rule("────────────────────────────────────────────────────────────"); return .Repaint }
+    if code == terminal.KEY_ENTER { v.draw_rule(""); return .Repaint }
+    if code == 'C' { v.empty(); return .Repaint }
+    v.text.on_event(e)
+}
+
+priv fn Logs.set_hints(mut v: Logs) {
+    let since = v.follow.since
+    v.text.hints = [
+        Hint { text: "0 tail", on: since is .Tail }, Hint { text: "1 head", on: since is .Head }
+        Hint { text: "2 1m", on: since == .Seconds { n: 60 } }, Hint { text: "3 5m", on: since == .Seconds { n: 300 } }
+        Hint { text: "4 15m", on: since == .Seconds { n: 900 } }, Hint { text: "5 30m", on: since == .Seconds { n: 1800 } }
+        Hint { text: "6 1h", on: since == .Seconds { n: 3600 } }, Hint { text: "s scroll", on: v.text.follow }, Hint { text: "w wrap", on: v.text.wrap }
+        Hint { text: "t time", on: v.times }, Hint { text: "a all", on: v.follow.all }, Hint { text: "m mark" }, Hint { text: "C clear" }
+        Hint { text: "/ filter" }, Hint { text: "c copy" }, Hint { text: "^S save" }, Hint { text: "f full" }
+    ]
+}
+
+pub fn Logs.paint(mut v: Logs, mut g: terminal.Grid, move f: Frame) {
+    v.settle()
+    if f.problem.is_empty() { f.problem = v.follow.problem.clone() }
+    if f.problem.is_empty() && v.follow.left_out > 0 { f.problem = "too many containers: ${v.follow.left_out} are left out" }
+    if !v.follow.is_reading() && f.problem.is_empty() { f.state = .Loading }
+    v.set_hints()
+    v.text.tally = "${v.text.len()} of ${v.kept.len()}"
+    v.text.paint(mut g, f)
+    if v.text.len() == 0 && g.rows >= 5 && f.problem.is_empty() {
+        let _ = terminal.put_str_clipped(mut g, 1, 2, g.cols - 1, if v.kept.is_empty() { "Waiting for lines." } else { "No line matches. Esc clears the filter." }, terminal.style_fg(palette(f.colors).muted))
+    }
+}

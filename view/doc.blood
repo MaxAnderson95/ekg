@@ -1,0 +1,233 @@
+/// A page that reads one object, as YAML or described, and stays true while the object changes.
+namespace ekg.view
+
+@derive(Copy, Eq, Show)
+pub enum Style { Yaml, Described }
+
+/// The object a page is about.
+pub struct Subject { pub kind: ekg.kube.Kind, pub namespace_name: str, pub name: str }
+
+/// `pod default/web`.
+pub fn Subject.title(s: Subject) -> str {
+    let single: view str = if s.kind.singular.is_empty() { s.kind.plural } else { s.kind.singular }
+    if s.namespace_name.is_empty() { "$single ${s.name}" } else { "$single ${s.namespace_name}/${s.name}" }
+}
+
+pub fn Subject.path(s: Subject) -> str { "${s.kind.path(s.namespace_name)}/${s.name}" }
+
+pub struct Doc {
+    pub text: Text
+    priv subject: Subject
+    priv style: Style
+    /// The object as it came, and its version.
+    priv body: str = ""
+    priv version: str = ""
+    priv fetch: ekg.kube.Fetch = ekg.kube.Fetch.none()
+    /// Fetch as soon as we can.
+    priv want: bool = false
+    /// The version we last fetched for, so that one change is one fetch.
+    priv asked: str = ""
+    /// Tells us when the object changes. None or one, as are the events about it.
+    priv watch: Vec<ekg.kube.Feed> = []
+    priv events: Vec<ekg.kube.Feed> = []
+    priv events_seen: u64 = 0
+    /// What a description needs besides the object, such as a node's pods. None or one.
+    priv beside: Vec<ekg.kube.Feed> = []
+    priv beside_seen: u64 = 0
+    priv related: Related = Related {}
+    priv live: bool = true
+    priv managed: bool = false
+    priv decoded: bool = false
+    priv problem: str = ""
+    priv generation: u64 = 0
+    /// The text is behind what we know.
+    priv behind: bool = false
+    priv dressed_at: i64 = 0
+}
+
+pub fn Doc.new(subject: Subject, style: Style, decoded: bool) -> Doc {
+    Doc { subject: subject.clone(), style, decoded, text: Text { title: subject.title(), dress: if style is .Yaml { .Yaml } else { .Plain } } }
+}
+
+/// The YAML without the bookkeeping nobody reads.
+priv fn without_managed(yaml: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in yaml.split("\n") {
+        if inside && (line.starts_with("  - ") || line.starts_with("   ")) { continue }
+        inside = line == "  managedFields:"
+        if !inside { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// A secret's YAML with the values under `data` readable.
+priv fn with_data_decoded(yaml: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in yaml.split("\n") {
+        if !line.starts_with(" ") { inside = line == "data:" }
+        let colon = line.find(": ") ?? 0
+        if !inside || colon == 0 { out.push(line.clone()); continue }
+        let coded = line[colon + 2..line.len()].clone().replace("\"", "")
+        let raw: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(coded, std.enc.Base64.Standard)?) } catch { _ => .None }
+        let .Some(bytes) = raw else { out.push(line.clone()); continue }
+        let shown: Option<str> = try { .Some(bytes.to_str()?) } catch { _ => .None }
+        let .Some(value) = shown else { out.push("${line[0..colon]}: <${bytes.len()} bytes, not text>"); continue }
+        if !value.contains("\n") { out.push("${line[0..colon]}: $value"); continue }
+        out.push("${line[0..colon]}: |")
+        let rest = if value.ends_with("\n") { value[0..value.len() - 1].clone() } else { value.clone() }
+        for part in rest.split("\n") { out.push("    $part") }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn version_in(style: Style, body: str) -> str {
+    if style is .Described {
+        let raw: [u8] = body
+        return try { std.json.Cursor.new(raw).field("metadata")?.str_or("resourceVersion", "")? } catch { _ => "" }
+    }
+    for line in body.split("\n") { if line.starts_with("  resourceVersion: ") { return line[19..line.len()].clone().replace("\"", "") } }
+    ""
+}
+
+priv fn Doc.dress(mut d: Doc, now: i64) {
+    d.behind = false
+    d.dressed_at = now
+    if d.body.is_empty() { return }
+    if d.style is .Yaml {
+        let shown = if d.managed { d.body.clone() } else { without_managed(d.body) }
+        if d.decoded { shown = with_data_decoded(shown) }
+        d.text.set(shown)
+        return
+    }
+    let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
+    let .Ok(o) = object else { d.problem = "the server sent something unreadable"; return }
+    if !d.beside.is_empty() && d.beside[0].revision != d.beside_seen {
+        d.beside_seen = d.beside[0].revision
+        d.related = read_related(o, d.beside[0].rows)
+    }
+    let none: Vec<ekg.kube.Row> = []
+    let known = !d.events.is_empty() && d.events[0].state is .Live
+    d.text.set_lines(describe(o, if d.events.is_empty() { none } else { d.events[0].rows }, known, d.related, now, d.decoded, d.text.colors))
+}
+
+pub fn Doc.tend(mut d: Doc, mut l: ekg.kube.Link) {
+    if l.generation == 0 { return }
+    if d.generation != l.generation {
+        d.generation = l.generation
+        d.fetch = ekg.kube.Fetch.none()
+        d.want = d.live || d.body.is_empty()
+    }
+    if d.want && d.fetch.stream == 0 {
+        let accept = if d.style is .Yaml { "application/yaml" } else { "application/json" }
+        d.fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: d.subject.path(), accept, gzip: true })
+        d.want = d.fetch.stream == 0
+    }
+    if !d.live { return }
+    if d.watch.is_empty() { d.watch.push(ekg.kube.Feed.new(d.subject.kind, d.subject.namespace_name, ekg.kube.only_named(d.subject.name))) }
+    d.watch[0].keep_up(mut l)
+    if d.style is .Yaml { return }
+    if d.events.is_empty() {
+        let about = ekg.kube.escape("involvedObject.name=${d.subject.name},involvedObject.kind=${d.subject.kind.name}")
+        // Events about things outside any namespace are kept in one all the same, so look in all.
+        d.events.push(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "events", verbs: ["list", "watch"] }, d.subject.namespace_name, "fieldSelector=$about"))
+    }
+    d.events[0].keep_up(mut l)
+    if !d.beside.is_empty() { d.beside[0].keep_up(mut l) }
+}
+
+/// Stops everything, for when nobody looks. The next `tend` starts afresh.
+pub fn Doc.pause(mut d: Doc, mut l: ekg.kube.Link) {
+    l.cancel(d.fetch.stream)
+    d.halt(mut l)
+    d.generation = 0
+}
+
+priv fn Doc.halt(mut d: Doc, mut l: ekg.kube.Link) {
+    for f in mut d.watch { f.stop(mut l) }
+    for f in mut d.events { f.stop(mut l) }
+    for f in mut d.beside { f.stop(mut l) }
+    d.beside.clear()
+    d.watch.clear()
+    d.events.clear()
+    d.events_seen = 0
+}
+
+/// Fetches again when the watch has seen a version we have not.
+priv fn Doc.compare(mut d: Doc) {
+    if d.watch.is_empty() || !(d.watch[0].state is .Live) { return }
+    if d.watch[0].rows.is_empty() { d.problem = "it no longer exists"; return }
+    let version: view str = d.watch[0].rows[0].version
+    if version.is_empty() || version == d.version || version == d.asked { return }
+    d.asked = version.to_owned()
+    d.want = true
+}
+
+priv fn Doc.take_answer(mut d: Doc, mut l: ekg.kube.Link) {
+    let ok = d.fetch.is_ok()
+    let status = d.fetch.status
+    let body = d.fetch.take_body()
+    d.fetch = ekg.kube.Fetch.none()
+    d.problem = if ok { "" } else if status == 404 { "it no longer exists" } else if status == 403 { "not allowed to read it" } else { "the server answered $status" }
+    if !ok { return }
+    d.body = std.text.from_utf8_lossy(body)
+    d.version = version_in(d.style, d.body)
+    d.behind = true
+    if d.style is .Yaml { return }
+    if !d.beside.is_empty() || !d.live { return }
+    let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
+    if object is .Ok(o) && related_list(o) is .Some(f) { d.beside.push(f); d.beside_seen = 0 }
+}
+
+/// Takes an event if it belongs to this page.
+pub fn Doc.on_event(mut d: Doc, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
+    if d.fetch.on_event(e) {
+        if d.fetch.ended { d.take_answer(mut l) }
+        return true
+    }
+    if !d.watch.is_empty() && d.watch[0].on_event(mut l, e) { d.compare(); return true }
+    if !d.events.is_empty() && d.events[0].on_event(mut l, e) { return true }
+    !d.beside.is_empty() && d.beside[0].on_event(mut l, e)
+}
+
+pub fn Doc.on_key(mut d: Doc, code: u32) -> Act {
+    if code == 'r' {
+        d.live = !d.live
+        // A new watch starts by comparing versions, so nothing missed stays missed.
+        d.generation = 0
+        return .Repaint
+    }
+    if d.style is .Yaml && code == 'm' { d.managed = !d.managed; d.behind = true; return .Repaint }
+    if d.subject.kind.plural == "secrets" && code == 'x' { d.decoded = !d.decoded; d.behind = true; return .Repaint }
+    .Nothing
+}
+
+/// Ages move on by themselves, so a description is told again every ten seconds.
+priv const STALE: i64 = 10
+
+pub fn Doc.paint(mut d: Doc, mut g: terminal.Grid, move f: Frame) {
+    if !d.events.is_empty() && d.events[0].revision != d.events_seen { d.events_seen = d.events[0].revision; d.behind = true }
+    // Those can be thousands of rows that change all the time; once a second is often enough.
+    if !d.beside.is_empty() && d.beside[0].state is .Live && d.beside[0].revision != d.beside_seen && f.now != d.dressed_at { d.behind = true }
+    if d.behind || d.style is .Described && f.now >= d.dressed_at + STALE { d.dress(f.now) }
+    if f.problem.is_empty() { f.problem = d.problem.clone() }
+    if d.body.is_empty() && f.problem.is_empty() { f.state = .Loading }
+    let hints: Vec<Hint> = [Hint { text: "/ search" }, Hint { text: "n N next" }, Hint { text: "w wrap", on: d.text.wrap }, Hint { text: "r live", on: d.live }]
+    if d.style is .Yaml { hints.push(Hint { text: "m managed fields", on: d.managed }) }
+    if d.subject.kind.plural == "secrets" { hints.push(Hint { text: "x decode", on: d.decoded }) }
+    for h in ["c copy", "^S save", "f full"] { hints.push(Hint { text: h.clone() }) }
+    d.text.hints = move hints
+    d.text.paint(mut g, f)
+}
+
+test "decodes a secret's data in place and nothing else" {
+    let yaml = "apiVersion: v1\ndata:\n  a: aGVsbG8=\n  b: b25lCnR3bwo=\n  c: \"/w==\"\nkind: Secret\nmetadata:\n  name: aGVsbG8=\n"
+    assert with_data_decoded(yaml) == "apiVersion: v1\ndata:\n  a: hello\n  b: |\n    one\n    two\n  c: <1 bytes, not text>\nkind: Secret\nmetadata:\n  name: aGVsbG8=\n"
+}
+
+test "managed fields go, whatever their depth, and the version is found" {
+    let yaml = "metadata:\n  managedFields:\n  - apiVersion: v1\n    fieldsV1:\n      f:x: {}\n  - manager: b\n  name: x\n  resourceVersion: \"12\"\n"
+    assert without_managed(yaml) == "metadata:\n  name: x\n  resourceVersion: \"12\"\n"
+    assert version_in(.Yaml, yaml) == "12"
+}

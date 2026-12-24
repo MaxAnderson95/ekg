@@ -1,0 +1,85 @@
+/// Kubernetes quantities (`100m`, `1Gi`, `1.5`) as numbers, and CPU and memory as people read them.
+namespace ekg.kube
+
+priv const MEBIBYTE: f64 = 1048576.0
+
+/// What a suffix multiplies by; 0 when it is not one.
+priv fn scale_of(suffix: str) -> f64 {
+    match suffix {
+        "" => 1.0
+        "n" => 0.000000001
+        "u" => 0.000001
+        "m" => 0.001
+        "k" => 1000.0
+        "M" => 1000000.0
+        "G" => 1000000000.0
+        "T" => 1000000000000.0
+        "P" => 1000000000000000.0
+        "E" => 1000000000000000000.0
+        "Ki" => 1024.0
+        "Mi" => MEBIBYTE
+        "Gi" => 1073741824.0
+        "Ti" => 1099511627776.0
+        "Pi" => 1125899906842624.0
+        "Ei" => 1152921504606846976.0
+        _ => 0.0
+    }
+}
+
+/// The number at the start of `raw`, and where it ends; the end is 0 when there is none.
+priv fn read_number(raw: [u8]) -> (f64, u64) {
+    let at: u64 = 0
+    let minus = raw.len() > 0 && raw[0] == '-'
+    if minus { at = 1 }
+    let first = at
+    let n: f64 = 0.0
+    while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' { n = n * 10.0 + (raw[at] - '0').to_f64(); at += 1 }
+    if at == first { return (0.0, 0) }
+    if at + 1 < raw.len() && raw[at] == '.' && raw[at + 1] >= '0' && raw[at + 1] <= '9' {
+        at += 1
+        let part: f64 = 0.0
+        let of: f64 = 1.0
+        while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' { part = part * 10.0 + (raw[at] - '0').to_f64(); of = of * 10.0; at += 1 }
+        n += part / of
+    }
+    (if minus { 0.0 - n } else { n }, at)
+}
+
+/// The value of a quantity in whole units (cores, bytes, counts).
+pub fn quantity(s: str) -> Option<f64> {
+    let raw: [u8] = s
+    let (n, end) = read_number(raw)
+    if end == 0 { return .None }
+    let suffix: view str = s[end..s.len()]
+    let scale = scale_of(suffix)
+    if scale != 0.0 { return .Some(n * scale) }
+    if !suffix.starts_with("e") && !suffix.starts_with("E") { return .None }
+    let power = std.num.parse_i64(suffix[1..suffix.len()]) catch { _ => return .None }
+    if power < -18 || power > 18 { return .None }
+    while power > 0 { n = n * 10.0; power -= 1 }
+    while power < 0 { n = n / 10.0; power += 1 }
+    .Some(n)
+}
+
+/// Whole thousandths of a core, rounded up as the API server does.
+priv fn millicores(cores: f64) -> f64 { std.f64.ceil(cores * 1000.0 - 0.000001) }
+
+pub fn cpu_text(cores: f64) -> str { "${millicores(cores).to_i64()}m" }
+
+pub fn memory_text(bytes: f64) -> str { "${(bytes / MEBIBYTE).to_i64()}Mi" }
+
+/// How much of `whole` is used, in percent, or `n/a` when nothing was set.
+priv fn share(used: f64, whole: f64) -> str { if whole <= 0.0 { "n/a" } else { "${std.f64.floor(used * 100.0 / whole + 0.000001).to_i64()}" } }
+
+pub fn cpu_share(used: f64, whole: f64) -> str { share(millicores(used), millicores(whole)) }
+pub fn memory_share(used: f64, whole: f64) -> str { share(used, whole) }
+
+test "quantities have the value Kubernetes gives them" {
+    let known: Vec<(str, f64)> = [("100m", 0.1), ("1Gi", 1073741824.0), ("1500M", 1500000000.0), ("2", 2.0), ("1.5", 1.5), ("1e3", 1000.0), ("5E", 5000000000000000000.0), ("250000000n", 0.25)]
+    for pair in known {
+        assert quantity(pair.0) is .Some(n) && std.f64.floor(n * 1000.0 + 0.5) == std.f64.floor(pair.1 * 1000.0 + 0.5)
+    }
+    for bad in ["", "m", "x1", "1 Gi", "1Q", "1e"] { assert quantity(bad) is .None }
+    assert cpu_text(0.1004) == "101m" && cpu_text(0.0) == "0m" && memory_text(1073741824.0) == "1024Mi"
+    assert cpu_share(0.09, 0.1) == "90" && cpu_share(1.0, 0.0) == "n/a" && memory_share(3.0, 2.0) == "150"
+}

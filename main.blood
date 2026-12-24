@@ -1,5 +1,21 @@
 namespace ekg
 
+priv fn pick(first: str, otherwise: str) -> str { if first.is_empty() { otherwise.clone() } else { first.clone() } }
+
+/// Puts the app on a context: where the flags say when starting, else where K9s left it, else
+/// where the kubeconfig points.
+priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
+    let place = settings.place(config.cluster_of(context), context)
+    let usual_place = pick(config.namespace_of(context), place.namespace_name)
+    let usual_view = pick(place.view, settings.default_view)
+    let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
+    let first = if starting { pick(flags.command ?? "", usual_view) } else { usual_view.clone() }
+    let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
+    let mine = settings.clone()
+    app.enter_context(namespace_name, first, place.favorites, mine.colors(skin))
+    app.actions.read_only = !flags.write && (flags.readonly || (place.read_only ?? settings.read_only))
+}
+
 /// Does what the app wants from kubectl. A session gets the terminal; the connection is kept
 /// alive meanwhile, and the screen starts afresh after it. Answers whether to paint again.
 priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host: terminal.Host, mut screen: terminal.Screen, mut link: kube.Link, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) -> bool needs {
@@ -19,7 +35,7 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
                 let events: Vec<net.Event> = []
                 let _ = link.turn(asks, answers, std.perf.now_ns(), mut events)
                 let _ = app.on_network(mut link, events)
-                app.tend(mut link)
+                app.tend(mut link, std.perf.now_ns())
             }
             let _ = terminal.Host.close(std.mem.replace(mut host, terminal.Host.open()))
             let size = host.size()
@@ -33,11 +49,12 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
 }
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
-priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
+priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
     std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
-    let app = view.App.new(config, config.namespace_of(link.context))
+    let app = view.App.new(config, settings)
+    arrive(mut app, config, settings, flags, link.context, true)
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
@@ -56,7 +73,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, a
             if !host.show(mut screen, bytes) { return }
             dirty = false
         }
-        app.tend(mut link)
+        app.tend(mut link, std.perf.now_ns())
         if run_errands(mut app, mut children, mut host, mut screen, mut link, asks, answers) { dirty = true; continue }
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
@@ -82,10 +99,12 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, a
                     .Repaint => dirty = true
                     .Context { name } => {
                         link.switch_to(name)
-                        app.entered_context(config.namespace_of(name))
+                        arrive(mut app, config, settings, flags, name, false)
                         events.clear()
                         dirty = true
                     }
+                    .Copy { text } => { app.say(keep.copy(mut host, text)); dirty = true }
+                    .Save { name, text } => { app.say(keep.save(link.context, name, text)); dirty = true }
                     .Nothing => {}
                 }
             }
@@ -99,10 +118,39 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, a
     }
 }
 
+priv const VERSION: str = "0.1.0"
+
+/// `ekg version` and `ekg info`.
+priv fn tell(what: str, folders: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let lines: Vec<str> = []
+    match what {
+        "version" => lines.push("ekg $VERSION")
+        "info" => {
+            lines.push("ekg $VERSION")
+            lines.push("Settings are read from K9s's own folders, the first one that has each file:")
+            for f in folders { lines.push("  $f") }
+            for p in settings.load(folders).problems { lines.push("Problem: $p") }
+        }
+        _ => { std.sys.Stdio.eprintln("ekg: unknown command $what (try --help)"); return 2 }
+    }
+    let _ = try std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.ProcSys } {
         std.sys.Process.ignore_sigpipe()
-        let config = kube.load_config() catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
+        let flags = cli.parse_versioned<Flags>("ekg", VERSION, std.os.args()) catch { u => return cli.report(move u) }
+        let folders = settings.folders()
+        if flags.what is .Some(what) { return tell(what, folders) }
+        let config = kube.load_config(flags.kubeconfig ?? "") catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
+        let context = pick(flags.context ?? "", config.current)
+        if config.find(context) is .None { std.sys.Stdio.eprintln("ekg: no context named $context"); return 1 }
+        config.overrides = kube.Overrides {
+            cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
+            act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
+        }
+        let told = settings.load(folders)
         let host = terminal.Host.open()
         if !host.is_tty() {
             let _ = terminal.Host.close(move host)
@@ -111,11 +159,11 @@ pub fn main() -> u8 {
         }
         let asks = std.sync.Channel.unbounded<kube.Ask>()
         let answers = std.sync.Channel.unbounded<kube.Answer>()
-        let link = kube.Link.new(config, config.current)
+        let link = kube.Link.new(config, context)
         scope {
             let helper: std.tasks.Task<(), std.tasks.NoError> = fork { kube.sign_in_desk(asks, answers) }
             let children = kubectl.Children.new(config)
-            run(mut host, mut link, config, asks, answers, mut children)
+            run(mut host, mut link, config, told, flags, asks, answers, mut children)
             kubectl.Children.close(move children)
             let _ = terminal.Host.close(move host)
             kube.Link.close(move link)

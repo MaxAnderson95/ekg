@@ -47,6 +47,8 @@ pub linear struct Client {
     priv want_write: bool
     priv authority: str
     priv token: str
+    priv act_as: str
+    priv act_groups: Vec<str>
     /// Why the connection could not even be started; `pump` reports it.
     priv refused: str
     priv heard: u64
@@ -59,6 +61,9 @@ pub struct Target {
     /// Filled in by `Target.resolve`, which may block; `dial` never does.
     pub addr: Option<std.sys.SocketAddr> = .None
     pub token: str = ""
+    /// Whom to act as; empty for ourselves.
+    pub act_as: str = ""
+    pub act_groups: Vec<str> = []
     pub tls: tls.Config
 }
 
@@ -139,7 +144,8 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
     let h2 = http.H2Conn.open(.Client, config, mut tx)
     Client {
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
-        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), refused, heard: 0, pinged: false
+        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), act_as: target.act_as.clone()
+        act_groups: target.act_groups.clone(), refused, heard: 0, pinged: false
     }
 }
 
@@ -170,6 +176,11 @@ pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
         let field = http.H2Field.new(b"authorization", value)
         field.never_index = true
         headers.push(move field)
+    }
+    if !c.act_as.is_empty() {
+        let who: [u8] = c.act_as
+        headers.push(http.H2Field.new(b"impersonate-user", who))
+        for g in c.act_groups { let group: [u8] = g; headers.push(http.H2Field.new(b"impersonate-group", group)) }
     }
     if !r.content_type.is_empty() {
         let kind: [u8] = r.content_type

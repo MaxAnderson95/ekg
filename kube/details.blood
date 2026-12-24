@@ -2,12 +2,12 @@
 /// ports, how many replicas, which revisions. Read from the object's JSON when it is needed.
 namespace ekg.kube
 
-pub struct Container { pub name: str, pub image: str, pub init: bool }
+pub struct ImageOf { pub name: str, pub image: str, pub init: bool }
 
 pub struct Port { pub container: str, pub name: str, pub number: u64 }
 
 pub struct Details {
-    pub containers: Vec<Container> = []
+    pub containers: Vec<ImageOf> = []
     /// Containers that can be entered now, sidecars and debug containers included.
     pub running: Vec<str> = []
     /// The one `kubectl.kubernetes.io/default-container` prefers.
@@ -37,7 +37,7 @@ priv fn read_containers(spec: std.json.Cursor, mut d: Details) fails { std.json.
         let each = found
         while each.next_elem()? is .Some(c) {
             let name = c.str_or("name", "")?
-            d.containers.push(Container { name: name.clone(), image: c.str_or("image", "")?, init })
+            d.containers.push(ImageOf { name: name.clone(), image: c.str_or("image", "")?, init })
             let .Some(ports) = c.opt_field("ports")? else { continue }
             let port = ports
             while port.next_elem()? is .Some(p) {

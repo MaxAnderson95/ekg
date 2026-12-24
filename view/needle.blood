@@ -1,0 +1,61 @@
+/// What someone typed to find lines with.
+namespace ekg.view
+
+pub struct Needle {
+    pub text: str = ""
+    /// Typed with a leading `!`: wants the lines that do not match.
+    priv against: bool = false
+    /// None when nothing was typed, else one.
+    priv matcher: Vec<regex.Matcher> = []
+}
+
+priv fn literal(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x80 && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == ' ') { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// A pattern in any letter case. What is no valid pattern, or not yet, means itself, so `f(` finds
+/// `f(`. Only a filter gives a leading `!` a meaning.
+pub fn Needle.new(text: str, is_filter: bool) -> Needle {
+    let n = Needle { text: text.clone(), against: is_filter && text.starts_with("!") }
+    let want: view str = if n.against { text[1..text.len()] } else { text[0..text.len()] }
+    if want.is_empty() { return n }
+    let options = regex.CompileOptions { budget: .Runtime }
+    let made: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile("(?i)$want", options)
+    match move made {
+        .Ok(m) => n.matcher.push(move m)
+        .Err(_) => {
+            let plain: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile("(?i)${literal(want.to_owned())}", options)
+            if move plain is .Ok(m) { n.matcher.push(move m) }
+        }
+    }
+    n
+}
+
+pub fn Needle.is_empty(n: Needle) -> bool { n.matcher.is_empty() }
+
+/// Whether the line is one of those asked for. Everything is, when nothing was typed.
+pub fn Needle.takes(n: Needle, line: str) -> bool { n.matcher.is_empty() || regex.is_match(n.matcher[0], line) != n.against }
+
+/// The parts of the line that match, to light up.
+pub fn Needle.spans(n: Needle, line: str) -> Vec<regex.Span> {
+    let out: Vec<regex.Span> = []
+    if n.matcher.is_empty() || n.against { return out }
+    let found = regex.find_all(n.matcher[0], line)
+    for i in 0..found.len() { out.push(found.get(i)) }
+    out
+}
+
+test "patterns, their opposite, and text that is no pattern" {
+    let n = Needle.new("err|warn", true)
+    assert n.takes("an ERROR") && !n.takes("fine") && n.spans("a warn")[0].lo == 2
+    let not = Needle.new("!err", true)
+    assert !not.takes("an ERROR") && not.takes("fine") && not.spans("fine").is_empty()
+    assert Needle.new("f(", true).takes("call f(x)") && !Needle.new("f(", true).takes("call f")
+    assert Needle.new("", true).takes("x") && Needle.new("!", true).takes("x")
+    assert Needle.new("!x", false).takes("a!x")
+}

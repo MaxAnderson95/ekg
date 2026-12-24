@@ -70,6 +70,22 @@ pub fn number(src: [u8], num: u32) -> i64 {
 
 pub fn text(src: [u8]) -> str { std.text.from_utf8_lossy(src) }
 
+/// How often field `num` occurs: the length of a repeated field, or whether an optional one is set.
+pub fn count(src: [u8], num: u32) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while next(src, mut at) is .Some(f) { if f.num == num { n += 1 } }
+    n
+}
+
+/// Every string in the repeated field `num`.
+pub fn texts(src: [u8], num: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while next(src, mut at) is .Some(f) { if f.num == num { out.push(text(f.bytes)) } }
+    out
+}
+
 test "walks nested fields and stops at damage" {
     // 1: 150, 2: "hi", then a length that runs off the end.
     let src: [u8] = b"\x08\x96\x01\x12\x02hi\x1a\x7f"
@@ -80,4 +96,5 @@ test "walks nested fields and stops at damage" {
     assert number(src, 1) == 150
     let _ = next(src, mut at)
     assert next(src, mut at) is .None
+    assert count(src, 1) == 1 && count(src, 9) == 0 && texts(src, 2).len() == 1
 }

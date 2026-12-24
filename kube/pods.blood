@@ -4,8 +4,25 @@ namespace ekg.kube
 @derive(Copy, Eq, Show)
 pub enum Health { Good, Busy, Bad, Done }
 
+/// Who made an object, or for an event the object it is about.
+pub struct Owner {
+    pub kind: str = ""
+    pub api_version: str = ""
+    pub name: str = ""
+    pub uid: str = ""
+}
+
+/// What a pod may use, or what a node has to give (as its limit). In cores and bytes; 0 is unset.
+@derive(Copy)
+pub struct Budget {
+    pub cpu_request: f64 = 0.0
+    pub cpu_limit: f64 = 0.0
+    pub memory_request: f64 = 0.0
+    pub memory_limit: f64 = 0.0
+}
+
 /// One line of a table. `cells` follow the kind's columns; age is kept as a time because it
-/// changes without the object changing.
+/// changes without the object changing, and a cell that does the same is a `moment`.
 pub struct Row {
     pub namespace_name: str = ""
     pub name: str = ""
@@ -14,6 +31,14 @@ pub struct Row {
     pub created: i64 = 0
     pub cells: Vec<str> = []
     pub health: Health = .Good
+    pub owner: Owner = Owner {}
+    /// The label selector that finds this object's pods; empty when it has none.
+    pub pods: str = ""
+    /// The volume claims a pod uses.
+    pub claims: Vec<str> = []
+    pub budget: Budget = Budget {}
+    /// The object's whole message, in feeds that keep it.
+    pub raw: Vec<u8> = []
 }
 
 pub struct Meta {
@@ -23,6 +48,23 @@ pub struct Meta {
     pub version: str = ""
     pub created: i64 = 0
     pub deleting: bool = false
+    /// `app=web,tier=front`
+    pub labels: str = ""
+    pub owner: Owner = Owner {}
+}
+
+/// Adds one entry of a string map as `key=value`.
+priv fn push_pair(mut out: str, entry: [u8]) {
+    if !out.is_empty() { out.push(",") }
+    out.push(wire.text(wire.first(entry, 1)))
+    out.push("=")
+    out.push(wire.text(wire.first(entry, 2)))
+}
+
+/// The controlling owner wins over any other.
+priv fn read_owner(src: [u8], mut into: Owner) {
+    if !into.name.is_empty() && wire.number(src, 6) == 0 { return }
+    into = Owner { kind: wire.text(wire.first(src, 1)), api_version: wire.text(wire.first(src, 5)), name: wire.text(wire.first(src, 3)), uid: wire.text(wire.first(src, 4)) }
 }
 
 pub fn read_meta(src: [u8]) -> Meta {
@@ -36,16 +78,95 @@ pub fn read_meta(src: [u8]) -> Meta {
             6 => m.version = wire.text(f.bytes)
             8 => m.created = wire.number(f.bytes, 1)
             9 => m.deleting = true
+            11 => push_pair(mut m.labels, f.bytes)
+            13 => read_owner(f.bytes, mut m.owner)
             _ => {}
         }
     }
     m
 }
 
+/// The row of an object; its labels become the last cell, for `labels_column`.
+pub fn row_of(m: Meta, move cells: Vec<str>, health: Health) -> Row {
+    let all = move cells
+    all.push(m.labels.clone())
+    Row {
+        namespace_name: m.namespace_name.clone(), name: m.name.clone(), uid: m.uid.clone(), version: m.version.clone(), created: m.created
+        cells: move all, health, owner: m.owner.clone()
+    }
+}
+
+pub fn labels_column() -> Column { Column { title: "LABELS", wide: true } }
+
+/// A cell that shows how long ago something was. Empty when it never was.
+pub fn moment(seconds: i64) -> str { if seconds == 0 { "" } else { "@$seconds" } }
+
+/// The time inside the `Time` message `num` of `src`, 0 when absent.
+priv fn time_at(src: [u8], num: u32) -> i64 { wire.number(wire.first(src, num), 1) }
+
+/// The amount of `name` in the resource map `num` of `src`, 0 when absent.
+priv fn amount(src: [u8], num: u32, name: str) -> f64 { quantity(amount_text(src, num, name)) ?? 0.0 }
+
+priv fn amount_text(src: [u8], num: u32, name: str) -> str {
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num == num && wire.text(wire.first(f.bytes, 1)) == name { return wire.text(wire.first(wire.first(f.bytes, 2), 1)) }
+    }
+    ""
+}
+
+/// What the pod asked for.
+priv struct Wanted {
+    containers: u64 = 0
+    inits: u64 = 0
+    /// Init containers that keep running beside the others.
+    sidecars: Vec<str> = []
+    node: str = ""
+    account: str = ""
+    gates: Vec<str> = []
+    claims: Vec<str> = []
+    budget: Budget = Budget {}
+}
+
+priv fn add_budget(mut b: Budget, container: [u8]) {
+    let resources = wire.first(container, 8)
+    if resources.len() == 0 { return }
+    b.cpu_request += amount(resources, 2, "cpu")
+    b.cpu_limit += amount(resources, 1, "cpu")
+    b.memory_request += amount(resources, 2, "memory")
+    b.memory_limit += amount(resources, 1, "memory")
+}
+
+priv fn read_spec(src: [u8], pod: str) -> Wanted {
+    let w = Wanted {}
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        match f.num {
+            1 => {
+                let source = wire.first(f.bytes, 2)
+                let claim = wire.first(wire.first(source, 10), 1)
+                if claim.len() > 0 { w.claims.push(wire.text(claim)) }
+                else if wire.first(source, 29).len() > 0 { w.claims.push("$pod-${wire.text(wire.first(f.bytes, 1))}") }
+            }
+            2 => { w.containers += 1; add_budget(mut w.budget, f.bytes) }
+            8 => w.account = wire.text(f.bytes)
+            10 => w.node = wire.text(f.bytes)
+            20 => {
+                w.inits += 1
+                if wire.text(wire.first(f.bytes, 24)) == "Always" { w.sidecars.push(wire.text(wire.first(f.bytes, 1))); add_budget(mut w.budget, f.bytes) }
+            }
+            28 => w.gates.push(wire.text(wire.first(f.bytes, 1)))
+            _ => {}
+        }
+    }
+    w
+}
+
 priv struct Containers {
-    total: u64 = 0
     ready: u64 = 0
     restarts: i64 = 0
+    /// When a container last died and was started again.
+    restarted: i64 = 0
     running: bool = false
     reason: str = ""
 }
@@ -62,86 +183,117 @@ priv fn stopped_reason(state: [u8]) -> str {
     if signal != 0 { "Signal:$signal" } else { "ExitCode:${wire.number(ended, 1)}" }
 }
 
-priv fn count_container(mut c: Containers, src: [u8]) {
-    let ready = wire.number(src, 4) != 0
+priv fn count_restarts(mut c: Containers, src: [u8]) {
     c.restarts += wire.number(src, 5)
-    if ready { c.ready += 1 }
-    let state = wire.first(src, 2)
-    let why = stopped_reason(state)
+    let died = time_at(wire.first(wire.first(src, 3), 3), 6)
+    if died > c.restarted { c.restarted = died }
+}
+
+priv fn count_container(mut c: Containers, src: [u8]) {
+    count_restarts(mut c, src)
+    let why = stopped_reason(wire.first(src, 2))
+    if why.is_empty() && wire.number(src, 4) != 0 { c.ready += 1; c.running = true }
     // kubectl walks containers backwards, so the first one with a reason is the one shown.
-    if c.reason.is_empty() { c.reason = why.clone() }
-    if ready && why.is_empty() { c.running = true }
+    if c.reason.is_empty() { c.reason = why }
+}
+
+/// What an init container still holds up, or "" when it is done. A sidecar is done once started.
+priv fn init_reason(src: [u8], sidecar: bool, done: u64, total: u64) -> str {
+    let state = wire.first(src, 2)
+    let ended = wire.first(state, 3)
+    if ended.len() > 0 && wire.number(ended, 1) == 0 || sidecar && wire.number(src, 9) != 0 { return "" }
+    let why = stopped_reason(state)
+    if why.is_empty() || why == "PodInitializing" { "Init:$done/$total" } else { "Init:$why" }
 }
 
 pub fn pod_columns() -> Vec<Column> {
     [
-        Column { title: "READY", right: true }, Column { title: "STATUS", tone: true }
-        Column { title: "RESTARTS", right: true, optional: true }, Column { title: "IP", optional: true }
-        Column { title: "NODE", optional: true }
+        Column { title: "READY", right: true, sense: .Ratio, key: 'R' }, Column { title: "STATUS", tone: true, key: 'S' }
+        Column { title: "RESTARTS", right: true, optional: true, sense: .Number, key: 'T' }
+        Column { title: "LAST RESTART", right: true, wide: true, sense: .Moment }
+        Column { title: "CPU", right: true, sense: .Quantity, key: 'C', gauge: .Cpu }
+        Column { title: "%CPU/R", right: true, sense: .Percent, key: 'X', gauge: .CpuOfRequest, optional: true, spare: true }
+        Column { title: "%CPU/L", right: true, sense: .Percent, gauge: .CpuOfLimit, optional: true }
+        Column { title: "MEM", right: true, sense: .Quantity, key: 'M', gauge: .Memory }
+        Column { title: "%MEM/R", right: true, sense: .Percent, key: 'Z', gauge: .MemoryOfRequest, optional: true, spare: true }
+        Column { title: "%MEM/L", right: true, sense: .Percent, gauge: .MemoryOfLimit, optional: true }
+        Column { title: "CPU/RL", right: true, wide: true }, Column { title: "MEM/RL", right: true, wide: true }
+        Column { title: "IP", optional: true, spare: true, key: 'I' }, Column { title: "NODE", optional: true, key: 'O' }
+        Column { title: "SERVICE-ACCOUNT", wide: true }, Column { title: "NOMINATED NODE", wide: true }
+        Column { title: "READINESS GATES", wide: true }, Column { title: "QOS", wide: true }, labels_column()
     ]
 }
 
 pub fn pod_row(src: [u8]) -> Row {
     let meta = read_meta(wire.first(src, 1))
-    let spec = wire.first(src, 2)
+    let want = read_spec(wire.first(src, 2), meta.name)
     let status = wire.first(src, 3)
     let main = Containers {}
-    let node = ""
-    let init_total: u64 = 0
-    let at: u64 = 0
-    while wire.next(spec, mut at) is .Some(f) {
-        match f.num {
-            2 => main.total += 1
-            10 => node = wire.text(f.bytes)
-            20 => init_total += 1
-            _ => {}
-        }
-    }
+    let init = Containers {}
     let phase = ""
     let reason = ""
     let ip = ""
+    let nominated = ""
+    let qos = ""
     let gated = false
-    let init_done: u64 = 0
-    let init_reason = ""
-    let init_restarts: i64 = 0
-    at = 0
+    let is_ready = false
+    let initialized = false
+    let gates_open: u64 = 0
+    let holding = ""
+    let inits_seen: u64 = 0
+    let at: u64 = 0
     while wire.next(status, mut at) is .Some(f) {
         match f.num {
             1 => phase = wire.text(f.bytes)
-            2 => { if wire.text(wire.first(f.bytes, 5)) == "SchedulingGated" { gated = true } }
+            2 => {
+                let kind = wire.text(wire.first(f.bytes, 1))
+                let yes = wire.text(wire.first(f.bytes, 2)) == "True"
+                if kind == "Ready" { is_ready = yes }
+                if kind == "Initialized" { initialized = yes }
+                if kind == "PodScheduled" && wire.text(wire.first(f.bytes, 5)) == "SchedulingGated" { gated = true }
+                if yes && want.gates.contains(kind) { gates_open += 1 }
+            }
             4 => reason = wire.text(f.bytes)
             6 => ip = wire.text(f.bytes)
             8 => count_container(mut main, f.bytes)
+            9 => qos = wire.text(f.bytes)
             10 => {
-                init_restarts += wire.number(f.bytes, 5)
-                let state = wire.first(f.bytes, 2)
-                let ended = wire.first(state, 3)
-                let sidecar = wire.number(f.bytes, 9) != 0 && wire.first(state, 2).len() > 0
-                if (ended.len() > 0 && wire.number(ended, 1) == 0) || sidecar {
-                    init_done += 1
-                } else if init_reason.is_empty() {
-                    let why = stopped_reason(state)
-                    init_reason = if why.is_empty() || why == "PodInitializing" { "Init:$init_done/$init_total" } else { "Init:$why" }
+                // Containers after the one still working have not begun.
+                if holding.is_empty() {
+                    let sidecar = !want.sidecars.is_empty() && want.sidecars.contains(wire.text(wire.first(f.bytes, 1)))
+                    holding = init_reason(f.bytes, sidecar, inits_seen, want.inits)
+                    count_restarts(mut init, f.bytes)
+                    if sidecar { count_restarts(mut main, f.bytes); if holding.is_empty() && wire.number(f.bytes, 4) != 0 { main.ready += 1 } }
                 }
+                inits_seen += 1
             }
+            11 => nominated = wire.text(f.bytes)
             _ => {}
         }
     }
+    let total = want.containers + want.sidecars.len()
     let shown = if !reason.is_empty() { reason.clone() } else if gated { "SchedulingGated" } else { phase.clone() }
-    if !init_reason.is_empty() {
-        shown = init_reason.clone()
-        main.restarts = init_restarts
-    } else if !main.reason.is_empty() {
-        shown = if main.reason == "Completed" && main.running { "Running" } else { main.reason.clone() }
+    let starting = !holding.is_empty() && !initialized
+    if starting { shown = holding.clone(); main.restarts = init.restarts; main.restarted = init.restarted }
+    else if !main.reason.is_empty() {
+        shown = if main.reason == "Completed" && main.running { if is_ready { "Running" } else { "NotReady" } } else { main.reason.clone() }
     }
-    if meta.deleting { shown = if reason == "NodeLost" { "Unknown" } else { "Terminating" } }
+    if meta.deleting {
+        if reason == "NodeLost" { shown = "Unknown" } else if phase != "Succeeded" && phase != "Failed" { shown = "Terminating" }
+    }
     let health: Health = if shown == "Completed" || shown == "Succeeded" { .Done }
-        else if shown == "Running" { if main.ready == main.total { .Good } else { .Busy } }
+        else if shown == "Running" { if main.ready == total && is_ready { .Good } else { .Busy } }
         else if shown == "Pending" || shown == "ContainerCreating" || shown == "PodInitializing" || shown == "Terminating"
-            || shown == "SchedulingGated" || !init_reason.is_empty() && init_reason.contains("/") { .Busy }
+            || shown == "SchedulingGated" || shown == "NotReady" || starting && shown.contains("/") { .Busy }
         else { .Bad }
-    Row {
-        namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone(), created: meta.created
-        cells: ["${main.ready}/${main.total}", shown, "${main.restarts}", ip, node], health
-    }
+    let b = want.budget
+    let row = row_of(meta, [
+        "${main.ready}/$total", shown, "${main.restarts}", moment(main.restarted), "", "", "", "", "", ""
+        "${cpu_text(b.cpu_request)}:${cpu_text(b.cpu_limit)}", "${memory_text(b.memory_request)}:${memory_text(b.memory_limit)}"
+        ip, want.node.clone(), want.account.clone(), nominated
+        if want.gates.is_empty() { "" } else { "$gates_open/${want.gates.len()}" }, qos
+    ], health)
+    row.claims = want.claims.clone()
+    row.budget = b
+    row
 }

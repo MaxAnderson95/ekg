@@ -44,6 +44,17 @@ pub struct Config {
     priv users: Map<str, User> = Map.new()
     /// Our environment as `NAME=value`, for credential plugins, which run off the main thread.
     priv env: Vec<str> = []
+    pub overrides: Overrides = Overrides {}
+}
+
+/// What the command line says instead of the kubeconfig; empty fields change nothing.
+pub struct Overrides {
+    pub cluster: str = ""
+    pub user: str = ""
+    pub token: str = ""
+    pub act_as: str = ""
+    pub act_groups: Vec<str> = []
+    pub insecure: bool = false
 }
 
 /// What `connect` needs, with credentials already fetched.
@@ -53,22 +64,11 @@ pub struct Access {
     pub expires: i64 = 0
 }
 
-priv fn text(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> str {
-    let .Some(map) = at else { return "" }
-    let .Some(node) = d.get(map, key) else { return "" }
-    if d.is_null(node) { return "" }
-    d.as_str(node) ?? ""
-}
-
-priv fn child(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
-    let .Some(map) = at else { return .None }
-    let .Some(node) = d.get(map, key) else { return .None }
-    if d.is_null(node) { .None } else { .Some(node) }
-}
+priv fn text(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> str { ekg.doc.text(d, at, key, "") }
 
 priv fn items(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Vec<yaml.NodeId> {
     let out: Vec<yaml.NodeId> = []
-    let .Some(list) = child(d, at, key) else { return out }
+    let .Some(list) = ekg.doc.child(d, at, key) else { return out }
     for i in 0..d.child_count(list) { if d.at(list, i) is .Some(n) { out.push(n) } }
     out
 }
@@ -93,7 +93,7 @@ priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
     for n in items(d, root, "clusters") {
         let name = text(d, .Some(n), "name")
         if c.clusters.contains(name) { continue }
-        let at = child(d, .Some(n), "cluster")
+        let at = ekg.doc.child(d, .Some(n), "cluster")
         c.clusters.insert(name, Cluster {
             server: text(d, at, "server"), ca: decoded(text(d, at, "certificate-authority-data"))
             ca_file: beside(dir, text(d, at, "certificate-authority")), insecure: text(d, at, "insecure-skip-tls-verify") == "true"
@@ -103,12 +103,12 @@ priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
     for n in items(d, root, "users") {
         let name = text(d, .Some(n), "name")
         if c.users.contains(name) { continue }
-        let at = child(d, .Some(n), "user")
+        let at = ekg.doc.child(d, .Some(n), "user")
         let exec: Option<ExecPlugin> = .None
-        let plugin = child(d, at, "exec")
+        let plugin = ekg.doc.child(d, at, "exec")
         if plugin is .Some(_) {
             let args: Vec<str> = []
-            for a in items(d, plugin, "args") { args.push(d.as_str(a) ?? "") }
+            for a in items(d, plugin, "args") { args.push(ekg.doc.scalar(d, a)) }
             let env: Vec<(str, str)> = []
             for e in items(d, plugin, "env") { env.push((text(d, .Some(e), "name"), text(d, .Some(e), "value"))) }
             exec = .Some(ExecPlugin { command: text(d, plugin, "command"), args, env, api_version: text(d, plugin, "apiVersion") })
@@ -122,7 +122,7 @@ priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
     for n in items(d, root, "contexts") {
         let name = text(d, .Some(n), "name")
         if c.find(name) is .Some(_) { continue }
-        let at = child(d, .Some(n), "context")
+        let at = ekg.doc.child(d, .Some(n), "context")
         c.contexts.push(Context {
             name, cluster: text(d, at, "cluster"), user: text(d, at, "user"), namespace_name: text(d, at, "namespace")
         })
@@ -135,6 +135,11 @@ pub fn Config.find(c: Config, name: str) -> Option<u64> {
 }
 
 /// Where a context starts out; empty, for every namespace, when it does not say.
+pub fn Config.cluster_of(c: Config, name: str) -> str {
+    let .Some(i) = c.find(name) else { return "" }
+    c.contexts[i].cluster.clone()
+}
+
 pub fn Config.namespace_of(c: Config, name: str) -> str {
     let .Some(i) = c.find(name) else { return "" }
     c.contexts[i].namespace_name.clone()
@@ -149,9 +154,9 @@ pub fn Config.child_env(c: Config) -> Vec<str> {
 
 /// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
 /// wins, as in kubectl.
-pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let listed = std.sys.Env.var("KUBECONFIG") ?? ""
+    let listed = if file.is_empty() { std.sys.Env.var("KUBECONFIG") ?? "" } else { file.clone() }
     let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
     let c = Config { source: std.text.join(files, ":") }
     for entry in std.sys.Env.vars_bytes() {
@@ -224,13 +229,16 @@ priv fn split_server(server: str) -> (str, u16) fails { Error } {
 pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Dns } fails { Error } {
     let .Some(i) = c.find(name) else { fail Error { detail: "no context named $name" } }
     let ctx: view Context = c.contexts[i]
-    let .Some(cluster) = c.clusters.get_view(ctx.cluster) else { fail Error { detail: "context $name: no cluster ${ctx.cluster}" } }
+    let o: view Overrides = c.overrides
+    let cluster_name = if o.cluster.is_empty() { ctx.cluster.clone() } else { o.cluster.clone() }
+    let user_name = if o.user.is_empty() { ctx.user.clone() } else { o.user.clone() }
+    let .Some(cluster) = c.clusters.get_view(cluster_name) else { fail Error { detail: "context $name: no cluster $cluster_name" } }
     let (host, port) = split_server(cluster.server)?
     let cert = ""
     let key = ""
-    let token = ""
+    let token = o.token.clone()
     let expires: i64 = 0
-    if c.users.get_view(ctx.user) is .Some(user) {
+    if c.users.get_view(user_name) is .Some(user) && o.token.is_empty() {
         cert = read_pem(user.cert, user.cert_file)?
         key = read_pem(user.key, user.key_file)?
         token = if user.token.is_empty() { read_pem("", user.token_file)?.trim() } else { user.token.clone() }
@@ -244,9 +252,9 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
     }
     let tls = ekg.net.tls.Config {
         ca: read_pem(cluster.ca, cluster.ca_file)?, cert, key
-        server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure
+        server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure || o.insecure
     }
-    let target = ekg.net.Target { host, port, token, tls: move tls }
+    let target = ekg.net.Target { host, port, token, act_as: o.act_as.clone(), act_groups: o.act_groups.clone(), tls: move tls }
     target.resolve() catch { ekg.net.Error { detail } => fail Error { detail } }
     Access { target: move target, expires }
 }

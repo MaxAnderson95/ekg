@@ -1,0 +1,220 @@
+/// Rows for what runs pods: deployments, stateful sets, daemon sets, replica sets, jobs and cron jobs.
+namespace ekg.kube
+
+/// A `LabelSelector` the way kubectl prints it and the server reads it.
+priv fn selector_text(src: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        if f.num == 1 { push_pair(mut out, f.bytes) }
+        if f.num != 2 { continue }
+        let key = wire.text(wire.first(f.bytes, 1))
+        let values = wire.texts(f.bytes, 3)
+        values.sort()
+        let list = std.text.join(values, ",")
+        if !out.is_empty() { out.push(",") }
+        out.push(match wire.text(wire.first(f.bytes, 2)) {
+            "In" => "$key in ($list)"
+            "NotIn" => "$key notin ($list)"
+            "DoesNotExist" => "!$key"
+            _ => key
+        })
+    }
+    out
+}
+
+/// The containers and images of a pod template, init containers first.
+priv fn template_cells(template: [u8]) -> (str, str) {
+    let spec = wire.first(template, 2)
+    let names: Vec<str> = []
+    let images: Vec<str> = []
+    for num in [20u32, 2] {
+        let at: u64 = 0
+        while wire.next(spec, mut at) is .Some(f) {
+            if f.num == num { names.push(wire.text(wire.first(f.bytes, 1))); images.push(wire.text(wire.first(f.bytes, 2))) }
+        }
+    }
+    (std.text.join(names, ","), std.text.join(images, ","))
+}
+
+/// None of the wanted replicas is worse than some of them.
+priv fn replica_health(have: i64, want: i64) -> Health {
+    if want == 0 && have == 0 { .Done } else if have == want { .Good } else if have == 0 { .Bad } else { .Busy }
+}
+
+/// The status of condition `kind` in the repeated field `num`; empty when it is not reported.
+priv fn condition(status: [u8], num: u32, kind: str) -> str {
+    let at: u64 = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num == num && wire.text(wire.first(f.bytes, 1)) == kind { return wire.text(wire.first(f.bytes, 2)) }
+    }
+    ""
+}
+
+/// Columns every kind with a pod template ends with.
+priv fn push_template_columns(mut c: Vec<Column>) {
+    c.push(Column { title: "CONTAINERS", wide: true })
+    c.push(Column { title: "IMAGES", wide: true })
+    c.push(Column { title: "SELECTOR", wide: true })
+    c.push(labels_column())
+}
+
+priv fn number_column(title: str, key: u32) -> Column { Column { title: title.clone(), right: true, sense: .Number, key } }
+
+pub fn deployment_columns() -> Vec<Column> {
+    let c: Vec<Column> = [Column { title: "READY", right: true, tone: true, sense: .Ratio, key: 'R' }, number_column("UP-TO-DATE", 'U'), number_column("AVAILABLE", 'L')]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn deployment_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let want = wire.number(spec, 1)
+    let available = wire.number(status, 4)
+    let (names, images) = template_cells(wire.first(spec, 3))
+    let pods = selector_text(wire.first(spec, 2))
+    let health = if available != want && condition(status, 6, "Progressing") == "False" { Health.Bad } else { replica_health(available, want) }
+    let row = row_of(meta, ["${wire.number(status, 7)}/$want", "${wire.number(status, 3)}", "$available", names, images, pods.clone()], health)
+    row.pods = pods
+    row
+}
+
+pub fn stateful_set_columns() -> Vec<Column> {
+    let c: Vec<Column> = [Column { title: "READY", right: true, tone: true, sense: .Ratio, key: 'R' }, Column { title: "SERVICE" }]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn stateful_set_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let want = wire.number(spec, 1)
+    let ready = wire.number(wire.first(src, 3), 3)
+    let (names, images) = template_cells(wire.first(spec, 3))
+    let pods = selector_text(wire.first(spec, 2))
+    let row = row_of(meta, ["$ready/$want", wire.text(wire.first(spec, 5)), names, images, pods.clone()], replica_health(ready, want))
+    row.pods = pods
+    row
+}
+
+pub fn daemon_set_columns() -> Vec<Column> {
+    let c: Vec<Column> = [
+        number_column("DESIRED", 'D'), number_column("CURRENT", 'C'), Column { title: "READY", right: true, tone: true, sense: .Number, key: 'R' }
+        number_column("UP-TO-DATE", 'U'), number_column("AVAILABLE", 'L'), Column { title: "NODE SELECTOR", optional: true }
+    ]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn daemon_set_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let want = wire.number(status, 3)
+    let ready = wire.number(status, 4)
+    let template = wire.first(spec, 2)
+    let (names, images) = template_cells(template)
+    let pods = selector_text(wire.first(spec, 1))
+    let row = row_of(meta, [
+        "$want", "${wire.number(status, 1)}", "$ready", "${wire.number(status, 6)}", "${wire.number(status, 7)}"
+        map_text(wire.first(template, 2), 7), names, images, pods.clone()
+    ], replica_health(ready, want))
+    row.pods = pods
+    row
+}
+
+/// A string map as `a=1,b=2`.
+priv fn map_text(src: [u8], num: u32) -> str {
+    let out = ""
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) { if f.num == num { push_pair(mut out, f.bytes) } }
+    out
+}
+
+pub fn replica_set_columns() -> Vec<Column> {
+    let c: Vec<Column> = [number_column("DESIRED", 'D'), number_column("CURRENT", 'C'), Column { title: "READY", right: true, tone: true, sense: .Number, key: 'R' }]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn replica_set_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let want = wire.number(spec, 1)
+    let ready = wire.number(status, 4)
+    let (names, images) = template_cells(wire.first(spec, 3))
+    let pods = selector_text(wire.first(spec, 2))
+    let row = row_of(meta, ["$want", "${wire.number(status, 1)}", "$ready", names, images, pods.clone()], replica_health(ready, want))
+    row.pods = pods
+    row
+}
+
+pub fn job_columns() -> Vec<Column> {
+    let c: Vec<Column> = [
+        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "COMPLETIONS", right: true, sense: .Ratio, key: 'C' }
+        Column { title: "DURATION", right: true, sense: .Duration, key: 'D' }
+    ]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn job_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let done = wire.number(status, 5)
+    let side_by_side = wire.number(spec, 1)
+    let progress = if wire.count(spec, 2) > 0 { "$done/${wire.number(spec, 2)}" } else if side_by_side > 1 { "$done/1 of $side_by_side" } else { "$done/1" }
+    let word = "Running"
+    for kind in ["SuccessCriteriaMet", "FailureTarget", "Suspended"] { if condition(status, 1, kind) == "True" { word = kind.clone() } }
+    if meta.deleting { word = "Terminating" }
+    for kind in ["Failed", "Complete"] { if condition(status, 1, kind) == "True" { word = kind.clone() } }
+    let begun = time_at(status, 2)
+    let ended = time_at(status, 3)
+    if ended == 0 && word == "Failed" { ended = failed_at(status) }
+    let took = if begun == 0 { "" } else if ended == 0 { moment(begun) } else { "${ended - begun}" }
+    let health: Health = match word {
+        "Complete" | "SuccessCriteriaMet" | "Suspended" => .Done
+        "Failed" | "FailureTarget" => .Bad
+        // Pods that failed while others go on are worth a look.
+        _ => if word == "Running" && wire.number(status, 6) == 0 { .Good } else { .Busy }
+    }
+    let (names, images) = template_cells(wire.first(spec, 6))
+    let pods = selector_text(wire.first(spec, 4))
+    let row = row_of(meta, [word, progress, took, names, images, pods.clone()], health)
+    row.pods = pods
+    row
+}
+
+priv fn failed_at(status: [u8]) -> i64 {
+    let at: u64 = 0
+    while wire.next(status, mut at) is .Some(f) {
+        if f.num == 1 && wire.text(wire.first(f.bytes, 1)) == "Failed" { return time_at(f.bytes, 4) }
+    }
+    0
+}
+
+pub fn cron_job_columns() -> Vec<Column> {
+    let c: Vec<Column> = [
+        Column { title: "SCHEDULE" }, Column { title: "TIMEZONE", wide: true }, Column { title: "SUSPEND", tone: true, key: 'S' }, number_column("ACTIVE", 'C')
+        Column { title: "LAST SCHEDULE", right: true, sense: .Moment, key: 'L' }, Column { title: "LAST SUCCESS", right: true, sense: .Moment, optional: true }
+    ]
+    push_template_columns(mut c)
+    c
+}
+
+pub fn cron_job_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let off = wire.number(spec, 4) != 0
+    let job = wire.first(wire.first(spec, 5), 2)
+    let (names, images) = template_cells(wire.first(job, 6))
+    row_of(meta, [
+        wire.text(wire.first(spec, 1)), wire.text(wire.first(spec, 8)), if off { "true" } else { "false" }, "${wire.count(status, 1)}"
+        moment(time_at(status, 4)), moment(time_at(status, 5)), names, images, selector_text(wire.first(job, 4))
+    ], if off { .Done } else { .Good })
+}

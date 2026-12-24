@@ -7,7 +7,7 @@ set -u
 bin=$(realpath "$1"); IFS=x read -r cols rows <<<"$2"; shift 2
 s="ekg-drive-$$"
 trap 'tmux kill-session -t "$s" 2>/dev/null' EXIT
-tmux new-session -d -s "$s" -x "$cols" -y "$rows" "KUBECONFIG='$KUBECONFIG' '$bin'; echo EXIT \$?; sleep 30"
+tmux new-session -d -s "$s" -x "$cols" -y "$rows" "K9S_CONFIG_DIR='${K9S_CONFIG_DIR:-}' KUBECONFIG='$KUBECONFIG' '$bin'; echo EXIT \$?; sleep 30"
 sleep "${WARM:-0.5}"
 for k in "$@"; do
   case "$k" in

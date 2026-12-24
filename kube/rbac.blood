@@ -1,0 +1,137 @@
+/// Reads RBAC objects as rows of verbs.
+namespace ekg.kube.rbac
+
+priv const VERBS: [str; 8] = ["get", "list", "watch", "create", "patch", "update", "delete", "deletecollection"]
+
+pub fn rule_columns(with_binding: bool) -> Vec<ekg.kube.Column> {
+    let out: Vec<ekg.kube.Column> = [ekg.kube.Column { title: "API GROUP", optional: true }]
+    if with_binding { out.push(ekg.kube.Column { title: "THROUGH", optional: true }) }
+    for v in ["GET", "LIST", "WATCH", "CREATE", "PATCH", "UPDATE", "DELETE", "DEL-LIST"] { out.push(ekg.kube.Column { title: v.clone() }) }
+    out.push(ekg.kube.Column { title: "OTHER" })
+    out
+}
+
+priv fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(found) = c.opt_field(key)? else { return out }
+    let list = found
+    while list.next_elem()? is .Some(s) { out.push(s.as_str()?) }
+    out
+}
+
+/// One row for each group and resource a role's rules name.
+priv fn read_rules(role: std.json.Cursor, namespace_name: str, through: str) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    let out: Vec<ekg.kube.Row> = []
+    let .Some(found) = role.opt_field("rules")? else { return out }
+    if found.kind()? is .Null { return out }
+    let rules = found
+    while rules.next_elem()? is .Some(rule) {
+        let verbs = strings(rule, "verbs")?
+        let marks: Vec<str> = []
+        for v in VERBS {
+            let has = for x in verbs { if x == v || x == "*" { break true } } else { false }
+            marks.push(if has { "✓" } else { "·" })
+        }
+        let other: Vec<str> = []
+        for x in verbs { let known = for v in VERBS { if x == v { break true } } else { false }; if !known { other.push(x.clone()) } }
+        marks.push(std.text.join(other, ","))
+        let things: Vec<(str, str)> = []
+        let only = strings(rule, "resourceNames")?
+        for group in strings(rule, "apiGroups")? {
+            for resource in strings(rule, "resources")? {
+                if only.is_empty() { things.push((resource.clone(), group.clone())) }
+                for name in only { things.push(("$resource/$name", group.clone())) }
+            }
+        }
+        for url in strings(rule, "nonResourceURLs")? { things.push((url.clone(), "")) }
+        for t in things {
+            let cells: Vec<str> = [if t.1.is_empty() { if t.0.starts_with("/") { "" } else { "core" } } else { t.1.clone() }]
+            if !through.is_empty() { cells.push(through.clone()) }
+            for m in marks { cells.push(m.clone()) }
+            let uid = "$namespace_name $through ${t.1} ${t.0} ${out.len()}"
+            out.push(ekg.kube.Row { namespace_name: namespace_name.clone(), name: t.0.clone(), uid, cells })
+        }
+    }
+    out
+}
+
+pub fn rules_of(role: [u8], namespace_name: str, through: str) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    read_rules(std.json.Cursor.new(role), namespace_name, through)?
+}
+
+priv struct Grant { namespace_name: str, role_kind: str, role: str }
+
+/// The roles a list of bindings gives a subject, each with the namespace it holds in.
+priv fn grants(bindings: [u8], kind: str, subject_namespace: str, name: str) -> Vec<Grant> fails { std.json.Bad } {
+    let out: Vec<Grant> = []
+    let items = std.json.Cursor.new(bindings).field("items")?
+    while items.next_elem()? is .Some(b) {
+        let place = b.field("metadata")?.str_or("namespace", "")?
+        let .Some(found) = b.opt_field("subjects")? else { continue }
+        let subjects = found
+        while subjects.next_elem()? is .Some(s) {
+            if s.str_or("kind", "")? != kind || s.str_or("name", "")? != name { continue }
+            if kind == "ServiceAccount" && !subject_namespace.is_empty() && s.str_or("namespace", place)? != subject_namespace { continue }
+            let role = b.field("roleRef")?
+            out.push(Grant { namespace_name: place.clone(), role_kind: role.str_or("kind", "")?, role: role.str_or("name", "")? })
+            break
+        }
+    }
+    out
+}
+
+pub fn can(kind: str, subject_namespace: str, name: str, cluster_bindings: [u8], bindings: [u8], cluster_roles: [u8], roles: [u8]) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    let held = grants(cluster_bindings, kind, subject_namespace, name)?
+    for g in grants(bindings, kind, subject_namespace, name)? { held.push(g.clone()) }
+    let out: Vec<ekg.kube.Row> = []
+    for pair in [("ClusterRole", cluster_roles), ("Role", roles)] {
+        let items = std.json.Cursor.new(pair.1).field("items")?
+        while items.next_elem()? is .Some(role) {
+            let meta = role.field("metadata")?
+            let role_name = meta.str_or("name", "")?
+            let place = meta.str_or("namespace", "")?
+            // The same cluster role can be bound in many namespaces, and each one counts.
+            for g in held {
+                if g.role_kind != pair.0 || g.role != role_name || pair.0 == "Role" && g.namespace_name != place { continue }
+                for r in read_rules(role, g.namespace_name, "${if pair.0 == "Role" { "role" } else { "clusterrole" }}/$role_name")? { out.push(r.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn subjects(kind: str, cluster_bindings: [u8], bindings: [u8]) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    let count: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for body in [cluster_bindings, bindings] {
+        let items = std.json.Cursor.new(body).field("items")?
+        while items.next_elem()? is .Some(b) {
+            let .Some(found) = b.opt_field("subjects")? else { continue }
+            let list = found
+            while list.next_elem()? is .Some(s) {
+                if s.str_or("kind", "")? != kind { continue }
+                let name = s.str_or("name", "")?
+                let n = count.get_cloned(name) ?? 0
+                if n == 0 { names.push(name.clone()) }
+                count.insert(name.clone(), n + 1)
+            }
+        }
+    }
+    let out: Vec<ekg.kube.Row> = []
+    for name in names { out.push(ekg.kube.Row { name: name.clone(), uid: name.clone(), cells: ["${count.get_cloned(name) ?? 0}"] }) }
+    out
+}
+
+test "a role bound in two namespaces counts in both, and service accounts match by namespace" {
+    let cluster: str = "{\"items\":[]}"
+    let bound: str = "{\"items\":[{\"metadata\":{\"name\":\"a\",\"namespace\":\"x\"},\"subjects\":[{\"kind\":\"ServiceAccount\",\"name\":\"bot\",\"namespace\":\"ci\"}],\"roleRef\":{\"kind\":\"ClusterRole\",\"name\":\"view\"}},{\"metadata\":{\"name\":\"b\",\"namespace\":\"y\"},\"subjects\":[{\"kind\":\"ServiceAccount\",\"name\":\"bot\",\"namespace\":\"ci\"}],\"roleRef\":{\"kind\":\"ClusterRole\",\"name\":\"view\"}}]}"
+    let roles: str = "{\"items\":[{\"metadata\":{\"name\":\"view\"},\"rules\":[{\"apiGroups\":[\"\"],\"resources\":[\"pods\",\"pods/log\"],\"verbs\":[\"get\",\"impersonate\"]}]}]}"
+    let c: [u8] = cluster
+    let b: [u8] = bound
+    let r: [u8] = roles
+    let rows = can("ServiceAccount", "ci", "bot", c, b, r, c)?
+    assert rows.len() == 4 && rows[0].namespace_name == "x" && rows[2].namespace_name == "y"
+    assert rows[0].cells[2] == "✓" && rows[0].cells[3] == "·" && rows[0].cells[10] == "impersonate"
+    assert can("ServiceAccount", "other", "bot", c, b, r, c)?.is_empty()
+    assert subjects("ServiceAccount", c, b)?[0].cells[0] == "2"
+}
