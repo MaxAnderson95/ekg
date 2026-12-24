@@ -99,8 +99,18 @@ priv fn alias_rows(a: App) -> Vec<ekg.kube.Row> {
     out
 }
 
+/// Whether a command of ours works without a cluster.
+priv fn is_local(word: str) -> bool {
+    for w in ["contexts", "dir", "help", "portforwards", "quit"] { if word == w { return true } }
+    false
+}
+
+/// Whether a command line asks for the list of contexts and nothing more.
+pub fn is_for_contexts(line: str) -> bool { let o = read_order(line); o.words.len() == 1 && own_word(std.text.ascii_lower_str(o.words[0])) == "contexts" }
+
 /// Runs a command of ours. `args` are the words after it.
 priv fn run_own(mut a: App, word: str, args: Vec<str>, filter: str, line: str) -> Wish {
+    if !is_local(word) && a.lacks_context() { return .Repaint }
     let first = if args.is_empty() { "" } else { args[0].clone() }
     // These are made from the server's kinds, so those have to be known.
     if (word == "pulse" || word == "workloads" || word == "xray" || word == "aliases") && !a.catalog.is_complete() {

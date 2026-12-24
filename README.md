@@ -57,6 +57,8 @@ ekg info                   # where settings are read from, and what is wrong wit
 ekg completion zsh         # also bash and fish
 ```
 
+When the kubeconfig sets no current context, or one that does not exist, ekg starts on the list of contexts and goes on once you pick one. It never changes the current context in the file.
+
 `c` copies. On a Mac it goes to the clipboard through `pbcopy`. On Linux, and over SSH, ekg asks the terminal to do it (OSC 52), which a tmux with its usual settings does not pass on.
 
 Press `?` on any page for the keys that work there. The ones to start with:

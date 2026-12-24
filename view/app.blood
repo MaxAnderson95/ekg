@@ -45,7 +45,7 @@ pub struct App {
     priv leaving: Vec<Reader> = []
     priv ahead: Ahead = Ahead {}
     pub actions: Actions = Actions {}
-    /// The context we are on, and the kubeconfig files it came from.
+    /// The context we are on, empty until the user has picked one, and the kubeconfig files it came from.
     priv context: str = ""
     priv sources: str = ""
     /// What is in the local folder on screen.
@@ -100,7 +100,11 @@ pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: 
 }
 
 priv fn show(mut a: App, move p: Page) {
-    if a.afresh { a.start_over() }
+    if a.afresh {
+        a.start_over()
+        // Esc has to lead back to where a context can be picked.
+        if a.context.is_empty() && p.kind.plural != "contexts" { a.open(context_kind(), "", "", "") }
+    }
     a.pages.push(move p)
     a.use_feed()
 }
@@ -374,7 +378,14 @@ pub fn App.refresh(mut a: App) -> bool {
 /// Shows how a wish went, until the next key.
 pub fn App.say(mut a: App, what: str) { a.note = what.clone() }
 
+/// Whether there is no cluster yet to do something on, which the user is then told.
+pub fn App.lacks_context(mut a: App) -> bool {
+    if a.context.is_empty() { a.note = "pick a context first (:ctx lists them)" }
+    a.context.is_empty()
+}
+
 /// Forgets everything about the cluster we were on and starts afresh on `view`, a command line.
+/// Without a context that is the list of them, whatever `view` says.
 pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: str, favorites: Vec<str>, colors: ekg.settings.Colors) {
     a.context = context.clone()
     a.favorites = []
@@ -390,9 +401,10 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     a.feeds.clear()
     a.pages.clear()
     a.namespace_name = namespace_name.clone()
-    a.past = [if view.is_empty() { "pods" } else { view.clone() }]
+    a.past = [if context.is_empty() { "contexts" } else if view.is_empty() { "pods" } else { view.clone() }]
     a.present = 1
     a.note = if a.settings.problems.is_empty() { "" } else { a.settings.problems[0].clone() }
+    if context.is_empty() { a.open(context_kind(), "", "", ""); return }
     let pods = a.catalog.find("pods") ?? context_kind()
     a.open(pods, namespace_name, "", "")
     if view.is_empty() || view == "pods" || view == "v1/pods" { return }
@@ -446,6 +458,7 @@ priv fn App.follow_command(mut a: App, line: str, through: Vec<str>) -> Wish {
         return a.follow_command("$meaning${rest[head.len()..rest.len()]}", further)
     }
     if !own.is_empty() { return run_own(mut a, own, o.words[1..o.words.len()].to_vec(), o.filter, line) }
+    if a.lacks_context() { return .Repaint }
     let arg = place_in(o)
     if (head == "ns" || head == "namespace" || head == "namespaces") && !arg.is_empty() {
         a.go_to_namespace(arg)
@@ -473,6 +486,7 @@ priv fn go_to_context(mut a: App, name: str, line: str) -> Wish {
 
 /// Shows the same kind in another namespace, with the same filter; pods when the kind has none.
 priv fn App.go_to_namespace(mut a: App, name: str) {
+    if a.lacks_context() { return }
     let filter = ""
     a.namespace_name = if name == "all" { "" } else { name.clone() }
     let kind = a.pages[a.pages.len() - 1].kind.clone()
@@ -843,7 +857,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     let said = if trouble.is_empty() { a.note.clone() } else { trouble.clone() }
     let about: Vec<str> = []
     if a.actions.read_only { about.push("read-only") }
-    about.push(context.clone())
+    about.push(if context.is_empty() { "no context" } else { context.clone() })
     if !a.catalog.server_version.is_empty() { about.push(a.catalog.server_version.clone()) }
     let f = Frame { context: std.text.join(about, "  "), state: .Live, problem: said.clone(), now, colors: a.colors, limits: a.settings.limits, bare: a.bare, crumbs: if a.crumbs { crumbs_of(a.pages) } else { "" }, taken: a.actions.width() }
     if !a.pages[top].reader.is_empty() {
@@ -872,4 +886,82 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     x = terminal.put_str_clipped(mut g, x, foot, g.cols - x - 1, line, terminal.style_fg(p.strong))
     terminal.set_cursor(mut g, x, foot, true)
     let _ = terminal.put_str_clipped(mut g, x, foot, g.cols - x - 1, a.hint(), terminal.style_fg(p.muted))
+}
+
+priv fn hit(mut a: App, code: u32) -> Wish { a.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+priv fn enter_line(mut a: App, line: str) -> Wish {
+    let _ = hit(mut a, ':')
+    for c in line.chars() { let _ = hit(mut a, c) }
+    hit(mut a, terminal.KEY_ENTER)
+}
+
+/// Started without a context, on a kubeconfig that has two.
+priv fn placeless() -> App {
+    let config = ekg.kube.Config.empty()
+    for name in ["dev", "prod"] { config.contexts.push(ekg.kube.Context { name: name.clone(), cluster: name.clone(), user: "", namespace_name: "" }) }
+    let settings = provide { std.sys.MemFs() } { ekg.settings.load([], []) }
+    settings.hotkeys.push(ekg.settings.Hotkey { name: "h", key: "Shift-H", description: "", command: "deploy", overrides: false })
+    settings.plugins.push(ekg.settings.Plugin { name: "p", key: "Shift-X", description: "p", scopes: ["all"], command: "sh", args: [], pipes: [], background: true, confirm: false, dangerous: false, overrides: false, speaks: false, inputs: [] })
+    let a = App.new(config, settings)
+    a.enter_context("", "web", "deploy", ["web"], ekg.settings.Colors {})
+    let _ = a.refresh()
+    a
+}
+
+test "without a context, the user picks one with the cursor or by name" {
+    let a = placeless()
+    assert a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
+    let _ = hit(mut a, 'j')
+    assert hit(mut a, terminal.KEY_ENTER) is .Context { name, line } && name == "prod" && line.is_empty()
+    assert enter_line(mut a, "ctx dev") is .Context { name, .. } && name == "dev"
+    assert enter_line(mut a, "pods web @prod") is .Context { name, line } && name == "prod" && line == "pods web @prod"
+    assert enter_line(mut a, "ctx nope") is .Repaint && a.note == "no context named nope"
+    a.enter_context("prod", "web", "", [], ekg.settings.Colors {})
+    assert a.pages.len() == 1 && a.pages[0].kind.plural == "pods" && !a.lacks_context()
+}
+
+test "without a context, what needs a cluster says so and changes nothing" {
+    for line in ["pods", "ns web", "nope", "pulse", "helm", "workloads", "xray deploy", "aliases", "users", "groups", "can bob"] {
+        let a = placeless()
+        assert enter_line(mut a, line) is .Repaint
+        assert a.note.starts_with("pick a context first") && a.waiting.is_empty() && a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
+    }
+    for code in "01HX".chars() {
+        let a = placeless()
+        let _ = hit(mut a, code)
+        assert a.note.starts_with("pick a context first") && a.errand() is .Nothing && a.pages.len() == 1
+    }
+    let a = placeless()
+    let _ = a.on_event(.Key { code: 'a', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert a.note.starts_with("pick a context first") && a.pages.len() == 1
+}
+
+test "without a context, Esc leads back to the list of them from anywhere" {
+    let a = placeless()
+    for (line, there) in [("help", "contexts › help"), ("pf", "contexts › portforwards"), ("ctx", "")] {
+        let _ = enter_line(mut a, line)
+        assert crumbs_of(a.pages) == there
+    }
+    a.show_folder("/x", [ekg.kube.Row { name: "a.yaml", uid: "/x/a.yaml", cells: ["manifest"] }])
+    let _ = a.refresh()
+    let _ = hit(mut a, 'a')
+    assert a.note.starts_with("pick a context first") && !a.actions.is_open()
+    for _ in 0..3 { let _ = hit(mut a, terminal.KEY_ESCAPE) }
+    assert a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
+    let _ = hit(mut a, '[')
+    assert a.pages[0].kind.plural == "contexts" && enter_line(mut a, "q") is .Quit
+}
+
+test "without a context, any can be renamed or deleted, down to the last" {
+    let a = placeless()
+    let _ = hit(mut a, 'r')
+    assert a.actions.is_open()
+    let _ = hit(mut a, terminal.KEY_ESCAPE)
+    let _ = a.on_event(.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert a.actions.is_open()
+    let _ = hit(mut a, terminal.KEY_ESCAPE)
+    a.know_contexts(ekg.kube.Config.empty())
+    let _ = a.refresh()
+    assert hit(mut a, terminal.KEY_ENTER) is .Nothing && a.pages.len() == 1
 }

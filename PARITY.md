@@ -11,7 +11,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Renew plugin credentials before they expire, without freezing the screen
 - [x] Sign-in: client certificate, token, token file, credential plugin
 - [x] Every resource type the server offers, custom resources included
-- [x] Contexts: list, switch, rename, delete
+- [x] Contexts: list, switch, rename, delete, pick one at the start when none is set
 - [x] Namespaces: list, use, all, 0-9 favourites, warp (`w`)
 - [x] Flags: -A -n -c --context --cluster --user --kubeconfig --readonly --write --headless --crumbsless
       --as --as-group --token --insecure-skip-tls-verify --request-timeout; `info`, `version`, `completion`

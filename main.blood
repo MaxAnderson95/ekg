@@ -3,7 +3,8 @@ namespace ekg
 priv fn pick(first: str, otherwise: str) -> str { if first.is_empty() { otherwise.clone() } else { first.clone() } }
 
 /// Puts the app on a context: where the flags say when starting, else where K9s left it, else
-/// where the kubeconfig points. A `line` to run there comes before the usual view.
+/// where the kubeconfig points. A `line` to run there comes before any other view. An empty
+/// `context` is none yet, and has the user pick one.
 priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, line: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
     let place = settings.place(config.cluster_of(context), context)
     let usual_place = pick(config.namespace_of(context), place.namespace_name)
@@ -11,7 +12,7 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
     // A namespace asked for on the command line beats the one K9s kept with the view.
     if starting && (flags.all_namespaces || !(flags.r#namespace ?? "").is_empty()) { let words = usual_view.split(" "); usual_view = words[0].clone() }
-    let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
+    let first = pick(line, if starting { pick(flags.command ?? "", usual_view) } else { usual_view })
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.in_context(config.cluster_of(context), context)
     let colors = mine.colors(skin)
@@ -88,13 +89,19 @@ priv const FRAME_NS: u64 = 10_000_000
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
 /// Answers what the user has to know once the screen is gone.
-priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) -> str needs {
+priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, given: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
     std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
     let config = known.clone()
+    let flags = given.clone()
     let app = view.App.new(config, settings)
     arrive(mut app, config, settings, flags, link.context, "", true)
+    if link.context.is_empty() {
+        if !config.current.is_empty() { app.say("no context named ${config.current}, the kubeconfig's current one: pick another") }
+        // They are on screen already, and should not be again once one is picked.
+        if view.is_for_contexts(flags.command ?? "") { flags.command = .None }
+    }
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
@@ -161,8 +168,9 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                     .Repaint => dirty = true
                     .Context { name, line } => {
                         keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000))
+                        let starting = link.context.is_empty()
                         link.switch_to(name)
-                        arrive(mut app, config, settings, flags, name, line, false)
+                        arrive(mut app, config, settings, flags, name, line, starting)
                         events.clear()
                         dirty = true
                     }
@@ -219,8 +227,7 @@ pub fn main() -> u8 {
         let folders = settings.folders()
         if flags.what is .Some(what) { return tell(what, flags.shell ?? "", folders) }
         let config = kube.load_config(flags.kubeconfig ?? "") catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
-        let context = pick(flags.context ?? "", config.current)
-        if config.find(context) is .None { std.sys.Stdio.eprintln("ekg: no context named $context"); return 1 }
+        let context = config.start(flags.context ?? "") catch { kube.Error { detail } => { std.sys.Stdio.eprintln("ekg: $detail"); return 1 } }
         config.overrides = kube.Overrides {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify

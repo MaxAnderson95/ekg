@@ -36,6 +36,8 @@ the guide and its internals are not.
 - After a reconnect (`Link.generation` changed) old streams are gone: ask again, keep what is on screen.
 - Whatever is asked for again after a failure waits longer each time (`ekg.net.pause`).
 - A child process gets our context and our identity on its command line (`Config.kubectl_flags`, `Config.helm_flags`), because the kubeconfig can change under us.
+- An empty context means that the user has not picked one yet. `Link` then stays idle, and whatever needs a
+  cluster asks `App.lacks_context` first.
 - Nothing is agreed to that the terminal is too small to show (`Dialog.fits`).
 - Never poll the server for something a watch can tell us.
 - Say what went wrong in the header, in words; never swallow a failure.

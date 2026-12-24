@@ -164,10 +164,11 @@ priv fn Settings.read_words(mut s: Settings, under: str) needs { std.sys.Fs } {
     }
 }
 
-/// The settings as they are in one context, whose own files come after the general ones.
+/// The settings as they are in one context, whose own files come after the general ones. Without a
+/// context there are only those.
 pub fn Settings.in_context(s: Settings, cluster: str, context: str) -> Settings needs { std.sys.Fs } {
     let out = s.clone()
-    out.read_words(place_of(cluster, context))
+    if !context.is_empty() { out.read_words(place_of(cluster, context)) }
     adopt(mut out.plugins, s.loose)
     out
 }
@@ -183,6 +184,7 @@ pub fn as_folder(name: str) -> str {
 priv fn place_of(cluster: str, context: str) -> str { "clusters/${as_folder(cluster)}/${as_folder(context)}/" }
 
 pub fn Settings.place(s: Settings, cluster: str, context: str) -> Place needs { std.sys.Fs } {
+    if context.is_empty() { return Place {} }
     for dir in s.dirs {
         let body = std.sys.Fs.read_text("$dir/${place_of(cluster, context)}config.yaml") catch { _ => continue }
         let d = yaml.parse(body) catch { _ => continue }
@@ -267,6 +269,9 @@ test "reads K9s's own files, anchors included" {
         let here = s.in_context("c", "x/y")
         assert (here.aliases.get_cloned("dp") ?? "") == "pods" && (here.aliases.get_cloned("sec") ?? "") == "v1/secrets"
         assert s.hotkeys[0].command == "svc" && here.hotkeys.len() == 1 && here.hotkeys[0].command == "pods"
+        put("/k/clusters/config.yaml", "k9s: {namespace: {active: stray}}\n")?
+        put("/k/clusters/aliases.yaml", "aliases: {dp: stray}\n")?
+        assert s.place("", "").namespace_name.is_empty() && (s.in_context("", "").aliases.get_cloned("dp") ?? "") == "deployments"
         let p = s.place("c", "x/y")
         assert p.namespace_name == "web" && p.favorites.len() == 2 && p.view == "v1/pods"
     }
