@@ -250,6 +250,19 @@ priv fn cell_text(r: ekg.kube.Row, k: u64, columns: u64, now: i64) -> str {
 
 priv fn Table.is_right(t: Table, k: u64) -> bool { k == t.columns.len() + 2 || k > 1 && t.columns[k - 2].right }
 
+/// The top line of every page: what it shows, how much, what is wrong, and which cluster.
+priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f: Frame) {
+    let muted = terminal.style_fg(p.muted)
+    let x = terminal.put_str(mut g, 1, 0, title, terminal.style_full(p.strong, .Default, terminal.ATTR_BOLD))
+    x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
+    let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
+        match f.state { .Live => ("", p.muted), .Loading => ("loading", p.busy), .Stale => ("disconnected", p.bad) }
+    }
+    if x + 2 < g.cols { let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone)) }
+    let where_len = f.context.str_width()
+    if x + note.str_width() + where_len + 5 < g.cols { let _ = terminal.put_str(mut g, g.cols - where_len - 1, 0, f.context, muted) }
+}
+
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
     let p = palette()
     let none: terminal.Color = .Default
@@ -293,15 +306,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         widths[1] = if widths[1] > over + 8 { widths[1] - over } else { 8 }
     }
 
-    let x = terminal.put_str(mut g, 1, 0, t.title, terminal.style_full(p.strong, none, terminal.ATTR_BOLD))
     let tally = if t.filter.is_empty() { "${rows.len()}" } else { "${t.order.len()} of ${rows.len()}" }
-    x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
-    let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
-        match f.state { .Live => ("", p.muted), .Loading => ("loading", p.busy), .Stale => ("disconnected", p.bad) }
-    }
-    let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone))
-    let where_len = f.context.str_width()
-    if x + note.str_width() + where_len + 5 < g.cols { let _ = terminal.put_str(mut g, g.cols - where_len - 1, 0, f.context, muted) }
+    paint_header(mut g, p, t.title, tally, f)
 
     let col: u64 = 1
     for k in 0..count {

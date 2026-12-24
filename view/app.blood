@@ -12,6 +12,27 @@ priv struct Page {
     selector: str
     /// The feed revision the table was last arranged for; 0 before the first.
     seen: u64 = 0
+    /// When this is not empty the page reads `text` and has no table: the object's path.
+    object: str = ""
+    text: Text = Text {}
+    /// The YAML as it came, and whether to show its managed fields.
+    yaml: str = ""
+    managed: bool = false
+    fetch: ekg.kube.Fetch
+    generation: u64 = 0
+    problem: str = ""
+}
+
+/// The YAML without the bookkeeping nobody reads.
+priv fn without_managed(yaml: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in yaml.split("\n") {
+        if inside && (line.starts_with("  - ") || line.starts_with("   ")) { continue }
+        inside = line == "  managedFields:"
+        if !inside { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
 }
 
 pub struct App {
@@ -53,13 +74,14 @@ priv fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector:
     let table = Table.new(title)
     table.show_namespace = kind.namespaced && place.is_empty()
     table.filter = filter.clone()
-    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone() })
+    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: selector.clone(), fetch: ekg.kube.Fetch.none() })
     a.use_feed()
 }
 
 /// Makes the top page's feed exist and marks it as the latest used.
 priv fn App.use_feed(mut a: App) {
     let top = a.pages.len() - 1
+    if !a.pages[top].object.is_empty() { return }
     if find_feed(a, a.pages[top]) is .Some(i) {
         let last = a.feeds.len() - 1
         if i != last { a.feeds.swap(i, last) }
@@ -85,19 +107,59 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link) {
         let _ = try a.feeds.remove(0)
     }
     for i in 0..a.feeds.len() { a.feeds[i].keep_up(mut l) }
+    let top = a.pages.len() - 1
+    if a.pages[top].object.is_empty() || a.pages[top].generation == l.generation { return }
+    a.pages[top].generation = l.generation
+    a.pages[top].fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: a.pages[top].object.clone(), accept: "application/yaml", gzip: true })
+}
+
+/// Takes what arrived for a text page. Answers whether it changed.
+priv fn App.read_text(mut a: App, e: ekg.net.Event) -> bool {
+    let top = a.pages.len() - 1
+    if !a.pages[top].fetch.on_event(e) || !a.pages[top].fetch.ended { return false }
+    let ok = a.pages[top].fetch.is_ok()
+    let status = a.pages[top].fetch.status
+    let body = a.pages[top].fetch.take_body()
+    a.pages[top].fetch = ekg.kube.Fetch.none()
+    a.pages[top].problem = if ok { "" } else if status == 404 { "it no longer exists" } else if status == 403 { "not allowed to read it" } else { "the server answered $status" }
+    if ok { a.pages[top].yaml = std.text.from_utf8_lossy(body); a.dress_text() }
+    true
+}
+
+priv fn App.dress_text(mut a: App) {
+    let top = a.pages.len() - 1
+    let shown = if a.pages[top].managed { a.pages[top].yaml.clone() } else { without_managed(a.pages[top].yaml) }
+    a.pages[top].text.set(shown)
+}
+
+/// The YAML of the object under the cursor.
+priv fn App.open_yaml(mut a: App) -> Wish {
+    let top = a.pages.len() - 1
+    let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
+    if a.feeds[i].kind.verbs.is_empty() { return .Nothing }
+    let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return .Nothing }
+    let name = a.feeds[i].rows[r].name.clone()
+    let place = a.feeds[i].rows[r].namespace_name.clone()
+    let kind = a.pages[top].kind.clone()
+    let single = if kind.singular.is_empty() { kind.plural.clone() } else { kind.singular.clone() }
+    let title = if place.is_empty() { "$single $name" } else { "$single $place/$name" }
+    let object = "${kind.path(place)}/$name"
+    a.pages.push(Page { table: Table.new(""), kind, namespace_name: place, selector: "", object, fetch: ekg.kube.Fetch.none(), text: Text { title, dress: .Yaml } })
+    .Repaint
 }
 
 /// Gives every feed what the connection brought. Answers whether the screen changed.
 pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Event>) -> bool {
     let known = a.catalog.revision
+    let changed = false
     for e in events {
+        if a.read_text(e) { changed = true; continue }
         // The latest feed is the one being looked at and the likeliest owner.
         let i = a.feeds.len()
         let taken = false
         while i > 0 && !taken { i -= 1; taken = a.feeds[i].on_event(mut l, e) }
         if !taken { let _ = a.catalog.on_event(e) }
     }
-    let changed = false
     if a.catalog.revision != known && !a.waiting.is_empty() {
         let again = std.mem.take(mut a.waiting)
         a.note = ""
@@ -110,6 +172,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
 /// Brings the top table up to date with its feed.
 priv fn App.refresh(mut a: App) -> bool {
     let top = a.pages.len() - 1
+    if !a.pages[top].object.is_empty() { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
     if a.pages[top].seen == a.feeds[i].revision && a.pages[top].seen != 0 { return false }
     a.pages[top].seen = a.feeds[i].revision
@@ -194,25 +257,39 @@ priv fn App.enter(mut a: App) -> Wish {
     .Repaint
 }
 
+/// Leaves the top page for the one under it.
+priv fn App.back(mut a: App) -> Wish {
+    if a.pages.len() > 1 {
+        let _ = try a.pages.pop()
+        a.use_feed()
+        let _ = a.refresh()
+    }
+    .Repaint
+}
+
 pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     let top = a.pages.len() - 1
     if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         let ctrl = (mods & terminal.MOD_CTRL) != 0
         if a.command is .Some(_) && !(ctrl && code == 'c') { return a.command_key(code, ctrl) }
-        if !a.pages[top].table.typing && !ctrl {
+        let reading = !a.pages[top].object.is_empty()
+        if !a.pages[top].table.typing && !a.pages[top].text.is_typing() && !ctrl {
             a.note = ""
             if code == ':' { a.command = .Some(""); return .Repaint }
+            if reading && (code == 'q' || code == terminal.KEY_ESCAPE && !a.pages[top].text.is_searching()) { return a.back() }
+            if reading && code == 'm' { a.pages[top].managed = !a.pages[top].managed; a.dress_text(); return .Repaint }
+            if reading && code == 'r' { a.pages[top].generation = 0; return .Repaint }
+        }
+        if !reading && !a.pages[top].table.typing && !ctrl {
+            if code == 'y' { return a.open_yaml() }
             if code == '0' { a.go_to_namespace("all"); return .Repaint }
             if code == terminal.KEY_ENTER { return a.enter() }
             if code == terminal.KEY_ESCAPE && a.pages[top].table.filter.is_empty() {
-                if top == 0 { return .Repaint }
-                let _ = try a.pages.pop()
-                a.use_feed()
-                let _ = a.refresh()
-                return .Repaint
+                return a.back()
             }
         }
     }
+    if !a.pages[top].object.is_empty() { return match a.pages[top].text.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
     match a.pages[top].table.on_event(a.feeds[i].rows, e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
 }
@@ -258,9 +335,16 @@ priv fn hint_for(a: App, line: str) -> str {
 pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, now: i64) {
     let top = a.pages.len() - 1
     let _ = a.refresh()
-    let .Some(i) = find_feed(a, a.pages[top]) else { return }
-    let problem = if !trouble.is_empty() { trouble.clone() } else if !a.note.is_empty() { a.note.clone() } else { a.feeds[i].problem.clone() }
-    a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now })
+    let said = if trouble.is_empty() { a.note.clone() } else { trouble.clone() }
+    if !a.pages[top].object.is_empty() {
+        let problem = if said.is_empty() { a.pages[top].problem.clone() } else { said }
+        let state: ekg.kube.FeedState = if a.pages[top].yaml.is_empty() && problem.is_empty() { .Loading } else { .Live }
+        a.pages[top].text.paint(mut g, Frame { context: context.clone(), state, problem, now })
+    } else {
+        let .Some(i) = find_feed(a, a.pages[top]) else { return }
+        let problem = if said.is_empty() { a.feeds[i].problem.clone() } else { said }
+        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now })
+    }
     let .Some(line) = a.command else { return }
     if g.rows < 5 { return }
     let p = palette()

@@ -1,0 +1,245 @@
+/// A page of text to read: scrolling, searching, wrapping, and following text that still grows.
+/// YAML, describe and logs are all this; only where the text comes from differs.
+namespace ekg.view
+
+@derive(Copy, Eq, Show)
+pub enum Dress { Plain, Yaml }
+
+pub struct Text {
+    pub title: str = ""
+    pub dress: Dress = .Plain
+    /// Stays at the end while text arrives; scrolling up lets go.
+    pub follow: bool = false
+    pub wrap: bool = false
+    priv lines: Vec<str> = []
+    /// The last line has not ended yet.
+    priv open: bool = false
+    priv top: u64 = 0
+    priv left: u64 = 0
+    priv page: u64 = 20
+    priv find: str = ""
+    priv typing: bool = false
+    /// Lines that match, in order, and the one we are at.
+    priv hits: Vec<u64> = []
+    priv at: u64 = 0
+}
+
+pub fn Text.is_typing(t: Text) -> bool { t.typing }
+pub fn Text.is_searching(t: Text) -> bool { !t.find.is_empty() }
+pub fn Text.len(t: Text) -> u64 { t.lines.len() }
+
+/// Tabs and control bytes would break the grid.
+priv fn printable(line: str) -> str {
+    let raw: [u8] = line
+    let clean = for b in raw { if b < 0x20 || b == 0x7f { break false } } else { true }
+    if clean { return line.clone() }
+    let out = ""
+    let skip = false
+    for c in line.chars() {
+        if skip { if c >= '@' && c <= '~' && c != '[' { skip = false }; continue }
+        if c == 0x1b { skip = true; continue }
+        if c == '\t' { out.push("    ") } else if c >= 0x20 && c != 0x7f { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// Replaces everything, keeping the place, so a refresh doesn't lose the reader.
+pub fn Text.set(mut t: Text, body: str) {
+    t.lines.clear()
+    t.open = false
+    t.append(body)
+    t.search()
+}
+
+pub fn Text.append(mut t: Text, more: str) {
+    let first = true
+    for part in more.split("\n") {
+        if first && t.open && !t.lines.is_empty() { t.lines[t.lines.len() - 1].push(printable(part)) } else { t.lines.push(printable(part)) }
+        first = false
+    }
+    // What follows the last newline is a line only once it has something in it.
+    t.open = true
+    if more.ends_with("\n") { let _ = try t.lines.pop(); t.open = false }
+}
+
+pub fn Text.clear(mut t: Text) { t.lines.clear(); t.hits.clear(); t.open = false; t.top = 0 }
+
+/// The whole text as it stands, for copying and saving.
+pub fn Text.whole(t: Text) -> str { std.text.join(t.lines, "\n") }
+
+priv fn Text.search(mut t: Text) {
+    t.hits.clear()
+    if t.find.is_empty() { return }
+    let want = std.text.ascii_lower_str(t.find)
+    for i in 0..t.lines.len() { if std.text.ascii_lower_str(t.lines[i]).contains(want) { t.hits.push(i) } }
+    if t.at >= t.hits.len() { t.at = 0 }
+}
+
+priv fn Text.last_top(t: Text) -> u64 { if t.lines.len() > t.page { t.lines.len() - t.page } else { 0 } }
+
+priv fn Text.scroll_to(mut t: Text, to: i64) {
+    let last = t.last_top()
+    t.top = if to < 0 { 0 } else if to.to_u64() > last { last } else { to.to_u64() }
+    if t.top < last { t.follow = false }
+}
+
+priv fn Text.show_hit(mut t: Text) {
+    if t.hits.is_empty() { return }
+    let line = t.hits[t.at]
+    if line < t.top || line >= t.top + t.page { t.scroll_to(line.to_i64() - (t.page / 3).to_i64()) }
+}
+
+priv fn Text.find_key(mut t: Text, code: u32, ctrl: bool) -> Act {
+    if code == terminal.KEY_ENTER { t.typing = false; return .Repaint }
+    if code == terminal.KEY_ESCAPE { t.typing = false; t.find = "" }
+    else if ctrl && code == 'u' { t.find = "" }
+    else if code == terminal.KEY_BACKSPACE {
+        if t.find.is_empty() { t.typing = false; return .Repaint }
+        let end = t.find.floor_char_boundary(t.find.len() - 1)
+        t.find = t.find[0..end].clone()
+    }
+    else if !ctrl && code >= 0x20 && code != 0x7f && code < 0xd800 { std.text.push_scalar(mut t.find, code) }
+    else { return .Nothing }
+    t.search()
+    // Land on the first match from here on, not on the first of all.
+    for i in 0..t.hits.len() { if t.hits[i] >= t.top { t.at = i; break } }
+    t.show_hit()
+    .Repaint
+}
+
+pub fn Text.on_event(mut t: Text, e: terminal.Event) -> Act {
+    let top = t.top.to_i64()
+    let page = t.page.to_i64()
+    if e is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { t.scroll_to(top - 3) }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { t.scroll_to(top + 3) }
+        else { return .Nothing }
+        return .Repaint
+    }
+    let .Key { code, mods, kind, .. } = e else { return .Nothing }
+    if kind == terminal.KEY_RELEASE { return .Nothing }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'c' { return .Quit }
+    if t.typing { return t.find_key(code, ctrl) }
+    if code == terminal.KEY_UP || code == 'k' { t.scroll_to(top - 1) }
+    else if code == terminal.KEY_DOWN || code == 'j' { t.scroll_to(top + 1) }
+    else if code == terminal.KEY_PAGE_UP || ctrl && code == 'b' { t.scroll_to(top - page) }
+    else if code == terminal.KEY_PAGE_DOWN || ctrl && code == 'f' || code == ' ' { t.scroll_to(top + page) }
+    else if code == terminal.KEY_HOME || code == 'g' { t.scroll_to(0) }
+    else if code == terminal.KEY_END || code == 'G' { t.scroll_to(t.lines.len().to_i64()) }
+    else if code == terminal.KEY_RIGHT { t.left += 8 }
+    else if code == terminal.KEY_LEFT { t.left = if t.left > 8 { t.left - 8 } else { 0 } }
+    else if code == '/' { t.typing = true; t.find = "" ; t.search() }
+    else if code == 'n' && !t.hits.is_empty() { t.at = (t.at + 1) % t.hits.len(); t.show_hit() }
+    else if code == 'N' && !t.hits.is_empty() { t.at = (t.at + t.hits.len() - 1) % t.hits.len(); t.show_hit() }
+    else if code == 'w' { t.wrap = !t.wrap; t.left = 0 }
+    else if code == terminal.KEY_ESCAPE && !t.find.is_empty() { t.find = ""; t.search() }
+    else { return .Nothing }
+    .Repaint
+}
+
+/// Where a YAML key ends (its colon), or 0 when the line has none.
+priv fn key_end(line: str) -> u64 {
+    let raw: [u8] = line
+    let i: u64 = 0
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '-') { i += 1 }
+    let start = i
+    while i < raw.len() {
+        let b = raw[i]
+        if b == ':' && (i + 1 == raw.len() || raw[i + 1] == ' ') { return if i > start { i } else { 0 } }
+        if b == ' ' || b == '"' || b == '{' { return 0 }
+        i += 1
+    }
+    0
+}
+
+/// Skips `left` columns and paints what fits in `w`.
+priv fn put_line(mut g: terminal.Grid, y: u64, w: u64, line: str, dress: Dress, p: Palette, ground: terminal.Color) {
+    let end = if dress is .Yaml { key_end(line) } else { 0 }
+    let x: u64 = 1
+    if end > 0 && end < w {
+        x = terminal.put_str_clipped(mut g, x, y, w, line[0..end], terminal.style_fg_bg(p.accent, ground))
+        let _ = terminal.put_str_clipped(mut g, x, y, w - end, line[end..line.len()], terminal.style_fg_bg(p.text, ground))
+    } else { let _ = terminal.put_str_clipped(mut g, x, y, w, line, terminal.style_fg_bg(p.text, ground)) }
+}
+
+/// How many bytes of `line`, from `from`, fill `w` columns.
+priv fn fits(line: str, from: u64, w: u64) -> u64 {
+    let to = from
+    let wide: u64 = 0
+    while to < line.len() {
+        let next = to + 1
+        while next < line.len() && !line.is_char_boundary(next) { next += 1 }
+        wide += line[to..next].str_width()
+        if wide > w { break }
+        to = next
+    }
+    if to == from && from < line.len() { line.len() } else { to }
+}
+
+pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
+    let p = palette()
+    let none: terminal.Color = .Default
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    if g.rows < 5 || g.cols < 20 { return }
+    t.page = g.rows - 2
+    if t.follow || t.top > t.last_top() { t.top = t.last_top() }
+    let tally = if t.lines.is_empty() { "" } else { "${t.top + 1}/${t.lines.len()}" }
+    paint_header(mut g, p, t.title, tally, f)
+    let w = g.cols - 2
+    let y: u64 = 1
+    let i = t.top
+    let hit = if t.hits.is_empty() { t.lines.len() } else { t.hits[t.at] }
+    let next_hit: u64 = 0
+    while next_hit < t.hits.len() && t.hits[next_hit] < i { next_hit += 1 }
+    while y <= t.page && i < t.lines.len() {
+        let line: view str = t.lines[i]
+        let found = next_hit < t.hits.len() && t.hits[next_hit] == i
+        if found { next_hit += 1 }
+        let ground = if i == hit { p.select } else { none }
+        let from = if t.wrap { 0 } else { fits(line, 0, t.left) }
+        if t.left == 0 || t.wrap { from = 0 }
+        loop {
+            if ground != none { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
+            let to = if t.wrap { fits(line, from, w) } else { line.len() }
+            put_line(mut g, y, w, line[from..to], if from == 0 { t.dress } else { .Plain }, p, ground)
+            if found { let _ = terminal.put_str(mut g, 0, y, "▎", terminal.style_fg_bg(p.accent, ground)) }
+            y += 1
+            from = to
+            if from >= line.len() || y > t.page { break }
+        }
+        i += 1
+    }
+    let foot = g.rows - 1
+    if t.typing || !t.find.is_empty() {
+        let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
+        next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.find, terminal.style_fg(p.strong))
+        if t.typing { terminal.set_cursor(mut g, next, foot, true) }
+        let count = if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" }
+        if next + 14 < g.cols { let _ = terminal.put_str(mut g, next + 2, foot, count, terminal.style_fg(p.muted)) }
+    }
+}
+
+test "text arriving in pieces makes whole lines" {
+    let t = Text {}
+    t.append("one\ntw")
+    t.append("o\n")
+    t.append("three\n\x1b[31mred\x1b[0m\tx")
+    assert t.whole() == "one\ntwo\nthree\nred    x"
+    t.set("a\nb\n")
+    assert t.len() == 2
+}
+
+test "search finds, steps and wraps around" {
+    let t = Text { page: 2 }
+    t.set("alpha\nbeta\ngamma\nALPHA two\n")
+    let typed: Vec<u32> = ['/', 'l', 'p', 'h']
+    for c in typed { let _ = t.on_event(.Key { code: c, mods: 0, kind: terminal.KEY_PRESS }) }
+    let _ = t.on_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert t.hits.len() == 2 && t.at == 0
+    let _ = t.on_event(.Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS })
+    assert t.at == 1 && t.top > 0
+    let _ = t.on_event(.Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS })
+    assert t.at == 0 && key_end("  - name: x") == 8 && key_end("just text: no") == 0
+}

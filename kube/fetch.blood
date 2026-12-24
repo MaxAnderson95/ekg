@@ -13,6 +13,9 @@ pub struct Fetch {
     pub raw: Vec<u8> = []
 }
 
+/// Nothing asked, nothing expected.
+pub fn Fetch.none() -> Fetch { Fetch {} }
+
 pub fn Fetch.start(mut l: Link, r: ekg.net.Request) -> Fetch { Fetch { stream: l.send(r) } }
 
 pub fn Fetch.is_ok(f: Fetch) -> bool { f.ended && !f.broken && f.status >= 200 && f.status < 300 }
