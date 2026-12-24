@@ -12,6 +12,10 @@ priv struct Page {
     selector: str
     /// The selector without the labels in the filter.
     base: str = ""
+    /// The word typed for the kind, which may have a view of its own.
+    word: str = ""
+    /// What the table shows of the objects besides the kind's own columns.
+    paths: Vec<ekg.doc.Path> = []
     /// The feed revision the table was last arranged for; 0 before the first.
     seen: u64 = 0
     /// The name of the object a reader is about.
@@ -71,20 +75,37 @@ priv fn context_rows(config: ekg.kube.Config) -> Vec<ekg.kube.Row> {
 }
 
 priv fn find_feed(a: App, p: Page) -> Option<u64> {
-    for i in 0..a.feeds.len() { if a.feeds[i].shows(p.kind, p.namespace_name, p.selector) { return .Some(i) } }
+    for i in 0..a.feeds.len() { if a.feeds[i].shows(p.kind, p.namespace_name, p.selector) && ekg.doc.same_paths(a.feeds[i].paths(), p.paths) { return .Some(i) } }
     .None
 }
 
 /// Shows a kind, on top of what is there.
 pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: str, filter: str) {
+    let p = page_of(a, kind, namespace_name, selector, filter, "")
+    show(mut a, move p)
+}
+
+priv fn show(mut a: App, move p: Page) {
+    a.pages.push(move p)
+    a.use_feed()
+}
+
+/// A page for a kind, laid out as the user's view for it says.
+priv fn page_of(a: App, kind: ekg.kube.Kind, namespace_name: str, selector: str, filter: str, word: str) -> Page {
     let place = if kind.namespaced { namespace_name.clone() } else { "" }
     let title = if !kind.namespaced { kind.plural.clone() } else if place.is_empty() { "${kind.plural} in all namespaces" } else { "${kind.plural} in $place" }
     let table = Table.new(title)
     table.show_namespace = kind.namespaced && place.is_empty()
     table.filter = filter.clone()
     let narrower = if has_labels(kind) { ekg.kube.narrowed(selector, table.labels()) } else { selector.clone() }
-    a.pages.push(Page { table: move table, kind: kind.clone(), namespace_name: place, selector: narrower, base: selector.clone() })
-    a.use_feed()
+    let paths: Vec<ekg.doc.Path> = []
+    // K9s names what is not a kind of the server's by one word.
+    let name = if has_labels(kind) && kind.plural != "containers" { kind.whole() } else { kind.plural.clone() }
+    if a.settings.view_of(name, word, place) is .Some(v) {
+        for c in v.columns { if c.path is .Some(p) { paths.push(p.clone()) } }
+        table.view = v.clone()
+    }
+    Page { table: move table, kind: kind.clone(), namespace_name: place, selector: narrower, base: selector.clone(), word: word.clone(), paths: move paths }
 }
 
 /// Makes the top page's feed exist and marks it as the latest used.
@@ -101,7 +122,7 @@ pub fn App.use_feed(mut a: App) {
         } else if p.kind.group == OWN { own_feed(a, p)
         } else if p.kind.plural == "portforwards" && p.kind.verbs.is_empty() {
             ekg.kube.Feed.fixed("portforwards", ekg.kubectl.tunnel_columns(), a.forwards.clone())
-        } else { ekg.kube.Feed.new(p.kind, p.namespace_name, p.selector) }
+        } else { ekg.kube.Feed.with_paths(p.kind, p.namespace_name, p.selector, p.paths) }
         a.feeds.push(move feed)
     }
     a.pages[top].seen = 0
@@ -232,7 +253,7 @@ pub fn App.refresh(mut a: App) -> bool {
     if a.pages[top].seen == a.feeds[i].revision && a.pages[top].seen != 0 { return false }
     a.pages[top].seen = a.feeds[i].revision
     a.pages[top].table.ordered = a.feeds[i].ordered
-    a.pages[top].table.columns = a.feeds[i].columns()
+    a.pages[top].table.lay_out(a.feeds[i].columns())
     a.pages[top].table.arrange(a.feeds[i].rows)
     true
 }
@@ -285,6 +306,14 @@ priv fn App.revisit(mut a: App, code: u32) -> Wish {
 /// Runs a command line: a kind narrowed in any of the ways `Order` knows, `ns name`, or one of our
 /// own words.
 pub fn App.run(mut a: App, line: str) -> Wish {
+    let w = a.run_as(line, "")
+    // Tried again as it was typed, since an alias may have a view of its own.
+    if !a.waiting.is_empty() { a.waiting = line.clone() }
+    move w
+}
+
+/// The same for what an alias, the `word`, stands for.
+priv fn App.run_as(mut a: App, line: str, word: str) -> Wish {
     let o = read_order(line)
     if o.words.is_empty() { return .Repaint }
     let head = std.text.ascii_lower_str(o.words[0])
@@ -293,7 +322,7 @@ pub fn App.run(mut a: App, line: str) -> Wish {
     if a.settings.aliases.get_cloned(head) is .Some(meaning) && meaning != head {
         // An alias may be a whole command line; what was typed after it still applies.
         let rest = line.trim()
-        return a.run("$meaning${rest[head.len()..rest.len()]}")
+        return a.run_as("$meaning${rest[head.len()..rest.len()]}", head)
     }
     if !own.is_empty() { return run_own(mut a, own, o.words[1..o.words.len()].to_vec(), o.filter, line) }
     let arg = place_in(o)
@@ -308,8 +337,9 @@ pub fn App.run(mut a: App, line: str) -> Wish {
     }
     if !arg.is_empty() { a.namespace_name = if arg == "all" { "" } else { arg.clone() } }
     let place = a.namespace_name.clone()
-    a.open(kind, place, if o.labels.is_empty() { "" } else { ekg.kube.by_labels(o.labels) }, o.filter)
-    if !o.labels.is_empty() { let top = a.pages.len() - 1; a.pages[top].table.title.push(" with ${o.labels}") }
+    let p = page_of(a, kind, place, if o.labels.is_empty() { "" } else { ekg.kube.by_labels(o.labels) }, o.filter, if word.is_empty() { head } else { word })
+    if !o.labels.is_empty() { p.table.title.push(" with ${o.labels}") }
+    show(mut a, move p)
     .Repaint
 }
 
@@ -324,9 +354,10 @@ priv fn go_to_context(mut a: App, name: str, line: str) -> Wish {
 priv fn App.go_to_namespace(mut a: App, name: str) {
     a.namespace_name = if name == "all" { "" } else { name.clone() }
     let kind = a.pages[a.pages.len() - 1].kind.clone()
-    if !kind.namespaced { kind = a.catalog.find("pods") ?? move kind }
-    let place = a.namespace_name.clone()
-    a.open(kind, place, "", "")
+    let word = a.pages[a.pages.len() - 1].word.clone()
+    if !kind.namespaced { kind = a.catalog.find("pods") ?? move kind; word = "" }
+    let p = page_of(a, kind, a.namespace_name, "", "", word)
+    show(mut a, move p)
 }
 
 /// Enter: what is inside the thing under the cursor.
@@ -611,7 +642,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     } else {
         let .Some(i) = find_feed(a, a.pages[top]) else { return }
         let problem = if said.is_empty() { a.feeds[i].problem.clone() } else { said }
-        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now, colors: a.colors, limits: a.settings.limits })
+        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].standing(), problem, now, colors: a.colors, limits: a.settings.limits })
     }
     a.actions.now = now
     a.actions.paint(mut g)

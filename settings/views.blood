@@ -100,7 +100,7 @@ priv fn read_jumps(d: yaml.Doc) -> Vec<Jump> {
 /// The view for a kind in a namespace, reached by typing `word`, which counts for more.
 pub fn Settings.view_of(s: Settings, kind: str, word: str, namespace_name: str) -> Option<View> {
     if s.views.is_empty() { return .None }
-    for name in [word, kind] {
+    for name in [word.clone(), kind.clone()] {
         if name.is_empty() { continue }
         // K9s holds the pattern against the kind and the namespace together.
         let whole = if namespace_name.is_empty() { name.clone() } else { "$name@$namespace_name" }
