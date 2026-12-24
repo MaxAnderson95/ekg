@@ -146,6 +146,13 @@ pub fn Config.find(c: Config, name: str) -> Option<u64> {
     .None
 }
 
+/// The context to start on: the one asked for, which has to exist, else the kubeconfig's current one.
+/// Empty when that leaves none, and the user has to pick.
+pub fn Config.start(c: Config, asked: str) -> str fails { Error } {
+    if !asked.is_empty() { if c.find(asked) is .None { fail Error { detail: "no context named $asked" } }; return asked.clone() }
+    if c.find(c.current) is .None { "" } else { c.current.clone() }
+}
+
 /// Where a context starts out; empty, for every namespace, when it does not say.
 pub fn Config.cluster_of(c: Config, name: str) -> str {
     let .Some(i) = c.find(name) else { return "" }
@@ -162,7 +169,7 @@ pub fn Config.source_files(c: Config) -> str { c.source.clone() }
 
 /// Reads the same files again. Keeps what it knows when they cannot be read.
 pub fn Config.reload(mut c: Config) needs { std.sys.Fs, std.sys.Env } {
-    let fresh = load_config(c.source) catch { _ => return }
+    let fresh = read_config(c.source) catch { _ => return }
     fresh.overrides = c.overrides.clone()
     c = move fresh
 }
@@ -220,6 +227,13 @@ priv fn inside_cluster(mut c: Config) needs { std.sys.Fs, std.sys.Env } {
 /// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
 /// wins, as in kubectl.
 pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let c = read_config(file)?
+    if c.contexts.is_empty() { fail Error { detail: "the kubeconfig has no contexts" } }
+    c
+}
+
+/// The same for files whose last context may be gone.
+priv fn read_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? ""
     let listed = if file.is_empty() { std.sys.Env.var("KUBECONFIG") ?? "" } else { file.clone() }
     let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
@@ -238,7 +252,6 @@ pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails 
     }
     if read == 0 && file.is_empty() { inside_cluster(mut c); if !c.contexts.is_empty() { return c } }
     if read == 0 { fail Error { detail: "no kubeconfig at ${std.text.join(files, ", ")}" } }
-    if c.contexts.is_empty() { fail Error { detail: "the kubeconfig has no contexts" } }
     c
 }
 
@@ -401,4 +414,24 @@ test "a server's path is kept, and so is whom a user acts as" {
     assert c.helm_flags("k")? == ["--kube-context", "k", "--kube-as-user", "eve"]
     c.overrides.cluster = "other"
     assert (try c.helm_flags("k")) is .Err(_)
+}
+
+test "where to start: as asked, else on the current context, else wherever the user picks" {
+    let c = Config {}
+    merge(mut c, "contexts: [{name: a, context: {cluster: x}}, {name: b, context: {cluster: y}}]", "/")?
+    assert (c.start("b")?) == "b" && (c.start("")?) == ""
+    c.current = "a"
+    assert (c.start("")?) == "a" && (c.start("b")?) == "b"
+    c.current = "gone"
+    assert (c.start("")?) == "" && (try c.start("gone")) is .Err(_)
+}
+
+test "a kubeconfig whose last context was deleted is read again as empty" {
+    provide { std.sys.Host } { provide { std.sys.MemFs() } {
+        std.sys.write_text("/config", "contexts: [{name: a, context: {cluster: x}}]")?
+        let c = load_config("/config")?
+        std.sys.write_text("/config", "contexts: []")?
+        c.reload()
+        assert c.contexts.is_empty() && (try load_config("/config")) is .Err(_)
+    } }
 }

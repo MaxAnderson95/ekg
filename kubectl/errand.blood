@@ -29,6 +29,9 @@ pub struct Session {
     pub input: str = ""
 }
 
+/// Whether it goes to the cluster we are on, or may, as one of the user's own.
+pub fn Session.needs_cluster(s: Session) -> bool { s.theirs || s.program == "helm" || s.program == "kubectl" && s.args[0] != "config" }
+
 /// The command as the user would type it, for reading only.
 pub fn Session.line(s: Session) -> str {
     let out = "${s.program} ${std.text.join(s.args, " ")}"

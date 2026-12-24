@@ -140,7 +140,7 @@ pub fn App.plug(mut a: App, code: u32, mods: u8, overriding: bool) -> bool {
         let args: Vec<str> = []
         for x in p.args { args.push(expand(x, known)) }
         let session = ekg.kubectl.Session { visit: .Run, program: p.command.clone(), args: move args, pipes: p.pipes.clone(), theirs: true, speaks: p.speaks, banner: "", about: p.description.clone() }
-        a.actions.offer(Offer {
+        a.offer(Offer {
             title: p.description.clone(), lines: if p.confirm && p.inputs.is_empty() { [session.line()] } else { [] }, verb: if p.confirm || !p.inputs.is_empty() { "Run" } else { "" }
             danger: p.dangerous, changes: p.dangerous, inputs: p.inputs.clone(), confirm: p.confirm, quiet: p.background, session: move session
         })
@@ -196,9 +196,11 @@ pub fn App.act_on_own(mut a: App, code: u32, ctrl: bool) -> bool {
         Offer { title: "", quiet: false, changes: false, session: run("sh", ["-c", r#"eval "$KUBE_EDITOR \"\$1\"""#, "sh", row.uid.clone()], "edited ${row.name}") }
     }
     else { return false }
-    a.actions.offer(o)
+    a.offer(o)
     true
 }
+
+priv fn App.offer(mut a: App, o: Offer) { if !o.session.needs_cluster() || !a.lacks_context() { a.actions.offer(o) } }
 
 test "plugin variables, as K9s writes them" {
     let known: Vec<(str, str)> = [("NAME", "web"), ("NAMESPACE", "prod"), ("COL-%CPU/L", "12"), ("COL-IP", "10.0.0.1")]

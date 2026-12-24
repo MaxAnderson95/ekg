@@ -23,6 +23,7 @@ pub fn sign_in_desk(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answe
 }
 
 pub linear struct Link {
+    /// Empty until the user has picked one; until then nothing is asked of anybody.
     pub context: str
     /// Goes up with every new connection. Streams from an older one are gone, so whoever had
     /// some asks again.
@@ -140,6 +141,7 @@ pub fn Link.waits_on(l: Link) -> Option<(i32, bool)> {
 
 /// The longest the owner may sleep, in milliseconds, before calling `turn` again.
 pub fn Link.patience(l: Link, now: u64) -> i32 {
+    if l.context.is_empty() { return 1000 }
     if l.asking || !l.retired.is_empty() { return 10 }
     if !l.client.is_empty() { return 1000 }
     if l.retry_at <= now { return 0 }
@@ -160,6 +162,7 @@ priv fn dial(mut l: Link, now: u64) needs { std.sys.Net, ekg.net.tls.Native } {
 /// more is already there to read.
 pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, now: u64, mut events: Vec<ekg.net.Event>) -> bool needs { std.sys.Clock, std.sys.Net, ekg.net.tls.Native, std.os.Libc } {
     l.now = now
+    if l.context.is_empty() { return false }
     if !l.retired.is_empty() {
         let last: Result<bool, ekg.net.Error> = try l.retired[0].pump(now, mut events)
         if last is .Err(_) || l.retired[0].is_idle() || now > l.retire_by { drop_retired(mut l) }
@@ -208,4 +211,21 @@ pub fn Link.close(move l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
     let Link { client, retired, .. } = move l
     std.Vec.drain_with<ekg.net.Client>(move retired) { move c => ekg.net.Client.close(move c) }
     std.Vec.drain_with<ekg.net.Client>(move client) { move c => ekg.net.Client.close(move c) }
+}
+
+test "without a context, nothing is asked and nobody is kept awake" {
+    provide { std.sys.Host, ekg.net.tls.Native, std.os.Libc } {
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let answers = std.sync.Channel.unbounded<Answer>()
+        let events: Vec<ekg.net.Event> = []
+        let l = Link.new(Config.empty(), "")
+        assert !l.turn(asks, answers, 5, mut events) && (asks.try_recv()) is .Err(_)
+        assert l.patience(5) == 1000 && l.trouble().is_empty() && l.waits_on() is .None
+        l.switch_to("dev")
+        let _ = l.turn(asks, answers, 5, mut events)
+        assert (asks.try_recv()) is .Ok(ask) && ask.context == "dev"
+        Link.close(move l)
+        std.sync.Channel.release<Ask>(move asks)
+        std.sync.Channel.release<Answer>(move answers)
+    }
 }

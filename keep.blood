@@ -30,7 +30,7 @@ priv fn stamped(name: str, now: std.time.Timestamp) -> str {
 priv fn folder_of(context: str) -> str needs { std.sys.Env } {
     let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
     if state.is_empty() { state = "${std.sys.Env.var("HOME") ?? "."}/.local/state" }
-    "$state/ekg/${context.replace("/", "-").replace(":", "-")}"
+    if context.is_empty() { "$state/ekg" } else { "$state/ekg/${context.replace("/", "-").replace(":", "-")}" }
 }
 
 /// Writes a file that only the user can read, making folders nobody else can open where there are
@@ -53,10 +53,11 @@ priv fn write_private(folder: str, name: str, text: str) needs { std.sys.Fs } fa
 }
 
 /// Rows kept from last time; empty when there are none.
-pub fn recall(context: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read_text("${folder_of(context)}/rows/$name") catch { _ => "" } }
+pub fn recall(context: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } { if context.is_empty() { "" } else { std.sys.Fs.read_text("${folder_of(context)}/rows/$name") catch { _ => "" } } }
 
 /// Keeps rows for next time. They only save a wait, so failing to is nothing to report.
 pub fn remember(context: str, memoirs: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } {
+    if context.is_empty() { return }
     let folder = "${folder_of(context)}/rows"
     for m in memoirs { write_private(folder, m.0, m.1) catch { _ => return } }
 }
@@ -65,7 +66,7 @@ pub fn remember(context: str, memoirs: Vec<(str, str)>) needs { std.sys.Env, std
 /// else ours. Settings are often shared between machines, and the folder may exist on only one.
 pub fn folders(dump_dir: str, cluster: str, context: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    if !dump_dir.is_empty() { out.push("$dump_dir/${ekg.settings.as_folder(cluster)}/${ekg.settings.as_folder(context)}") }
+    if !dump_dir.is_empty() { out.push(if context.is_empty() { dump_dir.clone() } else { "$dump_dir/${ekg.settings.as_folder(cluster)}/${ekg.settings.as_folder(context)}" }) }
     out.push(folder_of(context))
     out
 }
