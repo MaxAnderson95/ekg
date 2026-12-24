@@ -1,0 +1,61 @@
+# Parity with K9s v0.60.0
+
+What K9s does, taken from its key bindings, renderers and README. An item is checked once it has
+been exercised against a live cluster, not when the code exists.
+
+The bar is what someone administering a cluster would miss. Left out on purpose: HTTP benchmarks, image
+vulnerability scans, the charts view, and the browser for saved screens.
+
+## Foundation
+- [ ] Reconnect after a dropped connection, with backoff, keeping rows on screen
+- [ ] Renew plugin credentials before they expire, without freezing the screen
+- [ ] Sign-in: client certificate, token, token file, credential plugin
+- [ ] Every resource type the server offers, custom resources included
+- [ ] Contexts: list, switch, rename, delete
+- [ ] Namespaces: list, use, all, 0-9 favourites, warp (`w`)
+- [ ] Flags: -A -n -c --context --cluster --user --kubeconfig --readonly --write --headless --crumbsless
+      --as --as-group --token --insecure-skip-tls-verify --request-timeout; `info`, `version`, `completion`
+
+## Command bar
+- [ ] `:resource [namespace] [/filter] [-f fuzzy] [label=value] [@context]`, with completion
+- [ ] ctx, ns, alias, workload, can, dir, quit, help, portforward, xray, pulse
+- [ ] History: `-` last, `[` back, `]` forward
+
+## Tables
+- [ ] Columns as K9s for pods, nodes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs,
+      services, endpoints, endpointslices, configmaps, secrets, namespaces, events, pv, pvc, storageclasses,
+      serviceaccounts, roles, bindings, networkpolicies, pdb, crds, containers; server columns for the rest
+- [ ] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds
+- [ ] Sort: shift-n/a/p/s/o and per-kind keys, shift-left/right column select
+- [ ] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
+- [ ] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark
+- [ ] Wide (ctrl-w), faults only (ctrl-z), header (ctrl-e), crumbs (ctrl-g), save (ctrl-s), refresh (ctrl-r)
+- [ ] Copy name `c`, copy namespace `n`, owner `shift-j`, used by `u`
+
+## Drill-down
+- [ ] Enter: workload to pods to containers to logs, service to pods, node to pods, namespace to pods,
+      crd to its objects, role to rules, context to pods; replicasets `z`, node `o`
+
+## Text views
+- [ ] YAML `y` with managed fields `m`, secret decode `x`, search n/N, copy, save, fullscreen, live refresh `r`
+- [ ] Describe `d`
+- [ ] Logs `l`, previous `p`, all containers `a`, since 0-6, autoscroll `s`, wrap `w`, timestamps `t`,
+      mark `m`, clear, filter, copy, save, workload-wide logs
+
+## Actions
+- [ ] Delete ctrl-d with propagation and force, kill ctrl-k
+- [ ] Edit `e`, scale `s`, restart `r`, set image `i`, rollback ctrl-l
+- [ ] Shell `s`, attach `a`, node shell, file transfer `t`
+- [ ] Port-forward shift-f with annotations, list `f`, stop
+- [ ] Cordon and uncordon, drain with options
+- [ ] CronJob trigger and suspend
+- [ ] Read-only mode disables every change
+
+## Views
+- [ ] Workload, RBAC policy (`can u: g: s:`), users, groups, references
+- [ ] Helm releases, history, values, rollback, delete
+- [ ] Directory of manifests with apply and delete
+- [ ] Last: xray, pulse
+
+## Configuration (reads K9s's own files)
+- [ ] config.yaml, aliases, hotkeys, plugins with inputs, custom views, jumps, skins, per-context files

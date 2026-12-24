@@ -44,6 +44,8 @@ pub linear struct Client {
     priv want_write: bool
     priv authority: str
     priv token: str
+    /// Why the connection could not even be started; `pump` reports it.
+    priv refused: str
 }
 
 pub struct Target {
@@ -82,25 +84,41 @@ priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.D
     std.sys.SocketAddr.v6(v6, port)
 }
 
-/// Starts the connection and returns at once; `pump` finishes the handshake. Requests may be
-/// queued straight away.
-pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, tls.Native } fails { Error } {
+priv struct Started { fd: std.os.Fd, phase: Phase }
+
+priv fn start(target: Target) -> Started needs { std.sys.Net, std.sys.Dns } fails { Error } {
     let addr = address_of(target.host, target.port)?
     let started = try { std.sys.Net.connect_start(addr)? } catch {
         e => fail io_error("${target.host}:${target.port}", e)
     }
-    let phase: Phase = .Dialing
-    let fd = match move started {
-        .Connected { fd } => { phase = .Handshaking; move fd }
-        .InProgress { fd } => move fd
+    match move started {
+        .Connected { fd } => Started { fd: move fd, phase: .Handshaking }
+        .InProgress { fd } => Started { fd: move fd, phase: .Dialing }
     }
+}
+
+/// Starts the connection and returns at once. It never fails here: whatever goes wrong, from an
+/// unknown host to a rejected certificate, is the next `pump`'s error, so there is one place to
+/// recover. Requests may be queued straight away.
+pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, tls.Native } fails { Error } {
+    let refused = ""
+    let started: Result<Started, Error> = try start(target)
+    let begun = match move started {
+        .Ok(s) => move s
+        .Err(e) => {
+            refused = e.detail.clone()
+            let spare = std.sys.Net.socket(.V4, .Stream) catch { e => fail io_error("socket", e) }
+            Started { fd: move spare, phase: .Dialing }
+        }
+    }
+    let Started { fd, phase } = move begun
     let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
     let opened: Result<tls.Session, tls.Error> = try tls.Session.open(raw, target.tls)
     let session = match move opened {
         .Ok(s) => move s
         .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            fail Error { detail: e.detail.clone() }
+            if refused.is_empty() { refused = e.detail.clone() }
+            tls.Session.none()
         }
     }
     let tx = std.bytes.Bytes.new()
@@ -109,7 +127,7 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, t
     let h2 = http.H2Conn.open(.Client, config, mut tx)
     Client {
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
-        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone()
+        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), refused
     }
 }
 
@@ -224,6 +242,7 @@ priv fn decode(mut c: Client, mut events: Vec<Event>) fails { Error } {
 /// Moves whatever can move without waiting. Answers whether more input may already be waiting,
 /// in which case the owner should come back without polling.
 pub fn Client.pump(mut c: Client, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native } fails { Error } {
+    if !c.refused.is_empty() { fail Error { detail: c.refused.clone() } }
     c.want_write = false
     if c.phase is .Dialing {
         std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(c.authority, e) }

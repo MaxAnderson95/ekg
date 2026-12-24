@@ -153,6 +153,9 @@ priv fn configure(ctx: std.ffi.MutPtr<u8>, config: Config) needs { Native } fail
     if Native.ctx_alpn(ctx, b"\x02h2", 3) != 0 { fail last_error("ALPN") }
 }
 
+/// Stands in for a session that could not be made; it can only be closed.
+pub fn Session.none() -> Session { Session { ctx: std.ffi.MutPtr.null<u8>(), ssl: std.ffi.MutPtr.null<u8>() } }
+
 /// Prepares a session on the connected, non-blocking socket `fd`. The caller keeps the socket and
 /// closes it after `Session.close`.
 pub fn Session.open(fd: i32, config: Config) -> Session needs { Native } fails { Error } {
@@ -215,6 +218,7 @@ pub fn Session.write(s: Session, bytes: [u8]) -> Step needs { Native } fails { E
 
 pub fn Session.close(move s: Session) needs { Native } {
     let Session { ctx, ssl } = move s
+    if ssl.is_null() { return }
     Native.ssl_free(ssl)
     Native.ctx_free(ctx)
 }
