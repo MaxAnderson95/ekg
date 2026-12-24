@@ -156,7 +156,11 @@ pub fn container_columns() -> Vec<Column> {
     [
         Column { title: "#", right: true }, Column { title: "TYPE" }, Column { title: "IMAGE", optional: true }, Column { title: "READY" }
         Column { title: "STATE", tone: true }, Column { title: "RESTARTS", right: true }, Column { title: "PROBES", optional: true }
-        Column { title: "CPU R:L", right: true }, Column { title: "MEM R:L", right: true }, Column { title: "PORTS", optional: true }
+        Column { title: "CPU", right: true, sense: .Quantity, key: 'C', gauge: .Cpu }, Column { title: "CPU R:L", right: true }
+        Column { title: "%CPU/R", right: true, sense: .Percent, key: 'X', gauge: .CpuOfRequest, optional: true, spare: true }, Column { title: "%CPU/L", right: true, sense: .Percent, gauge: .CpuOfLimit, optional: true }
+        Column { title: "MEM", right: true, sense: .Quantity, key: 'M', gauge: .Memory }, Column { title: "MEM R:L", right: true }
+        Column { title: "%MEM/R", right: true, sense: .Percent, key: 'Z', gauge: .MemoryOfRequest, optional: true, spare: true }, Column { title: "%MEM/L", right: true, sense: .Percent, gauge: .MemoryOfLimit, optional: true }
+        Column { title: "PORTS", optional: true }
     ]
 }
 
@@ -164,6 +168,8 @@ priv fn amount_named(from: Vec<(str, str)>, name: str) -> str {
     for a in from { if a.0 == name { return a.1.clone() } }
     "-"
 }
+
+priv fn worth_named(from: Vec<(str, str)>, name: str) -> f64 { quantity(amount_named(from, name)) ?? 0.0 }
 
 /// One table row per container, in the order they run.
 pub fn container_rows(p: Pod) -> Vec<Row> {
@@ -177,9 +183,10 @@ pub fn container_rows(p: Pod) -> Vec<Row> {
             else { .Bad }
         out.push(Row {
             namespace_name: p.meta.namespace_name.clone(), name: c.name.clone(), uid: c.name.clone(), version: p.meta.version.clone(), created: c.started, health
+            budget: Budget { cpu_request: worth_named(c.requests, "cpu"), cpu_limit: worth_named(c.limits, "cpu"), memory_request: worth_named(c.requests, "memory"), memory_limit: worth_named(c.limits, "memory") }
             cells: [
                 "${i + 1}", kind, c.image.clone(), if c.ready { "yes" } else { "no" }, c.state.clone(), "${c.restarts}", c.probes.clone()
-                "${amount_named(c.requests, "cpu")}:${amount_named(c.limits, "cpu")}", "${amount_named(c.requests, "memory")}:${amount_named(c.limits, "memory")}", c.ports.clone()
+                "", "${amount_named(c.requests, "cpu")}:${amount_named(c.limits, "cpu")}", "", "", "", "${amount_named(c.requests, "memory")}:${amount_named(c.limits, "memory")}", "", "", c.ports.clone()
             ]
         })
     }

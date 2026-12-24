@@ -20,6 +20,8 @@ priv struct Reading { cpu: f64 = 0.0, memory: f64 = 0.0 }
 pub struct Meter {
     /// Empty for kinds nobody measures.
     priv path: str = ""
+    /// One pod's measurements, told apart by container.
+    priv by_container: bool = false
     priv readings: Map<str, Reading> = Map.new()
     /// The server has metrics; without them their columns are not shown.
     pub works: bool = false
@@ -29,6 +31,10 @@ pub struct Meter {
 }
 
 pub fn Meter.new(kind: Kind, namespace_name: str, selector: str) -> Meter {
+    if kind.group.is_empty() && kind.plural == containers_kind().plural {
+        let pods = Kind { group: "metrics.k8s.io", version: "v1beta1", plural: "pods", namespaced: true }
+        return Meter { path: "${pods.path(namespace_name)}/${name_in(selector)}", by_container: true }
+    }
     if !kind.group.is_empty() || kind.plural != "pods" && kind.plural != "nodes" { return Meter {} }
     let metrics = Kind { group: "metrics.k8s.io", version: "v1beta1", plural: kind.plural.clone(), namespaced: kind.namespaced }
     // Metrics carry the pods' labels, but no other field to select by.
@@ -69,13 +75,28 @@ priv fn read_usage(body: [u8]) -> Map<str, Reading> {
     out
 }
 
+/// The same for one pod, by container.
+priv fn read_by_container(body: [u8]) -> Map<str, Reading> {
+    let out: Map<str, Reading> = Map.new()
+    let pod = unwrap_object(body)
+    let place = wire.text(wire.first(wire.first(pod, 1), 3))
+    let at: u64 = 0
+    while wire.next(pod, mut at) is .Some(c) {
+        if c.num != 4 { continue }
+        let r = Reading {}
+        add_usage(mut r, c.bytes, 2)
+        out.insert("$place/${wire.text(wire.first(c.bytes, 1))}", r)
+    }
+    out
+}
+
 /// Takes an event if it is ours. `changed` is set when there are new numbers to show.
 pub fn Meter.on_event(mut m: Meter, e: ekg.net.Event, mut changed: bool) -> bool {
     if !m.fetch.on_event(e) { return false }
     if !m.fetch.ended { return true }
     changed = m.works || m.fetch.is_ok()
     m.works = m.fetch.is_ok()
-    if m.works { m.readings = read_usage(m.fetch.take_body()) } else { m.readings.clear(); m.due += RETRY - EVERY }
+    if m.works { let body = m.fetch.take_body(); m.readings = if m.by_container { read_by_container(body) } else { read_usage(body) } } else { m.readings.clear(); m.due += RETRY - EVERY }
     m.fetch = Fetch {}
     true
 }
