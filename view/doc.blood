@@ -109,7 +109,7 @@ priv fn Doc.dress(mut d: Doc, now: i64) {
     }
     let none: Vec<ekg.kube.Row> = []
     let known = !d.events.is_empty() && d.events[0].state is .Live
-    d.text.set_lines(describe(o, if d.events.is_empty() { none } else { d.events[0].rows }, known, d.related, now, d.decoded))
+    d.text.set_lines(describe(o, if d.events.is_empty() { none } else { d.events[0].rows }, known, d.related, now, d.decoded, d.text.colors))
 }
 
 pub fn Doc.tend(mut d: Doc, mut l: ekg.kube.Link) {
@@ -129,7 +129,7 @@ pub fn Doc.tend(mut d: Doc, mut l: ekg.kube.Link) {
     d.watch[0].keep_up(mut l)
     if d.style is .Yaml { return }
     if d.events.is_empty() {
-        let about = ekg.kube.escape_param("involvedObject.name=${d.subject.name},involvedObject.kind=${d.subject.kind.name}")
+        let about = ekg.kube.escape("involvedObject.name=${d.subject.name},involvedObject.kind=${d.subject.kind.name}")
         // Events about things outside any namespace are kept in one all the same, so look in all.
         d.events.push(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "events", verbs: ["list", "watch"] }, d.subject.namespace_name, "fieldSelector=$about"))
     }

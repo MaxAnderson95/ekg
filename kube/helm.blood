@@ -1,0 +1,68 @@
+/// Reads Helm's releases, which it keeps in secrets as gzipped JSON, base64-encoded twice.
+namespace ekg.kube.helm
+
+pub fn secrets_path(namespace_name: str) -> str { if namespace_name.is_empty() { "/api/v1/secrets" } else { "/api/v1/namespaces/$namespace_name/secrets" } }
+
+pub fn release_columns() -> Vec<ekg.kube.Column> {
+    [
+        ekg.kube.Column { title: "REVISION", right: true }, ekg.kube.Column { title: "STATUS", tone: true }, ekg.kube.Column { title: "CHART" }
+        ekg.kube.Column { title: "APP VERSION" }, ekg.kube.Column { title: "DESCRIPTION", optional: true }
+    ]
+}
+
+/// The same facts; a history is the revisions of one release.
+pub fn history_columns() -> Vec<ekg.kube.Column> { release_columns() }
+
+/// The JSON inside a release secret's `data.release`.
+pub fn unpack(field: str) -> Vec<u8> {
+    let outer: [u8] = field
+    let middle = std.enc.base64_decode_vec(outer, .Standard) ?? []
+    let packed = std.enc.base64_decode_vec(middle, .Standard) ?? []
+    ekg.kube.gunzip(packed) ?? []
+}
+
+priv fn health(status: str) -> ekg.kube.Health {
+    if status == "deployed" { .Good } else if status == "superseded" || status == "uninstalled" { .Done } else if status == "failed" { .Bad } else { .Busy }
+}
+
+/// One row for each release secret in a list. The row's name is the release's; `version` is the
+/// secret's name, which is what reading or rolling back a revision needs.
+pub fn releases(secrets: [u8]) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    let out: Vec<ekg.kube.Row> = []
+    let items = std.json.Cursor.new(secrets).field("items")?
+    while items.next_elem()? is .Some(secret) {
+        let meta = secret.field("metadata")?
+        let .Some(data) = secret.opt_field("data")? else { continue }
+        let body = unpack(data.str_or("release", "")?)
+        if body.is_empty() { continue }
+        let raw: [u8] = body
+        let r = std.json.Cursor.new(raw)
+        let info = r.field("info")?
+        let chart = r.field("chart")?.field("metadata")?
+        let status = info.str_or("status", "")?
+        let when = (std.time.parse_rfc3339(info.str_or("last_deployed", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+        out.push(ekg.kube.Row {
+            namespace_name: meta.str_or("namespace", "")?, name: r.str_or("name", "")?, uid: meta.str_or("uid", "")?, version: meta.str_or("name", "")?
+            created: when, health: health(status)
+            cells: ["${r.i64_or("version", 0)?}", status, "${chart.str_or("name", "")?}-${chart.str_or("version", "")?}", chart.str_or("appVersion", "")?, info.str_or("description", "")?]
+        })
+    }
+    out
+}
+
+/// Only the highest revision of each release: a failed upgrade sits next to the revision that
+/// still runs.
+pub fn latest(rows: Vec<ekg.kube.Row>) -> Vec<ekg.kube.Row> {
+    let out: Vec<ekg.kube.Row> = []
+    for r in rows {
+        let revision = std.num.parse_i64(r.cells[0]) ?? 0
+        let at = for i in 0..out.len() { if out[i].name == r.name && out[i].namespace_name == r.namespace_name { break i } } else { out.len() }
+        if at == out.len() { out.push(r.clone()) } else if (std.num.parse_i64(out[at].cells[0]) ?? 0) < revision { out[at] = r.clone() }
+    }
+    out
+}
+
+test "only the newest revision of a release is current" {
+    let got = latest([ekg.kube.Row { name: "a", cells: ["9"] }, ekg.kube.Row { name: "a", cells: ["10"] }, ekg.kube.Row { name: "b", cells: ["1"] }])
+    assert got.len() == 2 && got[0].cells[0] == "10"
+}

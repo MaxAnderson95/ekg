@@ -18,6 +18,7 @@ priv struct Sheet {
     lines: Vec<Styled> = []
     pairs: Vec<Pair> = []
     now: i64 = 0
+    p: Palette
 }
 
 priv const LONGEST_KEY: u64 = 36
@@ -34,7 +35,7 @@ priv fn Sheet.flush(mut s: Sheet) {
         for part in p.words.split("\n") {
             let line = Styled {}
             if first {
-                line.push_ink("${indent(p.depth)}${p.key}", palette().muted, false)
+                line.push_ink("${indent(p.depth)}${p.key}", s.p.muted, false)
                 line.text.push(" ".repeat(if used < widest { widest - used + 2 } else { 2 }))
             } else { line.text.push(" ".repeat(widest + 2)) }
             first = false
@@ -48,7 +49,7 @@ priv fn Sheet.heading(mut s: Sheet, depth: u64, words: str) {
     s.flush()
     if depth == 0 { s.lines.push(Styled {}) }
     let line = Styled {}
-    line.push_ink("${indent(depth)}$words", if depth == 0 { palette().accent } else { palette().strong }, true)
+    line.push_ink("${indent(depth)}$words", if depth == 0 { s.p.accent } else { s.p.strong }, true)
     s.lines.push(move line)
 }
 
@@ -75,7 +76,7 @@ priv fn Sheet.table(mut s: Sheet, depth: u64, head: Vec<str>, rows: Vec<Vec<str>
         for k in 0..head.len() {
             if used[k] == 0 { continue }
             let cell: view str = if i == 0 { head[k] } else if k < rows[i - 1].len() { rows[i - 1][k] } else { "" }
-            let color = if i == 0 { palette().muted } else { word_color(cell.to_owned()) }
+            let color = if i == 0 { s.p.muted } else { word_color(s.p, cell.to_owned()) }
             if color == .Default { line.push_foreign(cell.to_owned()) } else { line.push_ink(cell.to_owned(), color, false) }
             if k + 1 < head.len() { line.text.push(" ".repeat(used[k] + 2 - std.num.min<u64>(cell.str_width(), used[k]))) }
         }
@@ -84,8 +85,7 @@ priv fn Sheet.table(mut s: Sheet, depth: u64, head: Vec<str>, rows: Vec<Vec<str>
 }
 
 /// The colour of a state's name; default for any other word.
-priv fn word_color(word: str) -> terminal.Color {
-    let p = palette()
+priv fn word_color(p: Palette, word: str) -> terminal.Color {
     match word {
         "Running" | "Ready" | "Bound" | "Active" | "Available" | "Succeeded" | "Complete" => p.good
         "Pending" | "Waiting" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Warning" | "Unknown" | "Released" => p.busy
@@ -146,19 +146,19 @@ priv fn listed(v: std.json.Value, path: str, between: str, without: str) -> str 
     std.text.join(out, "\n")
 }
 
-priv fn seconds_of(time: str) -> i64 {
+priv fn time_of(time: str) -> i64 {
     if time.len() < 20 || !time.ends_with("Z") { return 0 }
     (std.time.parse_rfc3339(time) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
 }
 
 /// `2026-12-24 17:15:37Z, 52m ago`; anything that is no time as it is.
 priv fn Sheet.moment(s: Sheet, time: str) -> str {
-    let at = seconds_of(time)
+    let at = time_of(time)
     if at == 0 { return time.clone() }
     if at > s.now { "${time.replace("T", " ")}, in ${age_text(at - s.now)}" } else { "${time.replace("T", " ")}, ${age_text(s.now - at)} ago" }
 }
 
-priv fn Sheet.ago(s: Sheet, time: str) -> str { let at = seconds_of(time); if at == 0 { "" } else { age_text(s.now - at) } }
+priv fn Sheet.ago(s: Sheet, time: str) -> str { let at = time_of(time); if at == 0 { "" } else { age_text(s.now - at) } }
 
 /// `serviceAccountName` as `Service account name`.
 priv fn spelled(key: str) -> str {
@@ -278,8 +278,7 @@ priv fn Sheet.block(mut s: Sheet, depth: u64, words: str) {
 }
 
 /// Whether a condition is good news.
-priv fn condition_color(kind: str, status: str) -> terminal.Color {
-    let p = palette()
+priv fn condition_color(p: Palette, kind: str, status: str) -> terminal.Color {
     if status == "Unknown" { return p.busy }
     let bad_when_true = kind.ends_with("Pressure") || kind.ends_with("Unavailable") || kind == "Failed" || kind == "FailureTarget" || kind == "ReplicaFailure" || kind == "Stalled" || kind == "DisruptionTarget" || kind == "NonStructuralSchema" || kind == "Terminating"
     if (status == "True") != bad_when_true { return if bad_when_true { .Default } else { p.good } }
@@ -295,10 +294,10 @@ priv fn Sheet.conditions(mut s: Sheet, depth: u64, v: std.json.Value) {
         let kind = say(c, "type")
         let status = say(c, "status")
         let line = Styled { text: "${indent(depth)}$kind${" ".repeat(width + 2 - kind.len())}" }
-        line.push_ink(status, condition_color(kind, status), false)
+        line.push_ink(status, condition_color(s.p, kind, status), false)
         line.text.push(" ".repeat(if status.len() < 9 { 9 - status.len() } else { 1 }))
         let since = s.ago(say(c, "lastTransitionTime"))
-        line.push_ink("$since${" ".repeat(if since.len() < 8 { 8 - since.len() } else { 1 })}", palette().muted, false)
+        line.push_ink("$since${" ".repeat(if since.len() < 8 { 8 - since.len() } else { 1 })}", s.p.muted, false)
         let words: Vec<str> = []
         for part in [say(c, "reason"), say(c, "message")] { if !part.is_empty() { words.push(part.replace("\n", " ")) } }
         line.push_foreign(std.text.join(words, ": "))
@@ -314,12 +313,12 @@ priv fn Sheet.section(mut s: Sheet, name: str, v: std.json.Value, path: str) {
 }
 
 priv fn about(mut s: Sheet, o: std.json.Value) {
-    s.toned(0, "Name", say(o, "metadata.name"), palette().strong)
+    s.toned(0, "Name", say(o, "metadata.name"), s.p.strong)
     s.pair(0, "Namespace", say(o, "metadata.namespace"))
     s.pair(0, "Kind", "${say(o, "kind")} (${say(o, "apiVersion")})")
     s.pair(0, "Created", s.moment(say(o, "metadata.creationTimestamp")))
     let leaving = say(o, "metadata.deletionTimestamp")
-    if !leaving.is_empty() { s.toned(0, "Deleting", "asked ${s.moment(leaving)}", palette().busy) }
+    if !leaving.is_empty() { s.toned(0, "Deleting", "asked ${s.moment(leaving)}", s.p.busy) }
     s.pair(0, "Finalizers", say(o, "metadata.finalizers"))
     if look(o, "metadata.ownerReferences") is .Some(owners) {
         for i in 0..owners.len() { if owners.at_view(i) is .Some(w) { s.pair(0, if say(w, "controller") == "true" { "Controlled by" } else { "Owned by" }, "${say(w, "kind")}/${say(w, "name")}") } }
@@ -351,11 +350,11 @@ priv fn Sheet.container_state(mut s: Sheet, key: str, v: std.json.Value) {
         let .Some(at) = v.get_view(kind) else { continue }
         let reason = say(at, "reason")
         let words = if kind == "running" { "Running since ${s.moment(say(at, "startedAt"))}" } else if kind == "waiting" { if reason.is_empty() { "Waiting" } else { reason.clone() } } else {
-            "${if reason.is_empty() { "Ended" } else { reason.clone() }}, exit code ${count(at, "exitCode")}, ran ${age_text(seconds_of(say(at, "finishedAt")) - seconds_of(say(at, "startedAt")))}, ended ${s.moment(say(at, "finishedAt"))}"
+            "${if reason.is_empty() { "Ended" } else { reason.clone() }}, exit code ${count(at, "exitCode")}, ran ${age_text(time_of(say(at, "finishedAt")) - time_of(say(at, "startedAt")))}, ended ${s.moment(say(at, "finishedAt"))}"
         }
         let more = say(at, "message")
         if !more.is_empty() { words.push("\n$more") }
-        let color: terminal.Color = if kind == "running" { palette().good } else if kind == "terminated" { if count(at, "exitCode") == "0" { .Default } else { palette().bad } } else if reason == "ContainerCreating" || reason == "PodInitializing" || reason.is_empty() { palette().busy } else { palette().bad }
+        let color: terminal.Color = if kind == "running" { s.p.good } else if kind == "terminated" { if count(at, "exitCode") == "0" { .Default } else { s.p.bad } } else if reason == "ContainerCreating" || reason == "PodInitializing" || reason.is_empty() { s.p.busy } else { s.p.bad }
         s.toned(2, key, words, color)
     }
 }
@@ -494,7 +493,7 @@ priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
 priv fn pod(mut s: Sheet, o: std.json.Value) {
     let phase = say(o, "status.phase")
     let reason = say(o, "status.reason")
-    s.toned(0, "Status", if reason.is_empty() { phase.clone() } else { "$phase, $reason" }, word_color(phase))
+    s.toned(0, "Status", if reason.is_empty() { phase.clone() } else { "$phase, $reason" }, word_color(s.p, phase))
     s.pair(0, "Message", say(o, "status.message"))
     s.pair(0, "Node", say(o, "spec.nodeName"))
     let ips: Vec<str> = []
@@ -537,7 +536,7 @@ priv fn workload(mut s: Sheet, o: std.json.Value) {
         let ready = count(o, "status.readyReplicas")
         let wanted = count(o, "spec.replicas")
         let updated = if kind == "ReplicaSet" { "" } else { ", ${count(o, "status.updatedReplicas")} up to date" }
-        s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, $ready ready, ${count(o, "status.availableReplicas")} available", if ready == wanted { .Default } else { palette().busy })
+        s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, $ready ready, ${count(o, "status.availableReplicas")} available", if ready == wanted { .Default } else { s.p.busy })
     }
     for part in ["strategy", "updateStrategy"] {
         let how = say(o, "spec.$part.rollingUpdate")
@@ -576,7 +575,7 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     let roles: Vec<str> = []
     if look(o, "metadata.labels") is .Some(labels) { for key in keys(labels) { if key.starts_with("node-role.kubernetes.io/") { roles.push(key[24..key.len()].clone()) } } }
     s.pair(0, "Roles", std.text.join(roles, ", "))
-    if say(o, "spec.unschedulable") == "true" { s.toned(0, "Scheduling", "off: cordoned", palette().busy) }
+    if say(o, "spec.unschedulable") == "true" { s.toned(0, "Scheduling", "off: cordoned", s.p.busy) }
     let taints: Vec<str> = []
     if look(o, "spec.taints") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(t) { taints.push("${say(t, "key")}${if say(t, "value").is_empty() { "" } else { "=${say(t, "value")}" }}:${say(t, "effect")}") } } }
     s.pair(0, "Taints", std.text.join(taints, "\n"))
@@ -589,11 +588,11 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     if look(o, "status.capacity") is .Some(all) {
         for key in keys(all) {
             let row: Vec<str> = [key.clone(), member(all, key), if look(o, "status.allocatable") is .Some(a) { member(a, key) } else { "" }]
-            let most = ekg.kube.quantity.parse(row[2])
+            let most = ekg.kube.milli.parse(row[2])
             for sum in r.sums {
                 if sum.0 != key { continue }
                 for n in [sum.1, sum.2] {
-                    let words = if key == "cpu" { ekg.kube.quantity.cpu_text(n) } else if key == "pods" { "${n / 1000}" } else { ekg.kube.quantity.memory_text(n) }
+                    let words = if key == "cpu" { ekg.kube.milli.cpu_text(n) } else if key == "pods" { "${n / 1000}" } else { ekg.kube.milli.memory_text(n) }
                     row.push(if most > 0 { "$words (${n / (most / 100 + 1)}%)" } else { words })
                 }
             }
@@ -606,7 +605,7 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
 
 priv fn claim(mut s: Sheet, o: std.json.Value) {
     let phase = say(o, "status.phase")
-    s.toned(0, "Status", phase, word_color(phase))
+    s.toned(0, "Status", phase, word_color(s.p, phase))
     s.pair(0, "Volume", say(o, "spec.volumeName"))
     s.pair(0, "Storage class", say(o, "spec.storageClassName"))
     s.pair(0, "Asked for", say(o, "spec.resources.requests.storage"))
@@ -699,14 +698,14 @@ priv fn happened(raw: [u8]) -> Happened {
     let from = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 5), 1))
     if from.is_empty() { from = ekg.kube.wire.text(ekg.kube.wire.first(raw, 14)) }
     // Some controllers add their pod's name and an ID.
-    from = from[0..from.find("_") ?? from.len()].clone()
+    let short = from[0..from.find("_") ?? from.len()].clone()
     let kind = ekg.kube.wire.text(ekg.kube.wire.first(raw, 9))
     let part = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 2), 7))
     // `spec.containers{web}` says which container it was about.
     let open = part.find("{") ?? part.len()
     let words = ekg.kube.wire.text(ekg.kube.wire.first(raw, 4)).replace("\n", " ")
     if open + 1 < part.len() { words = "${part[open + 1..part.len() - 1]}: $words" }
-    Happened { at, bad: kind != "Normal", cells: ["", if times > 1 { "$times" } else { "" }, kind, ekg.kube.wire.text(ekg.kube.wire.first(raw, 3)), from, words] }
+    Happened { at, bad: kind != "Normal", cells: ["", if times > 1 { "$times" } else { "" }, kind, ekg.kube.wire.text(ekg.kube.wire.first(raw, 3)), short, words] }
 }
 
 priv fn Sheet.events(mut s: Sheet, events: Vec<ekg.kube.Row>, known: bool) {
@@ -730,7 +729,7 @@ pub fn related_list(o: std.json.Value) -> Option<ekg.kube.Feed> {
     let name = say(o, "metadata.name")
     let verbs: Vec<str> = ["list", "watch"]
     match say(o, "kind") {
-        "Node" => .Some(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "pods", verbs }, "", "fieldSelector=${ekg.kube.escape_param("spec.nodeName=$name")}"))
+        "Node" => .Some(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "pods", verbs }, "", "${ekg.kube.by_field("spec.nodeName", name)}"))
         "PersistentVolumeClaim" => .Some(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "pods", verbs }, place, ""))
         "Service" => .Some(ekg.kube.Feed.new(ekg.kube.Kind { group: "discovery.k8s.io", version: "v1", plural: "endpointslices", verbs }, place, ekg.kube.by_labels("kubernetes.io/service-name=$name")))
         "Deployment" => {
@@ -764,7 +763,7 @@ pub fn read_related(o: std.json.Value, rows: Vec<ekg.kube.Row>) -> Related {
                 r.sums[k].1 += request
                 r.sums[k].2 += limit
                 if k == 2 { continue }
-                for n in [request, limit] { cells.push(if n == 0 { "-" } else if k == 0 { ekg.kube.quantity.cpu_text(n) } else { ekg.kube.quantity.memory_text(n) }) }
+                for n in [request, limit] { cells.push(if n == 0 { "-" } else if k == 0 { ekg.kube.milli.cpu_text(n) } else { ekg.kube.milli.memory_text(n) }) }
             }
             r.rows.push(move cells)
         }
@@ -786,8 +785,8 @@ pub fn read_related(o: std.json.Value, rows: Vec<ekg.kube.Row>) -> Related {
 }
 
 /// The whole page about an object. `known` says that `events` is complete.
-pub fn describe(o: std.json.Value, events: Vec<ekg.kube.Row>, known: bool, related: Related, now: i64, decoded: bool) -> Vec<Styled> {
-    let s = Sheet { now }
+pub fn describe(o: std.json.Value, events: Vec<ekg.kube.Row>, known: bool, related: Related, now: i64, decoded: bool, colors: ekg.settings.Colors) -> Vec<Styled> {
+    let s = Sheet { now, p: palette(colors) }
     about(mut s, o)
     match say(o, "kind") {
         "Pod" => pod(mut s, o)
@@ -817,7 +816,7 @@ test "field names read as words" {
 
 priv fn told(json: str, decoded: bool) -> str fails { std.json.Bad } {
     let t = Text {}
-    t.set_lines(describe(std.json.Value.parse(json)?, [], true, Related {}, 1000, decoded))
+    t.set_lines(describe(std.json.Value.parse(json)?, [], true, Related {}, 1000, decoded, ekg.settings.Colors {}))
     t.whole()
 }
 

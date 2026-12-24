@@ -1,0 +1,26 @@
+/// CPU and memory in thousandths, for the pages that add amounts up and print them short.
+namespace ekg.kube.milli
+
+/// In thousandths, so that `250m` is whole. 0 for what is no amount.
+pub fn parse(s: str) -> i64 {
+    let out = (ekg.kube.quantity(s) ?? 0.0) * 1000.0
+    // Beyond this an amount means "no limit", and would not fit.
+    if out > 9.0e18 || out < 0.0 { 0 } else { (out - 0.000001).ceil().to_i64() }
+}
+
+pub fn cpu_text(thousandths: i64) -> str { if thousandths % 1000 == 0 { "${thousandths / 1000}" } else { "${thousandths}m" } }
+
+/// In the largest unit that keeps it above 10.
+pub fn memory_text(thousandths: i64) -> str {
+    let n = thousandths / 1000
+    let units: [str; 5] = ["", "Ki", "Mi", "Gi", "Ti"]
+    let i: u64 = 0
+    while i < 4 && n >= 10 * 1024 { n = n / 1024; i += 1 }
+    "$n${units[i]}"
+}
+
+test "amounts in every notation" {
+    assert parse("250m") == 250 && parse("1.5") == 1500 && parse("2") == 2000 && parse("") == 0
+    assert parse("1Ki") == 1_024_000 && parse("1M") == 1_000_000_000 && parse("12e3") == 12_000_000
+    assert cpu_text(300) == "300m" && cpu_text(2000) == "2" && memory_text(parse("314Mi")) == "314Mi" && memory_text(parse("31812360Ki")) == "30Gi"
+}

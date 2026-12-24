@@ -41,7 +41,7 @@ priv fn time_text(at: i64) -> str {
 }
 
 priv fn Logs.dress(v: Logs, k: Kept) -> Styled {
-    let p = palette()
+    let p = palette(v.text.colors)
     let s = Styled {}
     if k.rule { s.push_ink(k.line.body, p.accent, false); return s }
     if v.times {
@@ -206,6 +206,6 @@ pub fn Logs.paint(mut v: Logs, mut g: terminal.Grid, move f: Frame) {
     v.text.tally = "${v.text.len()} of ${v.kept.len()}"
     v.text.paint(mut g, f)
     if v.text.len() == 0 && g.rows >= 5 && f.problem.is_empty() {
-        let _ = terminal.put_str_clipped(mut g, 1, 2, g.cols - 1, if v.kept.is_empty() { "Waiting for lines." } else { "No line matches. Esc clears the filter." }, terminal.style_fg(palette().muted))
+        let _ = terminal.put_str_clipped(mut g, 1, 2, g.cols - 1, if v.kept.is_empty() { "Waiting for lines." } else { "No line matches. Esc clears the filter." }, terminal.style_fg(palette(f.colors).muted))
     }
 }

@@ -44,7 +44,7 @@ pub fn Pod.total(p: Pod, resource: str, limits: bool) -> i64 {
     for c in p.containers {
         for a in if limits { c.limits } else { c.requests } {
             if a.0 != resource { continue }
-            let n = quantity.parse(a.1)
+            let n = milli.parse(a.1)
             if c.role is .Init { alone = std.num.max<i64>(alone, together + n) } else { together += n }
         }
     }
@@ -54,7 +54,7 @@ pub fn Pod.total(p: Pod, resource: str, limits: bool) -> i64 {
 pub fn containers_kind() -> Kind { Kind { plural: "containers", singular: "container", name: "Container", verbs: ["list", "watch"] } }
 
 /// The value under `key` in a `map<string, string>` field.
-priv fn map_text(src: [u8], num: u32, key: str) -> str {
+priv fn map_value(src: [u8], num: u32, key: str) -> str {
     let at: u64 = 0
     while wire.next(src, mut at) is .Some(f) {
         if f.num == num && wire.text(wire.first(f.bytes, 1)) == key { return wire.text(wire.first(f.bytes, 2)) }
@@ -125,7 +125,7 @@ priv fn read_status(mut c: Container, src: [u8]) {
 /// Reads a pod message.
 pub fn read_pod(src: [u8]) -> Pod {
     let meta = wire.first(src, 1)
-    let p = Pod { meta: read_meta(meta), favourite: map_text(meta, 12, "kubectl.kubernetes.io/default-container") }
+    let p = Pod { meta: read_meta(meta), favourite: map_value(meta, 12, "kubectl.kubernetes.io/default-container") }
     let spec = wire.first(src, 2)
     // The order they run in, whichever order the message has.
     for part in [(20u32, Role.Init), (2u32, Role.Main), (34u32, Role.Debug)] {
@@ -160,7 +160,7 @@ pub fn container_columns() -> Vec<Column> {
     ]
 }
 
-priv fn amount(from: Vec<(str, str)>, name: str) -> str {
+priv fn amount_named(from: Vec<(str, str)>, name: str) -> str {
     for a in from { if a.0 == name { return a.1.clone() } }
     "-"
 }
@@ -179,7 +179,7 @@ pub fn container_rows(p: Pod) -> Vec<Row> {
             namespace_name: p.meta.namespace_name.clone(), name: c.name.clone(), uid: c.name.clone(), version: p.meta.version.clone(), created: c.started, health
             cells: [
                 "${i + 1}", kind, c.image.clone(), if c.ready { "yes" } else { "no" }, c.state.clone(), "${c.restarts}", c.probes.clone()
-                "${amount(c.requests, "cpu")}:${amount(c.limits, "cpu")}", "${amount(c.requests, "memory")}:${amount(c.limits, "memory")}", c.ports.clone()
+                "${amount_named(c.requests, "cpu")}:${amount_named(c.limits, "cpu")}", "${amount_named(c.requests, "memory")}:${amount_named(c.limits, "memory")}", c.ports.clone()
             ]
         })
     }

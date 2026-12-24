@@ -1,25 +1,32 @@
-/// Which pods a workload or a service means, read from its own selector.
+/// Selectors as the end of a list's address, so the server does the narrowing.
 namespace ekg.kube
 
-/// Escapes what a query parameter can't hold.
-pub fn escape_param(s: str) -> str {
-    let out = ""
+/// Escapes everything a query value may not hold.
+pub fn escape(s: str) -> str {
     let raw: [u8] = s
-    let digits: [u8] = b"0123456789ABCDEF"
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
     for b in raw {
-        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' || b == '/' || b == ':' {
-            std.text.push_scalar(mut out, b.to_u32())
-        } else {
-            out.push("%")
-            std.text.push_scalar(mut out, digits[(b >> 4).to_u64()].to_u32())
-            std.text.push_scalar(mut out, digits[(b & 15).to_u64()].to_u32())
-        }
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' { out.push(b) }
+        else { out.push('%'); out.push(hex[(b >> 4).to_u64()]); out.push(hex[(b & 15).to_u64()]) }
     }
-    out
+    wire.text(out)
+}
+
+pub fn by_labels(labels: str) -> str { "labelSelector=${escape(labels)}" }
+
+pub fn by_field(field: str, value: str) -> str { "fieldSelector=${escape("$field=$value")}" }
+
+/// `selector` with more labels asked for.
+pub fn narrowed(selector: str, labels: str) -> str {
+    if labels.is_empty() { selector.clone() }
+    else if selector.is_empty() { by_labels(labels) }
+    else if selector.starts_with("labelSelector=") { "$selector%2C${escape(labels)}" }
+    else { "$selector&${by_labels(labels)}" }
 }
 
 /// `fieldSelector=metadata.name%3Dweb`: the one object with that name.
-pub fn only_named(name: str) -> str { "fieldSelector=${escape_param("metadata.name=$name")}" }
+pub fn only_named(name: str) -> str { by_field("metadata.name", name) }
 
 /// Whether objects of this kind say which pods are theirs.
 pub fn picks_pods(k: Kind) -> bool {
@@ -57,8 +64,11 @@ pub fn read_selector(object: std.json.Cursor) -> str fails { std.json.Bad } {
     std.text.join(out, ",")
 }
 
-/// `labelSelector=...`, ready for a request.
-pub fn by_labels(selector: str) -> str { "labelSelector=${escape_param(selector)}" }
+test "selectors survive the trip in an address" {
+    assert by_labels("app in (a, b),!x") == "labelSelector=app%20in%20%28a%2C%20b%29%2C%21x"
+    assert narrowed("", "a=b") == "labelSelector=a%3Db" && narrowed("labelSelector=x", "a=b") == "labelSelector=x%2Ca%3Db"
+    assert narrowed(by_field("spec.nodeName", "n1"), "a=b") == "fieldSelector=spec.nodeName%3Dn1&labelSelector=a%3Db"
+}
 
 test "reads both ways of writing a selector" {
     let raw: [u8] = b"{\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"web\"},\"matchExpressions\":[{\"key\":\"tier\",\"operator\":\"In\",\"values\":[\"a\",\"b\"]},{\"key\":\"old\",\"operator\":\"DoesNotExist\"}]}}}"
@@ -67,5 +77,4 @@ test "reads both ways of writing a selector" {
     assert read_selector(std.json.Cursor.new(raw))? == "app=web,tier in (a,b),!old"
     assert read_selector(std.json.Cursor.new(service))? == "app=web,x/y=1"
     assert read_selector(std.json.Cursor.new(bare))? == ""
-    assert by_labels("app=web,!old") == "labelSelector=app%3Dweb%2C%21old"
 }

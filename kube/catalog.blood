@@ -12,6 +12,8 @@ pub struct Kind {
     pub short: Vec<str> = []
     pub namespaced: bool = true
     pub verbs: Vec<str> = []
+    /// Has a number of replicas that can be set through `/scale`.
+    pub scales: bool = false
 }
 
 /// `/apis/apps/v1/namespaces/web/deployments`; an empty namespace means all of them.
@@ -32,9 +34,12 @@ pub struct Catalog {
     priv found_groups: Vec<Kind> = []
 }
 
+/// Whether the server has told us everything, so that an unknown word is really unknown.
+pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
+
 /// Knows pods from the start, so the first screen needs no discovery.
 pub fn Catalog.new() -> Catalog {
-    Catalog { kinds: [Kind { plural: "pods", singular: "pod", name: "Pod", short: ["po"], verbs: ["list", "watch", "get", "delete"] }] }
+    Catalog { kinds: [Kind { plural: "pods", singular: "pod", name: "Pod", short: ["po"], verbs: ["list", "watch", "get", "delete", "patch"] }] }
 }
 
 pub fn Catalog.keep_up(mut c: Catalog, mut l: Link) {
@@ -63,6 +68,7 @@ priv fn read_kinds(body: [u8]) -> Vec<Kind> fails { std.json.Bad } {
                 if r.opt_field("responseKind")? is .Some(kind) { k.name = kind.str_or("kind", "")? }
                 if r.opt_field("shortNames")? is .Some(found) { let names = found; while names.next_elem()? is .Some(n) { k.short.push(n.as_str()?) } }
                 if r.opt_field("verbs")? is .Some(found) { let verbs = found; while verbs.next_elem()? is .Some(v) { k.verbs.push(v.as_str()?) } }
+                if r.opt_field("subresources")? is .Some(found) { let subs = found; while subs.next_elem()? is .Some(sub) { if sub.str_or("subresource", "")? == "scale" { k.scales = true } } }
                 if k.can("list") { out.push(move k) }
             }
         }
@@ -79,7 +85,7 @@ pub fn Catalog.on_event(mut c: Catalog, e: ekg.net.Event) -> bool {
         if c.groups.is_ok() { c.found_groups = read_kinds(c.groups.take_body()) catch { _ => [] } }
         c.groups = Fetch {}
     } else { return true }
-    if c.found_core.is_empty() { return true }
+    if c.found_core.is_empty() && c.found_groups.is_empty() { return true }
     // Core first, so that plain `events` means the core ones.
     c.kinds = c.found_core.clone()
     for k in c.found_groups { c.kinds.push(k.clone()) }
@@ -104,12 +110,28 @@ priv fn nickname(word: str) -> str {
 
 /// The kind a word names: plural, singular, short name or kind, alone or as `plural.group`.
 pub fn Catalog.find(c: Catalog, typed: str) -> Option<Kind> {
+    if typed.contains("/") {
+        // K9s writes kinds as `v1/pods` and `apps/v1/deployments`.
+        for k in c.kinds {
+            let whole = if k.group.is_empty() { "${k.version}/${k.plural}" } else { "${k.group}/${k.version}/${k.plural}" }
+            if whole == typed { return .Some(k.clone()) }
+        }
+        return .None
+    }
     let word = nickname(std.text.ascii_lower_str(typed))
     for k in c.kinds { if k.plural == word || k.singular == word { return .Some(k.clone()) } }
     for k in c.kinds {
         for s in k.short { if s == word { return .Some(k.clone()) } }
         if std.text.ascii_lower_str(k.name) == word || !k.group.is_empty() && "${k.plural}.${k.group}" == word { return .Some(k.clone()) }
     }
+    .None
+}
+
+/// The kind an object says it is, in the version the server prefers.
+pub fn Catalog.of_object(c: Catalog, name: str, api_version: str) -> Option<Kind> {
+    let cut = api_version.find("/") catch { _ => 0 }
+    let group: view str = api_version[0..cut]
+    for k in c.kinds { if k.name == name && k.group == group { return .Some(k.clone()) } }
     .None
 }
 
@@ -124,13 +146,14 @@ pub fn Catalog.complete(c: Catalog, typed: str) -> str {
 }
 
 test "reads discovery and finds kinds by any of their names" {
-    let body: str = "{\"items\":[{\"metadata\":{\"name\":\"apps\"},\"versions\":[{\"version\":\"v1\",\"resources\":[{\"resource\":\"deployments\",\"responseKind\":{\"group\":\"\",\"version\":\"\",\"kind\":\"Deployment\"},\"scope\":\"Namespaced\",\"singularResource\":\"deployment\",\"shortNames\":[\"deploy\"],\"verbs\":[\"get\",\"list\"]},{\"resource\":\"nolist\",\"verbs\":[\"create\"]}]},{\"version\":\"v1beta1\",\"resources\":[{\"resource\":\"deployments\",\"verbs\":[\"list\"]}]}]}]}"
+    let body: str = "{\"items\":[{\"metadata\":{\"name\":\"apps\"},\"versions\":[{\"version\":\"v1\",\"resources\":[{\"resource\":\"deployments\",\"responseKind\":{\"group\":\"\",\"version\":\"\",\"kind\":\"Deployment\"},\"scope\":\"Namespaced\",\"singularResource\":\"deployment\",\"shortNames\":[\"deploy\"],\"verbs\":[\"get\",\"list\"],\"subresources\":[{\"subresource\":\"scale\"}]},{\"resource\":\"nolist\",\"verbs\":[\"create\"]}]},{\"version\":\"v1beta1\",\"resources\":[{\"resource\":\"deployments\",\"verbs\":[\"list\"]}]}]}]}"
     let raw: [u8] = body
     let c = Catalog { kinds: read_kinds(raw) catch { _ => [] } }
     assert c.kinds.len() == 1
     for word in ["deployments", "Deployment", "deploy", "dp", "deployments.apps"] {
         let found = c.find(word)
-        assert found is .Some(k) && k.version == "v1" && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
+        assert found is .Some(k) && k.version == "v1" && k.scales && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
     }
+    assert c.of_object("Deployment", "apps/v1beta1") is .Some(_) && c.of_object("Deployment", "v1") is .None
     assert c.find("nolist") is .None && c.complete("dep") == "deployments"
 }

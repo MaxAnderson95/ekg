@@ -1,0 +1,100 @@
+/// Tables that are worked out from several answers and not listed by the server: who may do what,
+/// and what Helm has installed. Asked once, and again after a reconnect or `refresh`.
+namespace ekg.kube
+
+pub enum Question {
+    /// The rules of one role; no namespace means a cluster role.
+    Rules { namespace_name: str, name: str }
+    /// Everything a `User`, `Group` or `ServiceAccount` may do, through any binding.
+    Can { kind: str, namespace_name: str, name: str }
+    /// Every `User` or `Group` some binding mentions.
+    Subjects { kind: str }
+    /// The current revision of every release; an empty namespace means all.
+    Releases { namespace_name: str }
+    History { namespace_name: str, name: str }
+}
+
+pub struct Report {
+    pub question: Question
+    pub columns: Vec<Column> = []
+    pub rows: Vec<Row> = []
+    pub state: FeedState = .Loading
+    pub revision: u64 = 0
+    pub problem: str = ""
+    priv generation: u64 = 0
+    priv fetches: Vec<Fetch> = []
+}
+
+pub fn Report.new(question: Question) -> Report {
+    let columns: Vec<Column> = match question {
+        .Rules { .. } => rbac.rule_columns(false)
+        .Can { .. } => rbac.rule_columns(true)
+        .Subjects { .. } => bindings_column()
+        .Releases { .. } => helm.release_columns()
+        .History { .. } => helm.history_columns()
+    }
+    Report { question: question.clone(), columns }
+}
+
+priv fn bindings_column() -> Vec<Column> { [Column { title: "BINDINGS", right: true }] }
+
+priv const RBAC: str = "/apis/rbac.authorization.k8s.io/v1"
+
+priv fn paths(q: Question) -> Vec<str> {
+    match q {
+        .Rules { namespace_name, name } => [if namespace_name.is_empty() { "$RBAC/clusterroles/$name" } else { "$RBAC/namespaces/$namespace_name/roles/$name" }]
+        .Can { .. } => ["$RBAC/clusterrolebindings", "$RBAC/rolebindings", "$RBAC/clusterroles", "$RBAC/roles"]
+        .Subjects { .. } => ["$RBAC/clusterrolebindings", "$RBAC/rolebindings"]
+        // Old revisions stay on the server: each can be a megabyte.
+        .Releases { namespace_name } => ["${helm.secrets_path(namespace_name)}?labelSelector=owner%3Dhelm%2Cstatus%21%3Dsuperseded"]
+        .History { namespace_name, name } => ["${helm.secrets_path(namespace_name)}?labelSelector=owner%3Dhelm%2Cname%3D$name"]
+    }
+}
+
+pub fn Report.keep_up(mut r: Report, mut l: Link) {
+    if r.generation == l.generation { return }
+    r.generation = l.generation
+    r.fetches.clear()
+    for path in paths(r.question) { r.fetches.push(Fetch.start(mut l, ekg.net.Request { path: path.clone(), gzip: true })) }
+}
+
+/// Asks again at the next `keep_up`; the rows stay until the answers are in.
+pub fn Report.refresh(mut r: Report) { r.generation = 0 }
+
+pub fn Report.on_event(mut r: Report, e: ekg.net.Event) -> bool {
+    let mine = false
+    for i in 0..r.fetches.len() { if r.fetches[i].on_event(e) { mine = true; break } }
+    if !mine { return false }
+    for i in 0..r.fetches.len() { if !r.fetches[i].ended { return true } }
+    let bodies: Vec<Vec<u8>> = []
+    let refused: u16 = 0
+    for i in 0..r.fetches.len() {
+        if !r.fetches[i].is_ok() { refused = r.fetches[i].status }
+        bodies.push(r.fetches[i].take_body())
+    }
+    r.fetches.clear()
+    r.revision += 1
+    if refused != 0 {
+        r.state = .Stale
+        r.problem = if refused == 403 { "not allowed to read what this needs" } else if refused == 404 { "it no longer exists" } else { "the server answered $refused" }
+        return true
+    }
+    r.problem = ""
+    r.state = .Live
+    let made: Result<Vec<Row>, std.json.Bad> = try answer(r.question, bodies)
+    match move made {
+        .Ok(rows) => r.rows = move rows
+        .Err(_) => { r.state = .Stale; r.problem = "the server's answer made no sense" }
+    }
+    true
+}
+
+priv fn answer(q: Question, bodies: Vec<Vec<u8>>) -> Vec<Row> fails { std.json.Bad } {
+    match q {
+        .Rules { .. } => rbac.rules_of(bodies[0], "", "")?
+        .Can { kind, namespace_name, name } => rbac.can(kind, namespace_name, name, bodies[0], bodies[1], bodies[2], bodies[3])?
+        .Subjects { kind } => rbac.subjects(kind, bodies[0], bodies[1])?
+        .Releases { .. } => helm.latest(helm.releases(bodies[0])?)
+        .History { .. } => helm.releases(bodies[0])?
+    }
+}

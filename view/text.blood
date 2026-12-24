@@ -19,6 +19,7 @@ pub struct Styled {
 pub struct Hint { pub text: str, pub on: bool = false }
 
 pub struct Text {
+    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
     pub title: str = ""
     pub dress: Dress = .Plain
     /// More may come: reaching the end stays there while text arrives, scrolling up lets go.
@@ -394,8 +395,7 @@ priv fn put_row(mut g: terminal.Grid, at: Slot, s: Styled, from: u64, to: u64, k
 }
 
 /// The line being typed, on the bottom row.
-priv fn paint_typed(mut g: terminal.Grid, typed: str, typing: bool, tally: str) {
-    let p = palette()
+priv fn paint_typed(mut g: terminal.Grid, typed: str, typing: bool, tally: str, p: Palette) {
     let foot = g.rows - 1
     terminal.clear_rect(mut g, terminal.rect(0, foot, g.cols, 1), terminal.style_fg(p.text))
     let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
@@ -404,8 +404,7 @@ priv fn paint_typed(mut g: terminal.Grid, typed: str, typing: bool, tally: str) 
     if next + tally.str_width() + 2 < g.cols { let _ = terminal.put_str(mut g, next + 2, foot, tally, terminal.style_fg(p.muted)) }
 }
 
-priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>) {
-    let p = palette()
+priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>, p: Palette) {
     let x: u64 = 1
     for h in hints {
         if x + h.text.str_width() >= g.cols { break }
@@ -414,7 +413,7 @@ priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>) {
 }
 
 pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
-    let p = palette()
+    let p = palette(f.colors)
     let none: terminal.Color = .Default
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)
@@ -448,8 +447,8 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
         paint_header(mut g, p, t.title, if t.lines.is_empty() { "" } else { "${t.top + 1}/${t.lines.len()}" }, f)
     }
     if t.typing || t.is_searching() && !t.full {
-        paint_typed(mut g, t.needle.text, t.typing, if !t.tally.is_empty() { t.tally.clone() } else if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" })
-    } else if !t.full { paint_hints(mut g, t.hints) }
+        paint_typed(mut g, t.needle.text, t.typing, if !t.tally.is_empty() { t.tally.clone() } else if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" }, p)
+    } else if !t.full { paint_hints(mut g, t.hints, p) }
 }
 
 priv fn press(mut t: Text, code: u32) { let _ = t.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }

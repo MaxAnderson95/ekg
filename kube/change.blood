@@ -1,0 +1,142 @@
+/// The requests that change a cluster, one function for each. Nothing here sends anything.
+namespace ekg.kube
+
+priv const MERGE: str = "application/merge-patch+json"
+/// Merges lists such as containers by name instead of replacing them.
+priv const STRATEGIC: str = "application/strategic-merge-patch+json"
+priv const JSON_PATCH: str = "application/json-patch+json"
+
+/// One object that something is about to happen to.
+pub struct Target {
+    pub kind: Kind
+    pub namespace_name: str
+    pub name: str
+    pub uid: str
+}
+
+pub fn Target.path(t: Target) -> str { "${t.kind.path(t.namespace_name)}/${t.name}" }
+/// `web/api-0`, or the bare name of something outside namespaces.
+pub fn Target.label(t: Target) -> str { if t.namespace_name.is_empty() { t.name.clone() } else { "${t.namespace_name}/${t.name}" } }
+
+/// The object as kubectl's arguments name it, unmistakable even when two groups share a plural.
+pub fn Target.for_kubectl(t: Target) -> str { if t.kind.group.is_empty() { "${t.kind.plural}/${t.name}" } else { "${t.kind.plural}.${t.kind.version}.${t.kind.group}/${t.name}" } }
+
+pub fn Kind.word(k: Kind) -> str { if k.singular.is_empty() { k.plural.clone() } else { k.singular.clone() } }
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn patch(path: str, content_type: str, body: str) -> ekg.net.Request {
+    ekg.net.Request { method: "PATCH", path: path.clone(), content_type: content_type.clone(), body: body.clone() }
+}
+
+pub fn read_object_of(t: Target) -> ekg.net.Request { ekg.net.Request { path: t.path(), gzip: true } }
+
+/// Deletes exactly the object that was on screen: one that has since been replaced under the same
+/// name is left alone. `propagation` says what becomes of the objects it owns: `Background`,
+/// `Foreground` or `Orphan`, or empty to leave it to the server. `grace` is how many seconds a pod gets to shut down.
+pub fn delete_request(t: Target, propagation: str, grace: Option<u64>) -> ekg.net.Request {
+    let body = "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\""
+    if !propagation.is_empty() { body.push(",\"propagationPolicy\":\"$propagation\"") }
+    if grace is .Some(n) { body.push(",\"gracePeriodSeconds\":$n") }
+    if !t.uid.is_empty() { body.push(",\"preconditions\":{\"uid\":${quoted(t.uid)}}") }
+    body.push("}")
+    ekg.net.Request { method: "DELETE", path: t.path(), content_type: "application/json", body }
+}
+
+pub fn read_scale(t: Target) -> ekg.net.Request { ekg.net.Request { path: "${t.path()}/scale" } }
+pub fn scale_request(t: Target, replicas: u64) -> ekg.net.Request { patch("${t.path()}/scale", MERGE, "{\"spec\":{\"replicas\":$replicas}}") }
+
+/// Changes a stamp in the pod template, which rolls every pod, exactly as `kubectl rollout
+/// restart` does.
+pub fn restart_request(t: Target, stamp: str) -> ekg.net.Request {
+    patch("${t.path()}?fieldManager=kubectl-rollout", STRATEGIC, "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":${quoted(stamp)}}}}}}")
+}
+
+pub struct NewImage { pub container: str, pub init: bool, pub image: str }
+
+pub fn image_request(t: Target, images: Vec<NewImage>) -> ekg.net.Request {
+    let main: Vec<str> = []
+    let init: Vec<str> = []
+    for i in images {
+        let one = "{\"name\":${quoted(i.container)},\"image\":${quoted(i.image)}}"
+        if i.init { init.push(one) } else { main.push(one) }
+    }
+    let parts: Vec<str> = []
+    if !main.is_empty() { parts.push("\"containers\":[${std.text.join(main, ",")}]") }
+    if !init.is_empty() { parts.push("\"initContainers\":[${std.text.join(init, ",")}]") }
+    let spec = "{\"spec\":{${std.text.join(parts, ",")}}}"
+    patch(t.path(), STRATEGIC, if t.kind.plural == "pods" { spec } else { "{\"spec\":{\"template\":$spec}}" })
+}
+
+pub fn cordon_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{\"spec\":{\"unschedulable\":${if on { "true" } else { "null" }}}}") }
+pub fn suspend_request(t: Target, on: bool) -> ekg.net.Request { patch(t.path(), MERGE, "{\"spec\":{\"suspend\":$on}}") }
+
+/// Puts a revision's pod template back on the deployment that owns it. The first step makes the
+/// whole patch fail when the deployment is not the one we read.
+pub fn rollback_request(r: Revision) -> ekg.net.Request {
+    let kind = Kind { group: "apps", plural: "deployments" }
+    patch("${kind.path(r.namespace_name)}/${r.owner}", JSON_PATCH, "[{\"op\":\"test\",\"path\":\"/metadata/uid\",\"value\":${quoted(r.owner_uid)}},{\"op\":\"replace\",\"path\":\"/spec/template\",\"value\":${r.template}},{\"op\":\"remove\",\"path\":\"/spec/template/metadata/labels/pod-template-hash\"}]")
+}
+
+/// A Job made from a CronJob's own template, as if its time had come.
+pub fn trigger_request(t: Target, cronjob: [u8]) -> ekg.net.Request fails { std.json.Bad } {
+    let template = std.json.Cursor.new(cronjob).field("spec")?.field("jobTemplate")?
+    let labels = "{}"
+    let notes = ""
+    if template.opt_field("metadata")? is .Some(meta) {
+        if meta.opt_field("labels")? is .Some(l) { labels = std.text.from_utf8_lossy(l.raw()?) }
+        if meta.opt_field("annotations")? is .Some(found) {
+            let each = found
+            while each.next_field()? is .Some(f) { notes.push(",${quoted(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)}") }
+        }
+    }
+    let spec = std.text.from_utf8_lossy(template.field("spec")?.raw()?)
+    // The server appends five characters, and a pod's name appends six more to that, within 63.
+    let stem: view str = if t.name.len() > 42 { t.name[0..42] } else { t.name }
+    let owner = "{\"apiVersion\":\"batch/v1\",\"kind\":\"CronJob\",\"name\":${quoted(t.name)},\"uid\":${quoted(t.uid)},\"controller\":true}"
+    let body = "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"generateName\":${quoted("$stem-manual-")},\"labels\":$labels,\"annotations\":{\"cronjob.kubernetes.io/instantiate\":\"manual\"$notes},\"ownerReferences\":[$owner]},\"spec\":$spec}"
+    let jobs = Kind { group: "batch", plural: "jobs" }
+    ekg.net.Request { method: "POST", path: jobs.path(t.namespace_name), content_type: "application/json", body }
+}
+
+/// Asks for a pod to leave, which the server refuses while a disruption budget forbids it.
+pub fn evict_request(pod: Target, grace: Option<u64>) -> ekg.net.Request {
+    let wait = if grace is .Some(n) { "\"gracePeriodSeconds\":$n," } else { "" }
+    let body = "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":${quoted(pod.name)},\"namespace\":${quoted(pod.namespace_name)}},\"deleteOptions\":{$wait\"preconditions\":{\"uid\":${quoted(pod.uid)}}}}"
+    ekg.net.Request { method: "POST", path: "${pod.path()}/eviction", content_type: "application/json", body }
+}
+
+/// A pod on `node` that sees the whole machine: its processes, its network, and its disk under
+/// `/host`. It ends by itself after a day in case nobody is left to delete it.
+pub fn node_shell_request(node: str, namespace_name: str, image: str) -> ekg.net.Request {
+    let stem: view str = if node.len() > 40 { node[0..40] } else { node }
+    let clean = ""
+    for c in stem.chars() { std.text.push_scalar(mut clean, if c == '.' { '-' } else { c }) }
+    let body = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"generateName\":${quoted("ekg-shell-$clean-")},\"labels\":{\"app.kubernetes.io/managed-by\":\"ekg\"}},\"spec\":{\"nodeName\":${quoted(node)},\"restartPolicy\":\"Never\",\"activeDeadlineSeconds\":86400,\"terminationGracePeriodSeconds\":0,\"hostPID\":true,\"hostNetwork\":true,\"hostIPC\":true,\"tolerations\":[{\"operator\":\"Exists\"}],\"containers\":[{\"name\":\"shell\",\"image\":${quoted(image)},\"stdin\":true,\"tty\":true,\"command\":[\"sh\"],\"securityContext\":{\"privileged\":true},\"volumeMounts\":[{\"name\":\"host\",\"mountPath\":\"/host\"}]}],\"volumes\":[{\"name\":\"host\",\"hostPath\":{\"path\":\"/\"}}]}}"
+    ekg.net.Request { method: "POST", path: "/api/v1/namespaces/$namespace_name/pods", content_type: "application/json", body }
+}
+
+priv fn sample_target(plural: str) -> Target { Target { kind: Kind { group: "apps", plural: plural.clone() }, namespace_name: "web", name: "api", uid: "u1" } }
+
+test "a delete names the object it means and says only what was chosen" {
+    let t = sample_target("deployments")
+    assert delete_request(t, "", .None).body == "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"uid\":\"u1\"}}"
+    let r = delete_request(t, "Orphan", .Some(0))
+    assert r.path == "/apis/apps/v1/namespaces/web/deployments/api"
+    assert r.body == "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"propagationPolicy\":\"Orphan\",\"gracePeriodSeconds\":0,\"preconditions\":{\"uid\":\"u1\"}}"
+}
+
+test "new images go to the right list, inside the template unless it is a pod" {
+    let images: Vec<NewImage> = [NewImage { container: "a", init: false, image: "x:1" }, NewImage { container: "b", init: true, image: "y:2" }]
+    let inside = "{\"spec\":{\"containers\":[{\"name\":\"a\",\"image\":\"x:1\"}],\"initContainers\":[{\"name\":\"b\",\"image\":\"y:2\"}]}}"
+    assert image_request(sample_target("pods"), images).body == inside
+    assert image_request(sample_target("deployments"), images).body == "{\"spec\":{\"template\":$inside}}"
+}
+
+test "a triggered job keeps its template's labels, annotations and spec" {
+    let raw: [u8] = b"{\"spec\":{\"jobTemplate\":{\"metadata\":{\"labels\":{\"a\":\"b\"},\"annotations\":{\"n\":\"1\"}},\"spec\":{\"backoffLimit\":2}}}}"
+    let r = trigger_request(sample_target("cronjobs"), raw) catch { _ => ekg.net.Request { path: "" } }
+    assert r.path == "/apis/batch/v1/namespaces/web/jobs"
+    assert r.body.contains("\"labels\":{\"a\":\"b\"},\"annotations\":{\"cronjob.kubernetes.io/instantiate\":\"manual\",\"n\":\"1\"}")
+    assert r.body.contains("\"generateName\":\"api-manual-\"") && r.body.ends_with("\"spec\":{\"backoffLimit\":2}}")
+}

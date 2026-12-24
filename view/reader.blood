@@ -12,6 +12,12 @@ pub struct Reader {
 pub fn Reader.of_doc(move d: Doc) -> Reader { Reader { docs: [move d] } }
 pub fn Reader.of_logs(move v: Logs) -> Reader { Reader { logs: [move v] } }
 
+/// Takes on the skin's colours.
+pub fn Reader.wear(mut r: Reader, c: ekg.settings.Colors) {
+    for d in mut r.docs { d.text.colors = c }
+    for v in mut r.logs { v.text.colors = c }
+}
+
 priv fn Reader.text(r: Reader) -> view Text { if r.logs.is_empty() { r.docs[0].text } else { r.logs[0].text } }
 
 /// Whether a key press belongs to a line being typed, and whether Escape has a search to end.
