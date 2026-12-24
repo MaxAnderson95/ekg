@@ -1,4 +1,4 @@
-namespace hound
+namespace ekg
 
 priv const TICK_MS: i32 = 1000
 
@@ -79,7 +79,7 @@ pub fn main() -> u8 {
         let host = terminal.Host.open()
         if !host.is_tty() {
             let _ = terminal.Host.close(move host)
-            std.sys.Stdio.eprintln("hound: needs a terminal")
+            std.sys.Stdio.eprintln("ekg: needs a terminal")
             return 2
         }
         let problem = try { run(mut host)?; "" } catch {
@@ -87,6 +87,6 @@ pub fn main() -> u8 {
             net.Error { detail } => detail.clone()
         }
         let _ = terminal.Host.close(move host)
-        if problem.is_empty() { 0 } else { std.sys.Stdio.eprintln("hound: $problem"); 1 }
+        if problem.is_empty() { 0 } else { std.sys.Stdio.eprintln("ekg: $problem"); 1 }
     }
 }

@@ -1,6 +1,6 @@
 /// Keeps one kind of object current: a quick first page to look at, the whole list right behind
 /// it, then a watch that never polls.
-namespace hound.kube
+namespace ekg.kube
 
 priv const PROTO: str = "application/vnd.kubernetes.protobuf"
 priv const FIRST_PAGE: u64 = 100
@@ -33,10 +33,10 @@ pub struct Feed {
 
 pub fn Feed.new(path: str) -> Feed { Feed { path: path.clone() } }
 
-pub fn Feed.start(mut f: Feed, mut c: hound.net.Client) fails { hound.net.Error } {
+pub fn Feed.start(mut f: Feed, mut c: ekg.net.Client) fails { ekg.net.Error } {
     f.state = .Loading
-    f.page = Body { stream: c.send(hound.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO })? }
-    f.full = Body { stream: c.send(hound.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true })? }
+    f.page = Body { stream: c.send(ekg.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO })? }
+    f.full = Body { stream: c.send(ekg.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true })? }
     f.watch = Body {}
 }
 
@@ -113,13 +113,13 @@ priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
     } catch { _ => .None }
 }
 
-priv fn open_watch(mut f: Feed, mut c: hound.net.Client) fails { hound.net.Error } {
+priv fn open_watch(mut f: Feed, mut c: ekg.net.Client) fails { ekg.net.Error } {
     let path = "${f.path}?watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}"
-    f.watch = Body { stream: c.send(hound.net.Request { path, accept: "$PROTO;stream=watch" })? }
+    f.watch = Body { stream: c.send(ekg.net.Request { path, accept: "$PROTO;stream=watch" })? }
 }
 
 /// Takes an event if it belongs to this feed.
-pub fn Feed.on_event(mut f: Feed, mut c: hound.net.Client, e: hound.net.Event) -> bool fails { hound.net.Error } {
+pub fn Feed.on_event(mut f: Feed, mut c: ekg.net.Client, e: ekg.net.Event) -> bool fails { ekg.net.Error } {
     match e {
         .Head { stream, status, gzip } => {
             if stream == f.page.stream { f.page.status = status; f.page.gzip = gzip }
@@ -172,7 +172,7 @@ pub fn Feed.on_event(mut f: Feed, mut c: hound.net.Client, e: hound.net.Event) -
 }
 
 /// Stops the feed's requests; the rows stay.
-pub fn Feed.stop(mut f: Feed, mut c: hound.net.Client) {
+pub fn Feed.stop(mut f: Feed, mut c: ekg.net.Client) {
     for id in [f.page.stream, f.full.stream, f.watch.stream] { if id != 0 { c.cancel(id) } }
     f.page = Body {}
     f.full = Body {}

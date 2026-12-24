@@ -1,6 +1,6 @@
 /// Reads protobuf messages in place. Kubernetes objects are skimmed for a few fields, so there
 /// is no schema here, only the wire format; damaged input ends the walk early.
-namespace hound.kube.wire
+namespace ekg.kube.wire
 
 /// One field: `value` for numbers, `bytes` for strings and nested messages.
 @derive(Copy)

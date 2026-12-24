@@ -1,6 +1,6 @@
 /// The table: which rows are shown, in what order, where the cursor is, and how that is painted.
 /// Pure state and drawing, so tests drive it without a terminal.
-namespace hound.view
+namespace ekg.view
 
 pub struct Column {
     pub title: str
@@ -43,7 +43,7 @@ priv fn palette() -> Palette {
 
 pub fn Table.new(title: str, move columns: Vec<Column>) -> Table { Table { title: title.clone(), columns } }
 
-priv fn matches(r: hound.kube.Row, words: Vec<str>) -> bool {
+priv fn matches(r: ekg.kube.Row, words: Vec<str>) -> bool {
     for w in words {
         if r.name.contains(w) || r.namespace_name.contains(w) { continue }
         let hit = for c in r.cells { if std.text.ascii_lower_str(c).contains(w) { break true } } else { false }
@@ -62,14 +62,14 @@ priv fn follow(mut t: Table) {
 }
 
 /// Works out the order again after rows or the filter changed.
-pub fn Table.arrange(mut t: Table, rows: Vec<hound.kube.Row>) {
+pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
     let words: Vec<str> = []
     for w in std.text.ascii_lower_str(t.filter).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
     t.order.clear()
     for i in 0..rows.len() { if words.is_empty() || matches(rows[i], words) { t.order.push(i) } }
     t.order.sort_by { a, b =>
-        let x: view hound.kube.Row = rows[a]
-        let y: view hound.kube.Row = rows[b]
+        let x: view ekg.kube.Row = rows[a]
+        let y: view ekg.kube.Row = rows[b]
         let by = std.text.cmp(x.namespace_name, y.namespace_name)
         if by is .Equal { std.text.cmp(x.name, y.name) } else { by }
     }
@@ -80,22 +80,22 @@ pub fn Table.arrange(mut t: Table, rows: Vec<hound.kube.Row>) {
     if !t.held.is_empty() { hold(mut t, rows) }
 }
 
-priv fn hold(mut t: Table, rows: Vec<hound.kube.Row>) {
+priv fn hold(mut t: Table, rows: Vec<ekg.kube.Row>) {
     if t.cursor < t.order.len() { t.held = rows[t.order[t.cursor]].uid.clone() }
 }
 
-priv fn move_to(mut t: Table, rows: Vec<hound.kube.Row>, to: i64) {
+priv fn move_to(mut t: Table, rows: Vec<ekg.kube.Row>, to: i64) {
     let last = t.order.len().to_i64() - 1
     t.cursor = if to < 0 || last < 0 { 0 } else if to > last { last.to_u64() } else { to.to_u64() }
     follow(mut t)
     if t.cursor == 0 { t.held = "" } else { hold(mut t, rows) }
 }
 
-pub fn Table.selected(t: Table, rows: Vec<hound.kube.Row>) -> Option<u64> {
+pub fn Table.selected(t: Table, rows: Vec<ekg.kube.Row>) -> Option<u64> {
     if t.cursor < t.order.len() && t.order[t.cursor] < rows.len() { .Some(t.order[t.cursor]) } else { .None }
 }
 
-pub fn Table.on_event(mut t: Table, rows: Vec<hound.kube.Row>, e: terminal.Event) -> Act {
+pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) -> Act {
     let at = t.cursor.to_i64()
     let page = t.page.to_i64()
     if e is .Mouse { kind, row, .. } {
@@ -136,7 +136,7 @@ pub fn Table.on_event(mut t: Table, rows: Vec<hound.kube.Row>, e: terminal.Event
     .Repaint
 }
 
-priv fn filter_key(mut t: Table, rows: Vec<hound.kube.Row>, code: u32, ctrl: bool) -> Act {
+priv fn filter_key(mut t: Table, rows: Vec<ekg.kube.Row>, code: u32, ctrl: bool) -> Act {
     if code == terminal.KEY_ENTER { t.typing = false; return .Repaint }
     if code == terminal.KEY_ESCAPE { t.typing = false; t.filter = "" }
     else if ctrl && code == 'u' { t.filter = "" }
@@ -170,21 +170,21 @@ pub fn age_text(seconds: i64) -> str {
 /// Everything a frame needs that the table does not own.
 pub struct Frame {
     pub context: str
-    pub state: hound.kube.FeedState
+    pub state: ekg.kube.FeedState
     pub problem: str
     pub now: i64
 }
 
 priv const GAP: u64 = 2
 
-priv fn cell_text(r: hound.kube.Row, k: u64, columns: u64, now: i64) -> str {
+priv fn cell_text(r: ekg.kube.Row, k: u64, columns: u64, now: i64) -> str {
     if k == 0 { return r.namespace_name.clone() }
     if k == 1 { return r.name.clone() }
     if k == columns - 1 { return if r.created == 0 { "" } else { age_text(now - r.created) } }
     if k - 2 < r.cells.len() { r.cells[k - 2].clone() } else { "" }
 }
 
-pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<hound.kube.Row>, f: Frame) {
+pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
     let p = palette()
     let none: terminal.Color = .Default
     terminal.clear(mut g)
@@ -244,7 +244,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<hound.kube.Row>
 
     for i in 0..cells.len() {
         let y = i + 2
-        let r: view hound.kube.Row = rows[t.order[t.scroll + i]]
+        let r: view ekg.kube.Row = rows[t.order[t.scroll + i]]
         let on = t.scroll + i == t.cursor
         let ground = if on { p.select } else { none }
         if on { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
@@ -280,11 +280,11 @@ test "age reads like kubectl's" {
     assert age_text(86400 * 12) == "12d" && age_text(0 - 3) == "0s"
 }
 
-priv fn sample(name: str) -> hound.kube.Row { hound.kube.Row { namespace_name: "a", name: name.clone(), uid: name.clone(), cells: ["1/1", "Running", "0", "", ""] } }
+priv fn sample(name: str) -> ekg.kube.Row { ekg.kube.Row { namespace_name: "a", name: name.clone(), uid: name.clone(), cells: ["1/1", "Running", "0", "", ""] } }
 
 test "the cursor stays on its object while rows arrive and leave" {
     let t = Table.new("pods", [])
-    let rows: Vec<hound.kube.Row> = [sample("m"), sample("c")]
+    let rows: Vec<ekg.kube.Row> = [sample("m"), sample("c")]
     t.arrange(rows)
     let _ = t.on_event(rows, .Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS })
     assert t.selected(rows) == .Some(0)

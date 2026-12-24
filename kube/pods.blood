@@ -1,5 +1,5 @@
 /// Turns pod messages into table rows, following the rules `kubectl get pods` uses for STATUS.
-namespace hound.kube
+namespace ekg.kube
 
 @derive(Copy, Eq, Show)
 pub enum Health { Good, Busy, Bad, Done }

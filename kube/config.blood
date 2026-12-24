@@ -1,5 +1,5 @@
 /// kubeconfig: which clusters there are, and how to prove who we are to each.
-namespace hound.kube
+namespace ekg.kube
 
 pub struct Error { pub detail: str }
 
@@ -44,7 +44,7 @@ pub struct Config {
 
 /// What `connect` needs, with credentials already fetched.
 pub struct Access {
-    pub target: hound.net.Target
+    pub target: ekg.net.Target
     /// When a plugin's credential stops working, in Unix seconds; 0 when it never says.
     pub expires: i64 = 0
 }
@@ -225,9 +225,9 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
             expires = got.expires
         }
     }
-    let tls = hound.net.tls.Config {
+    let tls = ekg.net.tls.Config {
         ca: read_pem(cluster.ca, cluster.ca_file)?, cert, key
         server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure
     }
-    Access { target: hound.net.Target { host, port, token, tls: move tls }, expires }
+    Access { target: ekg.net.Target { host, port, token, tls: move tls }, expires }
 }
