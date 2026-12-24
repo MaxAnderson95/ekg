@@ -27,6 +27,8 @@ pub struct Request {
     pub path: str
     pub accept: str = "application/json"
     pub content_type: str = ""
+    /// Lets the server compress the answer. A watch must not: it would sit in the compressor.
+    pub gzip: bool = false
     pub body: str = ""
 }
 
@@ -131,6 +133,7 @@ pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
     let accept: [u8] = r.accept
     headers.push(http.H2Field.new(b"accept", accept))
     headers.push(http.H2Field.new(b"user-agent", b"hound"))
+    if r.gzip { headers.push(http.H2Field.new(b"accept-encoding", b"gzip")) }
     if !c.token.is_empty() {
         let bearer: str = "Bearer ${c.token}"
         let value: [u8] = bearer

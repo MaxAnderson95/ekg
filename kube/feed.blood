@@ -1,0 +1,181 @@
+/// Keeps one kind of object current: a quick first page to look at, the whole list right behind
+/// it, then a watch that never polls.
+namespace hound.kube
+
+priv const PROTO: str = "application/vnd.kubernetes.protobuf"
+priv const FIRST_PAGE: u64 = 100
+priv const INFLATE_STEP: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum FeedState { Loading, Live, Stale }
+
+/// A response being put together, compressed or not.
+priv struct Body {
+    stream: u32 = 0
+    status: u16 = 0
+    gzip: bool = false
+    raw: Vec<u8> = []
+}
+
+pub struct Feed {
+    pub path: str
+    pub rows: Vec<Row> = []
+    priv index: Map<str, u64> = Map.new()
+    pub state: FeedState = .Loading
+    /// Counts changes, so a view knows when to look again.
+    pub revision: u64 = 0
+    pub problem: str = ""
+    priv version: str = ""
+    priv page: Body = Body {}
+    priv full: Body = Body {}
+    priv watch: Body = Body {}
+}
+
+pub fn Feed.new(path: str) -> Feed { Feed { path: path.clone() } }
+
+pub fn Feed.start(mut f: Feed, mut c: hound.net.Client) fails { hound.net.Error } {
+    f.state = .Loading
+    f.page = Body { stream: c.send(hound.net.Request { path: "${f.path}?limit=$FIRST_PAGE", accept: PROTO })? }
+    f.full = Body { stream: c.send(hound.net.Request { path: "${f.path}?resourceVersion=0", accept: PROTO, gzip: true })? }
+    f.watch = Body {}
+}
+
+priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
+
+priv fn put(mut f: Feed, move r: Row) {
+    let key = row_key(r)
+    if f.index.get_cloned(key) is .Some(i) { f.rows[i] = move r } else {
+        f.index.insert(move key, f.rows.len())
+        f.rows.push(move r)
+    }
+}
+
+priv fn drop_row(mut f: Feed, key: str) {
+    let .Some(i) = f.index.remove(key) else { return }
+    let last = f.rows.len() - 1
+    if i != last { f.index.insert(row_key(f.rows[last]), i) }
+    let _ = try f.rows.swap_remove(i)
+}
+
+/// The object inside the `k8s\0` envelope every protobuf response wears.
+priv fn unwrap_object(src: [u8]) -> [u8] from { src } {
+    if src.len() < 4 { return src[0..0] }
+    wire.first(src[4..src.len()], 2)
+}
+
+priv fn take_list(mut f: Feed, body: [u8]) -> str {
+    let list = unwrap_object(body)
+    let version = ""
+    let at: u64 = 0
+    while wire.next(list, mut at) is .Some(field) {
+        if field.num == 1 { version = wire.text(wire.first(field.bytes, 2)) }
+        if field.num == 2 { put(mut f, pod_row(field.bytes)) }
+    }
+    f.revision += 1
+    version
+}
+
+/// Applies the whole frames in the watch buffer. Answers false when the server ended the watch
+/// because our version is too old.
+priv fn take_events(mut f: Feed) -> bool {
+    let buf = std.mem.take(mut f.watch.raw)
+    let at: u64 = 0
+    let good = true
+    while at + 4 <= buf.len() {
+        let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
+        if at + 4 + len > buf.len() { break }
+        let frame: [u8] = buf[at + 4..at + 4 + len]
+        at += 4 + len
+        let kind = wire.text(wire.first(frame, 1))
+        let object = unwrap_object(wire.first(wire.first(frame, 2), 1))
+        if kind == "ERROR" { good = false; break }
+        let meta = read_meta(wire.first(object, 1))
+        if !meta.version.is_empty() { f.version = meta.version.clone() }
+        if kind == "DELETED" { drop_row(mut f, "${meta.namespace_name}/${meta.name}") }
+        else if kind == "ADDED" || kind == "MODIFIED" { put(mut f, pod_row(object)) }
+        f.revision += 1
+    }
+    buf.consume(at)
+    f.watch.raw = move buf
+    good
+}
+
+priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
+    let d = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    try {
+        let _ = d.push_bounded(raw, INFLATE_STEP, mut out)?
+        while !d.is_finished() {
+            let (_, made) = d.push_bounded([], INFLATE_STEP, mut out)?
+            if made == 0 { break }
+        }
+        .Some(out)
+    } catch { _ => .None }
+}
+
+priv fn open_watch(mut f: Feed, mut c: hound.net.Client) fails { hound.net.Error } {
+    let path = "${f.path}?watch=1&allowWatchBookmarks=true&resourceVersion=${f.version}"
+    f.watch = Body { stream: c.send(hound.net.Request { path, accept: "$PROTO;stream=watch" })? }
+}
+
+/// Takes an event if it belongs to this feed.
+pub fn Feed.on_event(mut f: Feed, mut c: hound.net.Client, e: hound.net.Event) -> bool fails { hound.net.Error } {
+    match e {
+        .Head { stream, status, gzip } => {
+            if stream == f.page.stream { f.page.status = status; f.page.gzip = gzip }
+            else if stream == f.full.stream { f.full.status = status; f.full.gzip = gzip }
+            else if stream == f.watch.stream { f.watch.status = status }
+            else { return false }
+        }
+        .Data { stream, bytes } => {
+            if stream == f.page.stream { f.page.raw.append_copy(bytes) }
+            else if stream == f.full.stream { f.full.raw.append_copy(bytes) }
+            else if stream == f.watch.stream {
+                f.watch.raw.append_copy(bytes)
+                if f.watch.status == 200 && !take_events(mut f) { f.start(mut c)? }
+            }
+            else { return false }
+        }
+        .End { stream } | .Reset { stream } => {
+            if stream == f.page.stream {
+                let page = std.mem.replace(mut f.page, Body {})
+                // The full list may win the race; its rows are newer than the page's.
+                if page.status == 200 && f.full.stream != 0 { let _ = take_list(mut f, page.raw) }
+            } else if stream == f.full.stream {
+                let full = std.mem.replace(mut f.full, Body {})
+                if full.status != 200 {
+                    f.state = .Stale
+                    f.problem = if full.status == 403 { "not allowed to list this" } else { "the server answered ${full.status}" }
+                    f.revision += 1
+                    return true
+                }
+                f.rows.clear()
+                f.index.clear()
+                let body = if full.gzip { inflate(full.raw) ?? [] } else { move full.raw }
+                f.version = take_list(mut f, body)
+                f.state = .Live
+                f.problem = ""
+                open_watch(mut f, mut c)?
+            } else if stream == f.watch.stream {
+                // Servers close watches every few minutes; carry on from the last version seen.
+                if f.watch.status == 200 { open_watch(mut f, mut c)? }
+                else if f.watch.status == 410 { f.start(mut c)? }
+                else {
+                    f.state = .Stale
+                    f.problem = "the server refused to watch this (${f.watch.status})"
+                    f.revision += 1
+                }
+            } else { return false }
+        }
+    }
+    true
+}
+
+/// Stops the feed's requests; the rows stay.
+pub fn Feed.stop(mut f: Feed, mut c: hound.net.Client) {
+    for id in [f.page.stream, f.full.stream, f.watch.stream] { if id != 0 { c.cancel(id) } }
+    f.page = Body {}
+    f.full = Body {}
+    f.watch = Body {}
+    f.state = .Stale
+}

@@ -1,0 +1,138 @@
+/// Turns pod messages into table rows, following the rules `kubectl get pods` uses for STATUS.
+namespace hound.kube
+
+@derive(Copy, Eq, Show)
+pub enum Health { Good, Busy, Bad, Done }
+
+/// One line of a table. `cells` follow the kind's columns; age is kept as a time because it
+/// changes without the object changing.
+pub struct Row {
+    pub namespace_name: str = ""
+    pub name: str = ""
+    pub uid: str = ""
+    pub created: i64 = 0
+    pub cells: Vec<str> = []
+    pub health: Health = .Good
+}
+
+pub struct Meta {
+    pub name: str = ""
+    pub namespace_name: str = ""
+    pub uid: str = ""
+    pub version: str = ""
+    pub created: i64 = 0
+    pub deleting: bool = false
+}
+
+pub fn read_meta(src: [u8]) -> Meta {
+    let m = Meta {}
+    let at: u64 = 0
+    while wire.next(src, mut at) is .Some(f) {
+        match f.num {
+            1 => m.name = wire.text(f.bytes)
+            3 => m.namespace_name = wire.text(f.bytes)
+            5 => m.uid = wire.text(f.bytes)
+            6 => m.version = wire.text(f.bytes)
+            8 => m.created = wire.number(f.bytes, 1)
+            9 => m.deleting = true
+            _ => {}
+        }
+    }
+    m
+}
+
+priv struct Containers {
+    total: u64 = 0
+    ready: u64 = 0
+    restarts: i64 = 0
+    running: bool = false
+    reason: str = ""
+}
+
+/// Why a container is not running, or "" when it is.
+priv fn stopped_reason(state: [u8]) -> str {
+    let waiting = wire.text(wire.first(wire.first(state, 1), 1))
+    if !waiting.is_empty() { return waiting }
+    let ended = wire.first(state, 3)
+    if ended.len() == 0 { return "" }
+    let reason = wire.text(wire.first(ended, 3))
+    if !reason.is_empty() { return reason }
+    let signal = wire.number(ended, 2)
+    if signal != 0 { "Signal:$signal" } else { "ExitCode:${wire.number(ended, 1)}" }
+}
+
+priv fn count_container(mut c: Containers, src: [u8]) {
+    let ready = wire.number(src, 4) != 0
+    c.restarts += wire.number(src, 5)
+    if ready { c.ready += 1 }
+    let state = wire.first(src, 2)
+    let why = stopped_reason(state)
+    // kubectl walks containers backwards, so the first one with a reason is the one shown.
+    if c.reason.is_empty() { c.reason = why.clone() }
+    if ready && why.is_empty() { c.running = true }
+}
+
+pub fn pod_row(src: [u8]) -> Row {
+    let meta = read_meta(wire.first(src, 1))
+    let spec = wire.first(src, 2)
+    let status = wire.first(src, 3)
+    let main = Containers {}
+    let node = ""
+    let init_total: u64 = 0
+    let at: u64 = 0
+    while wire.next(spec, mut at) is .Some(f) {
+        match f.num {
+            2 => main.total += 1
+            10 => node = wire.text(f.bytes)
+            20 => init_total += 1
+            _ => {}
+        }
+    }
+    let phase = ""
+    let reason = ""
+    let ip = ""
+    let gated = false
+    let init_done: u64 = 0
+    let init_reason = ""
+    let init_restarts: i64 = 0
+    at = 0
+    while wire.next(status, mut at) is .Some(f) {
+        match f.num {
+            1 => phase = wire.text(f.bytes)
+            2 => { if wire.text(wire.first(f.bytes, 5)) == "SchedulingGated" { gated = true } }
+            4 => reason = wire.text(f.bytes)
+            6 => ip = wire.text(f.bytes)
+            8 => count_container(mut main, f.bytes)
+            10 => {
+                init_restarts += wire.number(f.bytes, 5)
+                let state = wire.first(f.bytes, 2)
+                let ended = wire.first(state, 3)
+                let sidecar = wire.number(f.bytes, 9) != 0 && wire.first(state, 2).len() > 0
+                if (ended.len() > 0 && wire.number(ended, 1) == 0) || sidecar {
+                    init_done += 1
+                } else if init_reason.is_empty() {
+                    let why = stopped_reason(state)
+                    init_reason = if why.is_empty() || why == "PodInitializing" { "Init:$init_done/$init_total" } else { "Init:$why" }
+                }
+            }
+            _ => {}
+        }
+    }
+    let shown = if !reason.is_empty() { reason.clone() } else if gated { "SchedulingGated" } else { phase.clone() }
+    if !init_reason.is_empty() {
+        shown = init_reason.clone()
+        main.restarts = init_restarts
+    } else if !main.reason.is_empty() {
+        shown = if main.reason == "Completed" && main.running { "Running" } else { main.reason.clone() }
+    }
+    if meta.deleting { shown = if reason == "NodeLost" { "Unknown" } else { "Terminating" } }
+    let health: Health = if shown == "Completed" || shown == "Succeeded" { .Done }
+        else if shown == "Running" { if main.ready == main.total { .Good } else { .Busy } }
+        else if shown == "Pending" || shown == "ContainerCreating" || shown == "PodInitializing" || shown == "Terminating"
+            || shown == "SchedulingGated" || !init_reason.is_empty() && init_reason.contains("/") { .Busy }
+        else { .Bad }
+    Row {
+        namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone(), created: meta.created
+        cells: ["${main.ready}/${main.total}", shown, "${main.restarts}", ip, node], health
+    }
+}

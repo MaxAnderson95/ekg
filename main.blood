@@ -1,43 +1,46 @@
 namespace hound
 
-/// Lists every pod once over the real transport and reports the timing.
-priv fn probe(name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, net.tls.Native, std.os.Libc } fails { kube.Error, net.Error } {
+/// Prints every pod after following the cluster for `seconds`, for comparing with kubectl.
+priv fn dump(seconds: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, net.tls.Native, std.os.Libc } fails { kube.Error, net.Error } {
     let started = std.sys.Clock.now()
     let config = kube.load_config()?
-    let access = config.access(if name.is_empty() { config.current } else { name })?
+    let access = config.access(config.current)?
     let client = net.Client.dial(access.target)?
     defer net.Client.close(move client)
-    let stream = client.send(net.Request { path: "/api/v1/pods?resourceVersion=0", accept: "application/vnd.kubernetes.protobuf" })?
+    let feed = kube.Feed.new("/api/v1/pods")
+    feed.start(mut client)?
     let events: Vec<net.Event> = []
-    let total: u64 = 0
-    let code: u16 = 0
     let first: u64 = 0
-    let done = false
-    while !done {
+    let live: u64 = 0
+    let seen: u64 = 0
+    while live == 0 || std.sys.Clock.now() - started < seconds * 1_000_000_000 {
         let more = client.pump(mut events)?
-        for e in events {
-            match e {
-                .Head { status, .. } => { code = status; first = std.sys.Clock.now() - started }
-                .Data { bytes, .. } => total += bytes.len()
-                .End { .. } | .Reset { .. } => done = true
-            }
-        }
+        for e in events { let _ = feed.on_event(mut client, e)? }
         events.clear()
-        if !more && !done {
+        if feed.revision != seen {
+            seen = feed.revision
+            if first == 0 { first = std.sys.Clock.now() - started }
+            if live == 0 && feed.state is .Live { live = std.sys.Clock.now() - started }
+        }
+        if !feed.problem.is_empty() { fail net.Error { detail: feed.problem.clone() } }
+        if !more {
             let want: i16 = if client.wants_write() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
             let fds = std.os.poll_batch(client.raw_fd(), want)
-            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 1000) catch { _ => 0 }
+            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 100) catch { _ => 0 }
         }
     }
-    let us = (std.sys.Clock.now() - started) / 1000
-    std.sys.Stdio.eprintln("stream $stream status $code bytes $total first ${first / 1000}us total ${us}us")
+    let out = std.bytes.Bytes.new()
+    for r in feed.rows { out.push_str("${r.namespace_name} ${r.name} ${std.text.join(r.cells, " ")}\n") }
+    std.sys.Stdio.write_out(out) catch { _ => {} }
+    std.sys.Stdio.eprintln("first rows ${first / 1000}us, live ${live / 1000}us, ${feed.rows.len()} rows, revision ${feed.revision}")
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, net.tls.Native, std.os.Libc } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
-        try { probe(if args.len() > 0 { args[0] } else { "" })?; 0 } catch {
+        let seconds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+        try { dump(seconds)?; 0 } catch {
             kube.Error { detail } => { std.sys.Stdio.eprintln("hound: $detail"); 1 }
             net.Error { detail } => { std.sys.Stdio.eprintln("hound: $detail"); 1 }
         }
