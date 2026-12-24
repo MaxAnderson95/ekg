@@ -15,10 +15,11 @@ the guide and its internals are not.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
 - `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
 - `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice.
-- `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal) and port-forwards.
+- `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.
+- `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal), port-forwards, and copies and other commands out of sight (`Children.quietly`). None can wake the loop, which looks every 50 ms while `Children.is_busy`.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
-- `settings/`: K9s's own files, read and never written.
+- `settings/`: K9s's own files, read and never written; `plugins.blood` has the plugins, and `Settings.in_context` what one context adds.
 - `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
 - `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.
 - `view/app.blood`: pages, the command line, and who gets which key.

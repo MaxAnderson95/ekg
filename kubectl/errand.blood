@@ -88,7 +88,7 @@ pub fn attach_session(pod: ekg.kube.Target, container: str) -> Session {
 pub fn edit_session(t: ekg.kube.Target) -> Session {
     let args: Vec<str> = ["edit", t.for_kubectl()]
     if !t.namespace_name.is_empty() { args.push("-n"); args.push(t.namespace_name.clone()) }
-    Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "", args: move args }
+    Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "Reading ${t.kind.word()} ${t.label()} for your editor.", args: move args }
 }
 
 /// Copies a file or a folder into a container or out of it. `far` is the path in the container and

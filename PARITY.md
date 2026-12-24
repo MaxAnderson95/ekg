@@ -11,7 +11,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Renew plugin credentials before they expire, without freezing the screen
 - [ ] Sign-in: client certificate, token, token file, credential plugin
 - [x] Every resource type the server offers, custom resources included
-- [ ] Contexts: list, switch, rename, delete
+- [x] Contexts: list, switch, rename, delete
 - [ ] Namespaces: list, use, all, 0-9 favourites, warp (`w`)
 - [ ] Flags: -A -n -c --context --cluster --user --kubeconfig --readonly --write --headless --crumbsless
       --as --as-group --token --insecure-skip-tls-verify --request-timeout; `info`, `version`, `completion`
@@ -49,17 +49,18 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Delete ctrl-d with propagation and force, kill ctrl-k
 - [x] Edit `e`, scale `s`, restart `r`, set image `i`, rollback ctrl-l
 - [x] Shell `s`, attach `a`, node shell
-- [ ] File transfer `t`
-- [x] Port-forward shift-f with annotations, list `f`, stop
+- [x] File transfer `t`, sanitize `z`
+- [x] Port-forward shift-f with annotations, from a container too, list `f`, stop
 - [x] Cordon and uncordon, drain with options
 - [x] CronJob trigger and suspend
 - [x] Read-only mode disables every change
 
 ## Views
 - [ ] Workload, RBAC policy (`can u: g: s:`), users, groups, references
-- [ ] Helm releases, history, values, rollback, delete
-- [ ] Directory of manifests with apply and delete
+- [x] Helm releases, history, values, rollback, delete
+- [x] Directory of manifests with apply, delete and edit
 - [ ] Last: xray, pulse
 
 ## Configuration (reads K9s's own files)
-- [ ] config.yaml, aliases, hotkeys, plugins with inputs, custom views, jumps, skins, per-context files
+- [x] Aliases, hotkeys and plugins with inputs, each also from the per-context files; plugin folders
+- [ ] config.yaml, custom views, jumps, skins

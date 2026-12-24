@@ -643,7 +643,9 @@ priv fn Actions.report(mut s: Actions, w: Work) {
     if bad > 0 {
         let lines: Vec<str> = []
         for i in 0..w.targets.len() { if !w.batch.replies[i].ok { lines.push(if w.targets.len() == 1 { w.batch.replies[i].problem.clone() } else { "${w.targets[i].label()}: ${w.batch.replies[i].problem}" }) } }
-        s.tell(if w.targets.len() == 1 { "Refused: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} refused" }, move lines)
+        // Without a status the server never said no: it was not reached, or did not get to answer.
+        let answered = for r in w.batch.replies { if !r.ok && r.status == 0 { break false } } else { true }
+        s.tell(if w.targets.len() == 1 { "${if answered { "Refused" } else { "Failed" }}: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} ${if answered { "refused" } else { "failed" }}" }, move lines)
         return
     }
     let line = "${w.past} ${subject(w.targets)}${w.tail}"
