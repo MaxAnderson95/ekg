@@ -173,8 +173,9 @@ pub fn App.memoirs(a: App, now: i64) -> Vec<(str, str)> {
 
 /// Starts on a list while its name is being typed, so that it is there on Enter.
 priv fn App.anticipate(mut a: App, line: str) {
-    let word = line.trim()
-    if word.contains(" ") || !own_word(word).is_empty() || a.settings.aliases.contains(word) { return }
+    // What comes after the first word is mostly a namespace, so their names are fetched to complete it.
+    let word = if line.contains(" ") { "namespaces" } else { line.trim() }
+    if !own_word(word).is_empty() || a.settings.aliases.contains(word) { return }
     let .Some(kind) = a.catalog.find(word) else { return }
     if !kind.can("list") { return }
     let p = page_of(a, kind, a.namespace_name, "", "", std.text.ascii_lower_str(word))
@@ -299,7 +300,8 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let _ = a.run(again)
         changed = true
     }
-    a.refresh() || changed
+    // Names that arrive may complete what is being typed.
+    a.refresh() || changed || a.command is .Some(_)
 }
 
 /// Brings the top table up to date with its feed.
@@ -665,8 +667,24 @@ test "K9s key names" {
 /// The rest of the word being typed, when we can tell what it will be.
 priv fn App.hint(a: App) -> str {
     let line = a.command ?? ""
-    if line.is_empty() || line.contains(" ") { return "" }
-    a.rest_of(line)
+    if line.is_empty() { return "" }
+    let words = line.split(" ")
+    if words.len() == 1 { return a.rest_of(line) }
+    let last = words[words.len() - 1].clone()
+    let contexts = last.starts_with("@") || own_word(words[0]) == "contexts"
+    if last.starts_with("@") { last = last[1..last.len()].clone() }
+    if last.is_empty() || last.starts_with("/") || last.starts_with("-") { return "" }
+    if contexts { return rest_of_name(a.contexts, last) }
+    for f in a.feeds { if f.kind.whole() == "v1/namespaces" && f.selector.is_empty() { return rest_of_name(f.rows, last) } }
+    ""
+}
+
+/// How the first name in the alphabet that starts like this goes on.
+priv fn rest_of_name(rows: Vec<ekg.kube.Row>, typed: str) -> str {
+    let best: Option<str> = .None
+    for r in rows { if r.name.starts_with(typed) { if best is .Some(b) && b <= r.name { continue }; best = .Some(r.name.clone()) } }
+    let whole = best ?? ""
+    if whole.is_empty() { "" } else { whole[typed.len()..whole.len()].clone() }
 }
 
 /// How the shortest word that starts like this goes on; a word of ours before the server's.

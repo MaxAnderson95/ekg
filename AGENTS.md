@@ -20,6 +20,7 @@ the guide and its internals are not.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
 - `settings/`: K9s's own files, read and never written. `views.blood` has its custom views and jumps.
 - `doc/path.blood`: values out of JSON by JSONPath, and Go templates over them. A feed made `with_paths` ends its rows in such cells, at the price of whole objects.
+- `kube/memory.blood`: rows kept on disk for the first moments of the next start. `Feed.borrow_from` does the same within a run.
 - `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
 - `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.
 - `view/jump.blood`: Enter where the user's jumps lead. `view/command.blood`: what a command line asks for.
@@ -40,7 +41,8 @@ the guide and its internals are not.
 `blood check`, `blood test`, then `blood build -o /tmp/opencode/ekg-NAME` and
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
 seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
-times launch and keypresses.
+times launch and keypresses, `dev/first_paint.py` the first rows, and `dev/proxy.py` puts a slow link or a CONNECT
+proxy in between. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
 
 The test cluster is `KUBECONFIG=/tmp/opencode/kind/kubeconfig` (kind, two nodes, about 5,000 pods). It is
 shared: make your own namespace for anything you change or delete.
