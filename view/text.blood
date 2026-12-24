@@ -178,7 +178,7 @@ priv fn fits(line: str, from: u64, w: u64) -> u64 {
 }
 
 pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
-    let p = palette()
+    let p = palette(f.colors)
     let none: terminal.Color = .Default
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)

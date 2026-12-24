@@ -33,11 +33,12 @@ priv struct Palette {
     good: terminal.Color, busy: terminal.Color, bad: terminal.Color
 }
 
-priv fn palette() -> Palette {
+priv fn shade(c: i32) -> terminal.Color { if c < 0 { .Default } else { terminal.hex_color(c.to_u32()) } }
+
+priv fn palette(c: ekg.settings.Colors) -> Palette {
     Palette {
-        text: terminal.hex_color(0xD1D5DB), strong: terminal.hex_color(0xF9FAFB), muted: terminal.hex_color(0x7C8594)
-        accent: terminal.hex_color(0x7DB4FF), select: terminal.hex_color(0x26324A)
-        good: terminal.hex_color(0x6EE7A8), busy: terminal.hex_color(0xFBCB5C), bad: terminal.hex_color(0xFB8585)
+        text: shade(c.text), strong: shade(c.strong), muted: shade(c.muted), accent: shade(c.accent), select: shade(c.select)
+        good: shade(c.good), busy: shade(c.busy), bad: shade(c.bad)
     }
 }
 
@@ -237,6 +238,7 @@ pub struct Frame {
     pub state: ekg.kube.FeedState
     pub problem: str
     pub now: i64
+    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
 }
 
 priv const GAP: u64 = 2
@@ -264,7 +266,7 @@ priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f
 }
 
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
-    let p = palette()
+    let p = palette(f.colors)
     let none: terminal.Color = .Default
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)

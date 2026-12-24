@@ -1,0 +1,51 @@
+/// Reading settings out of YAML files. Every value comes back as the text in the file, because
+/// `yaml.Doc.as_str` answers only for strings and would lose `true` and `250`.
+namespace ekg.doc
+
+pub fn scalar(d: yaml.Doc, node: yaml.NodeId) -> str { std.text.from_utf8_lossy(d.as_bytes(node)) }
+
+pub fn child(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
+    let .Some(map) = at else { return .None }
+    let .Some(found) = d.get(map, key) else { return .None }
+    // Skins name their colours once and refer to them everywhere else.
+    let node = d.resolve(found) ?? found
+    if d.is_null(node) { .None } else { .Some(node) }
+}
+
+pub fn text(d: yaml.Doc, at: Option<yaml.NodeId>, key: str, fallback: str) -> str {
+    let .Some(node) = child(d, at, key) else { return fallback.clone() }
+    scalar(d, node)
+}
+
+pub fn number(d: yaml.Doc, at: Option<yaml.NodeId>, key: str, fallback: i64) -> i64 {
+    std.num.parse_i64(text(d, at, key, "")) ?? fallback
+}
+
+pub fn flag(d: yaml.Doc, at: Option<yaml.NodeId>, key: str, fallback: bool) -> bool {
+    match text(d, at, key, "") { "true" => true, "false" => false, _ => fallback }
+}
+
+pub fn texts(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = child(d, at, key) else { return out }
+    for i in 0..d.child_count(list) { if d.at(list, i) is .Some(n) { out.push(scalar(d, d.resolve(n) ?? n)) } }
+    out
+}
+
+/// The keys of a map with their values.
+pub fn entries(d: yaml.Doc, at: Option<yaml.NodeId>) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    let .Some(map) = at else { return out }
+    for i in 0..d.pair_count(map) {
+        if d.at(map, 2 * i) is .Some(k) { if d.at(map, 2 * i + 1) is .Some(v) { out.push((scalar(d, k), d.resolve(v) ?? v)) } }
+    }
+    out
+}
+
+test "booleans, numbers, anchors and missing keys" {
+    let d = yaml.parse("c: &c \"#fff\"\nm: {on: true, n: 250, s: \"yes\", ref: *c, list: [1, two], none: null}\n")?
+    let m = child(d, d.root_id(), "m")
+    assert flag(d, m, "on", false) && number(d, m, "n", 0) == 250 && text(d, m, "s", "") == "yes"
+    assert text(d, m, "ref", "") == "#fff" && texts(d, m, "list").len() == 2 && texts(d, m, "list")[0] == "1"
+    assert text(d, m, "none", "x") == "x" && text(d, m, "gone", "y") == "y" && entries(d, m).len() == 6
+}

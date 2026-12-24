@@ -32,6 +32,9 @@ pub struct Catalog {
     priv found_groups: Vec<Kind> = []
 }
 
+/// Whether the server has told us everything, so that an unknown word is really unknown.
+pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
+
 /// Knows pods from the start, so the first screen needs no discovery.
 pub fn Catalog.new() -> Catalog {
     Catalog { kinds: [Kind { plural: "pods", singular: "pod", name: "Pod", short: ["po"], verbs: ["list", "watch", "get", "delete"] }] }
@@ -79,7 +82,7 @@ pub fn Catalog.on_event(mut c: Catalog, e: ekg.net.Event) -> bool {
         if c.groups.is_ok() { c.found_groups = read_kinds(c.groups.take_body()) catch { _ => [] } }
         c.groups = Fetch {}
     } else { return true }
-    if c.found_core.is_empty() { return true }
+    if c.found_core.is_empty() && c.found_groups.is_empty() { return true }
     // Core first, so that plain `events` means the core ones.
     c.kinds = c.found_core.clone()
     for k in c.found_groups { c.kinds.push(k.clone()) }
@@ -104,6 +107,14 @@ priv fn nickname(word: str) -> str {
 
 /// The kind a word names: plural, singular, short name or kind, alone or as `plural.group`.
 pub fn Catalog.find(c: Catalog, typed: str) -> Option<Kind> {
+    if typed.contains("/") {
+        // K9s writes kinds as `v1/pods` and `apps/v1/deployments`.
+        for k in c.kinds {
+            let whole = if k.group.is_empty() { "${k.version}/${k.plural}" } else { "${k.group}/${k.version}/${k.plural}" }
+            if whole == typed { return .Some(k.clone()) }
+        }
+        return .None
+    }
     let word = nickname(std.text.ascii_lower_str(typed))
     for k in c.kinds { if k.plural == word || k.singular == word { return .Some(k.clone()) } }
     for k in c.kinds {

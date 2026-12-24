@@ -45,21 +45,22 @@ pub struct App {
     /// What is being typed after `:`.
     priv command: Option<str> = .None
     priv note: str = ""
+    priv settings: ekg.settings.Settings
+    priv favorites: Vec<str> = []
+    priv colors: ekg.settings.Colors = ekg.settings.Colors {}
     /// A command that ran into a catalog still loading, tried again when it arrives.
     priv waiting: str = ""
 }
 
 priv fn context_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "contexts", namespaced: false } }
 
-pub fn App.new(config: ekg.kube.Config, namespace_name: str) -> App {
+/// Starts empty: `enter_context` says where to begin.
+pub fn App.new(config: ekg.kube.Config, settings: ekg.settings.Settings) -> App {
     let contexts: Vec<ekg.kube.Row> = []
     for c in config.contexts {
         contexts.push(ekg.kube.Row { name: c.name.clone(), uid: c.name.clone(), cells: [c.cluster.clone(), c.user.clone(), c.namespace_name.clone()] })
     }
-    let a = App { catalog: ekg.kube.Catalog.new(), contexts: move contexts, namespace_name: namespace_name.clone() }
-    let pods = a.catalog.find("pods") ?? context_kind()
-    a.open(pods, namespace_name, "", "")
-    a
+    App { catalog: ekg.kube.Catalog.new(), contexts: move contexts, namespace_name: "", settings: settings.clone() }
 }
 
 priv fn find_feed(a: App, p: Page) -> Option<u64> {
@@ -181,15 +182,22 @@ priv fn App.refresh(mut a: App) -> bool {
     true
 }
 
-/// Forgets everything about the cluster we were on.
-pub fn App.entered_context(mut a: App, namespace_name: str) {
+/// Forgets everything about the cluster we were on and starts afresh on `view`, a command line.
+pub fn App.enter_context(mut a: App, namespace_name: str, view: str, favorites: Vec<str>, colors: ekg.settings.Colors) {
+    a.favorites = favorites.clone()
+    a.colors = colors
     a.catalog = ekg.kube.Catalog.new()
     a.feeds.clear()
     a.pages.clear()
     a.namespace_name = namespace_name.clone()
-    a.note = ""
+    a.note = if a.settings.problems.is_empty() { "" } else { a.settings.problems[0].clone() }
     let pods = a.catalog.find("pods") ?? context_kind()
     a.open(pods, namespace_name, "", "")
+    if view.is_empty() || view == "pods" || view == "v1/pods" { return }
+    // The pods page stays underneath until the view's kind is known, then gives way to it.
+    a.pages.clear()
+    a.open(pods, namespace_name, "", "")
+    let _ = a.run(view)
 }
 
 /// Runs a command line: `kind [namespace] [/filter]`, `ns name`, `ctx name`, `q`.
@@ -204,6 +212,11 @@ priv fn App.run(mut a: App, line: str) -> Wish {
     }
     if words.is_empty() { return .Repaint }
     let head = std.text.ascii_lower_str(words[0])
+    if a.settings.aliases.get_cloned(head) is .Some(meaning) && meaning != head {
+        // An alias may be a whole command line; what was typed after it still applies.
+        let rest = line.trim()
+        return a.run("$meaning${rest[words[0].len()..rest.len()]}")
+    }
     let arg = if words.len() > 1 { words[1].clone() } else { "" }
     if head == "q" || head == "q!" || head == "qa" || head == "quit" || head == "exit" { return .Quit }
     if head == "ctx" || head == "context" || head == "contexts" {
@@ -217,7 +230,7 @@ priv fn App.run(mut a: App, line: str) -> Wish {
         return .Repaint
     }
     let .Some(kind) = a.catalog.find(head) else {
-        if a.catalog.revision == 0 { a.waiting = line.clone(); a.note = "asking the server what it has" }
+        if !a.catalog.is_complete() { a.waiting = line.clone(); a.note = "asking the server what it has" }
         else { a.note = "no kind called $head" }
         return .Repaint
     }
@@ -283,6 +296,13 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         if !reading && !a.pages[top].table.typing && !ctrl {
             if code == 'y' { return a.open_yaml() }
             if code == '0' { a.go_to_namespace("all"); return .Repaint }
+            if code >= '1' && code <= '9' {
+                let n = (code - '1').to_u64()
+                if n < a.favorites.len() { let place = a.favorites[n].clone(); a.go_to_namespace(place); return .Repaint }
+            }
+            for h in a.settings.hotkeys {
+                if means_key(h.key, code, mods) { let command = h.command.clone(); return a.run(command) }
+            }
             if code == terminal.KEY_ENTER { return a.enter() }
             if code == terminal.KEY_ESCAPE && a.pages[top].table.filter.is_empty() {
                 return a.back()
@@ -292,6 +312,28 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     if !a.pages[top].object.is_empty() { return match a.pages[top].text.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
     let .Some(i) = find_feed(a, a.pages[top]) else { return .Nothing }
     match a.pages[top].table.on_event(a.feeds[i].rows, e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
+}
+
+/// Whether a key press is the `Shift-A`, `Ctrl-B` or `c` a K9s file asks for.
+priv fn means_key(wanted: str, code: u32, mods: u8) -> bool {
+    let name = std.text.ascii_lower_str(wanted)
+    let ctrl = name.starts_with("ctrl-")
+    let shift = name.starts_with("shift-")
+    if name.is_empty() || ctrl != ((mods & terminal.MOD_CTRL) != 0) { return false }
+    let raw: [u8] = name
+    let last = raw[raw.len() - 1].to_u32()
+    if !ctrl && !shift { return raw.len() == 1 && code == last }
+    if raw.len() != if ctrl { 6 } else { 7 } { return false }
+    if ctrl { return code == last }
+    // Terminals send the shifted character itself.
+    if last >= 'a' && last <= 'z' { return code == last - 32 }
+    let row: [u8] = b")!@#$%^&*("
+    last >= '0' && last <= '9' && code == row[(last - '0').to_u64()].to_u32()
+}
+
+test "K9s key names" {
+    assert means_key("Shift-A", 'A', 0) && !means_key("Shift-A", 'a', 0) && means_key("Shift-1", '!', 0)
+    assert means_key("Ctrl-B", 'b', terminal.MOD_CTRL) && !means_key("b", 'b', terminal.MOD_CTRL) && means_key("b", 'b', 0)
 }
 
 /// The rest of the word being typed, when we can tell what it will be.
@@ -339,15 +381,15 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
     if !a.pages[top].object.is_empty() {
         let problem = if said.is_empty() { a.pages[top].problem.clone() } else { said }
         let state: ekg.kube.FeedState = if a.pages[top].yaml.is_empty() && problem.is_empty() { .Loading } else { .Live }
-        a.pages[top].text.paint(mut g, Frame { context: context.clone(), state, problem, now })
+        a.pages[top].text.paint(mut g, Frame { context: context.clone(), state, problem, now, colors: a.colors })
     } else {
         let .Some(i) = find_feed(a, a.pages[top]) else { return }
         let problem = if said.is_empty() { a.feeds[i].problem.clone() } else { said }
-        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now })
+        a.pages[top].table.paint(mut g, a.feeds[i].rows, Frame { context: context.clone(), state: a.feeds[i].state, problem, now, colors: a.colors })
     }
     let .Some(line) = a.command else { return }
     if g.rows < 5 { return }
-    let p = palette()
+    let p = palette(a.colors)
     let foot = g.rows - 1
     terminal.clear_rect(mut g, terminal.rect(0, foot, g.cols, 1), terminal.style_fg(p.text))
     let x = terminal.put_str(mut g, 1, foot, ":", terminal.style_fg(p.accent))

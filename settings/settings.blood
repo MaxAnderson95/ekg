@@ -1,0 +1,246 @@
+/// What the user already told K9s: its config, aliases, hotkeys, plugins and skin. Only ever read.
+/// A file that is missing changes nothing; one that is broken is reported in `problems`.
+namespace ekg.settings
+
+pub struct Hotkey { pub key: str, pub description: str, pub command: str }
+
+pub struct Input { pub name: str, pub label: str, pub kind: str, pub required: bool, pub preset: str, pub options: Vec<str> }
+
+pub struct Plugin {
+    pub name: str
+    pub key: str
+    pub description: str
+    /// Kinds it applies to, as plural or short names; `all` for every one.
+    pub scopes: Vec<str>
+    pub command: str
+    pub args: Vec<str>
+    pub background: bool
+    pub confirm: bool
+    pub dangerous: bool
+    /// Replaces our own action on the same key.
+    pub overrides: bool
+    pub inputs: Vec<Input>
+}
+
+/// 0xRRGGBB, or -1 for the terminal's own colour.
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    pub ground: i32 = -1
+    pub text: i32 = 0xD1D5DB
+    pub strong: i32 = 0xF9FAFB
+    pub muted: i32 = 0x7C8594
+    pub accent: i32 = 0x7DB4FF
+    pub select: i32 = 0x26324A
+    pub good: i32 = 0x6EE7A8
+    pub busy: i32 = 0xFBCB5C
+    pub bad: i32 = 0xFB8585
+}
+
+pub struct Settings {
+    pub dirs: Vec<str> = []
+    pub read_only: bool = false
+    pub skin: str = ""
+    pub default_view: str = ""
+    pub dump_dir: str = ""
+    pub log_tail: u64 = 100
+    pub log_buffer: u64 = 5000
+    pub log_since: i64 = -1
+    pub log_wrap: bool = false
+    pub log_time: bool = false
+    pub shell_image: str = "busybox:1.36"
+    pub shell_namespace: str = "default"
+    /// Percent: warn and critical, for CPU and for memory.
+    pub cpu_warn: u64 = 70
+    pub cpu_critical: u64 = 90
+    pub memory_warn: u64 = 70
+    pub memory_critical: u64 = 90
+    /// Typed word to `group/version/plural`, `version/plural`, or another command line.
+    pub aliases: Map<str, str> = Map.new()
+    pub hotkeys: Vec<Hotkey> = []
+    pub plugins: Vec<Plugin> = []
+    pub problems: Vec<str> = []
+}
+
+/// What K9s remembered about one context.
+pub struct Place {
+    pub namespace_name: str = ""
+    pub favorites: Vec<str> = []
+    pub view: str = ""
+    pub skin: str = ""
+    pub read_only: Option<bool> = .None
+}
+
+/// Where K9s keeps its files, most specific first.
+pub fn folders() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    let own = std.sys.Env.var("K9S_CONFIG_DIR") ?? ""
+    if !own.is_empty() { out.push(own.clone()) }
+    for pair in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share")] {
+        let base = std.sys.Env.var(pair.0) ?? ""
+        out.push(if base.is_empty() { "$home/${pair.1}/k9s" } else { "$base/k9s" })
+    }
+    out.push("$home/Library/Application Support/k9s")
+    out
+}
+
+/// Every version of a file across the folders, parsed.
+priv fn documents(mut s: Settings, name: str) -> Vec<yaml.Doc> needs { std.sys.Fs } {
+    let out: Vec<yaml.Doc> = []
+    let problems: Vec<str> = []
+    for dir in s.dirs {
+        let body = std.sys.Fs.read_text("$dir/$name") catch { _ => continue }
+        out.push(yaml.parse(body) catch { yaml.Error { line, msg, .. } => { problems.push("$dir/$name line $line: $msg"); continue } })
+    }
+    for p in problems { s.problems.push(p.clone()) }
+    out
+}
+
+pub fn load(dirs: Vec<str>) -> Settings needs { std.sys.Fs } {
+    let s = Settings { dirs: dirs.clone() }
+    for d in documents(mut s, "config.yaml") {
+        let k = ekg.doc.child(d, d.root_id(), "k9s")
+        let ui = ekg.doc.child(d, k, "ui")
+        let logger = ekg.doc.child(d, k, "logger")
+        let shell = ekg.doc.child(d, k, "shellPod")
+        let limits = ekg.doc.child(d, k, "thresholds")
+        s.read_only = ekg.doc.flag(d, k, "readOnly", s.read_only)
+        s.skin = ekg.doc.text(d, ui, "skin", s.skin)
+        s.default_view = ekg.doc.text(d, k, "defaultView", s.default_view)
+        s.dump_dir = ekg.doc.text(d, k, "screenDumpDir", s.dump_dir)
+        s.log_tail = ekg.doc.number(d, logger, "tail", s.log_tail.to_i64()).to_u64()
+        s.log_buffer = ekg.doc.number(d, logger, "buffer", s.log_buffer.to_i64()).to_u64()
+        s.log_since = ekg.doc.number(d, logger, "sinceSeconds", s.log_since)
+        s.log_wrap = ekg.doc.flag(d, logger, "textWrap", s.log_wrap)
+        s.log_time = ekg.doc.flag(d, logger, "showTime", s.log_time)
+        s.shell_image = ekg.doc.text(d, shell, "image", s.shell_image)
+        s.shell_namespace = ekg.doc.text(d, shell, "namespace", s.shell_namespace)
+        let cpu = ekg.doc.child(d, limits, "cpu")
+        let memory = ekg.doc.child(d, limits, "memory")
+        s.cpu_warn = ekg.doc.number(d, cpu, "warn", s.cpu_warn.to_i64()).to_u64()
+        s.cpu_critical = ekg.doc.number(d, cpu, "critical", s.cpu_critical.to_i64()).to_u64()
+        s.memory_warn = ekg.doc.number(d, memory, "warn", s.memory_warn.to_i64()).to_u64()
+        s.memory_critical = ekg.doc.number(d, memory, "critical", s.memory_critical.to_i64()).to_u64()
+    }
+    for d in documents(mut s, "aliases.yaml") {
+        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "aliases")) { s.aliases.insert(e.0.clone(), ekg.doc.scalar(d, e.1)) }
+    }
+    for d in documents(mut s, "hotkeys.yaml") {
+        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "hotKeys")) {
+            let at: Option<yaml.NodeId> = .Some(e.1)
+            s.hotkeys.push(Hotkey { key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", e.0), command: ekg.doc.text(d, at, "command", "") })
+        }
+    }
+    for d in documents(mut s, "plugins.yaml") {
+        for e in ekg.doc.entries(d, ekg.doc.child(d, d.root_id(), "plugins")) { s.plugins.push(read_plugin(d, e.0, e.1)) }
+    }
+    s
+}
+
+priv fn read_plugin(d: yaml.Doc, name: str, node: yaml.NodeId) -> Plugin {
+    let at: Option<yaml.NodeId> = .Some(node)
+    let inputs: Vec<Input> = []
+    if ekg.doc.child(d, at, "inputs") is .Some(list) {
+        for i in 0..d.child_count(list) {
+            let one = d.at(list, i)
+            inputs.push(Input {
+                name: ekg.doc.text(d, one, "name", ""), label: ekg.doc.text(d, one, "label", ekg.doc.text(d, one, "name", "")), kind: ekg.doc.text(d, one, "type", "string")
+                required: ekg.doc.flag(d, one, "required", false), preset: ekg.doc.text(d, one, "default", ""), options: ekg.doc.texts(d, one, "options")
+            })
+        }
+    }
+    Plugin {
+        name: name.clone(), key: ekg.doc.text(d, at, "shortCut", ""), description: ekg.doc.text(d, at, "description", name), scopes: ekg.doc.texts(d, at, "scopes")
+        command: ekg.doc.text(d, at, "command", ""), args: ekg.doc.texts(d, at, "args"), background: ekg.doc.flag(d, at, "background", false)
+        confirm: ekg.doc.flag(d, at, "confirm", false), dangerous: ekg.doc.flag(d, at, "dangerous", false), overrides: ekg.doc.flag(d, at, "override", false), inputs
+    }
+}
+
+/// K9s replaces what a path cannot hold in cluster and context names.
+priv fn as_folder(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c == ':' || c == '/' { out.push("-") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+pub fn Settings.place(s: Settings, cluster: str, context: str) -> Place needs { std.sys.Fs } {
+    for dir in s.dirs {
+        let body = std.sys.Fs.read_text("$dir/clusters/${as_folder(cluster)}/${as_folder(context)}/config.yaml") catch { _ => continue }
+        let d = yaml.parse(body) catch { _ => continue }
+        let k = ekg.doc.child(d, d.root_id(), "k9s")
+        let place = ekg.doc.child(d, k, "namespace")
+        let active = ekg.doc.text(d, place, "active", "")
+        return Place {
+            namespace_name: if active == "all" { "" } else { active }, favorites: ekg.doc.texts(d, place, "favorites")
+            view: ekg.doc.text(d, ekg.doc.child(d, k, "view"), "active", ""), skin: ekg.doc.text(d, k, "skin", "")
+            read_only: match ekg.doc.text(d, k, "readOnly", "") { "true" => .Some(true), "false" => .Some(false), _ => .None }
+        }
+    }
+    Place {}
+}
+
+/// `#1a2b3c`, one of the names skins use, or -1 for `default` and anything unknown.
+priv fn color(value: str, fallback: i32) -> i32 {
+    if value.starts_with("#") && value.len() == 7 { return (std.num.parse_u64_radix(value[1..7], 16) ?? 0).to_i32() }
+    match std.text.ascii_lower_str(value) {
+        "" => fallback
+        "default" | "-" => -1
+        "black" => 0x000000, "white" => 0xFFFFFF, "red" => 0xFF5555, "green" => 0x50FA7B, "yellow" => 0xF1FA8C
+        "blue" => 0x5C9DFF, "navy" => 0x3B5BA5, "orange" => 0xFFB86C, "aqua" | "cyan" | "cadetblue" => 0x5FD7D7
+        "fuchsia" | "magenta" | "purple" => 0xD787FF, "gray" | "grey" | "slategray" => 0x808A98
+        "dodgerblue" => 0x1E90FF, "lightskyblue" => 0x87CEFA, "steelblue" => 0x4682B4, "papayawhip" => 0xFFEFD5
+        "orangered" => 0xFF4500, "greenyellow" => 0xADFF2F, "darkgoldenrod" => 0xB8860B
+        _ => fallback
+    }
+}
+
+/// The skin's colours in our terms; our own when no skin of that name can be read.
+pub fn Settings.colors(mut s: Settings, skin: str) -> Colors needs { std.sys.Fs } {
+    let c = Colors {}
+    if skin.is_empty() { return c }
+    let found = documents(mut s, "skins/$skin.yaml")
+    if found.is_empty() { s.problems.push("no skin called $skin"); return c }
+    let d: view yaml.Doc = found[0]
+    let k = ekg.doc.child(d, d.root_id(), "k9s")
+    let body = ekg.doc.child(d, k, "body")
+    let frame = ekg.doc.child(d, k, "frame")
+    let status = ekg.doc.child(d, frame, "status")
+    let views = ekg.doc.child(d, k, "views")
+    let table = ekg.doc.child(d, views, "table")
+    let menu = ekg.doc.child(d, frame, "menu")
+    c.ground = color(ekg.doc.text(d, body, "bgColor", ""), c.ground)
+    c.text = color(ekg.doc.text(d, body, "fgColor", ""), c.text)
+    c.strong = color(ekg.doc.text(d, ekg.doc.child(d, frame, "title"), "highlightColor", ""), c.text)
+    c.accent = color(ekg.doc.text(d, menu, "keyColor", ""), c.accent)
+    c.muted = color(ekg.doc.text(d, status, "completedColor", ""), c.muted)
+    c.select = color(ekg.doc.text(d, table, "cursorBgColor", ""), c.select)
+    c.good = color(ekg.doc.text(d, status, "addColor", ""), c.good)
+    c.busy = color(ekg.doc.text(d, status, "highlightColor", ""), c.busy)
+    c.bad = color(ekg.doc.text(d, status, "errorColor", ""), c.bad)
+    c
+}
+
+priv fn put(path: str, body: str) needs { std.sys.Fs } {
+    let raw: [u8] = body
+    let _ = try std.sys.Fs.write(path, raw.to_vec())
+}
+
+test "reads K9s's own files, anchors included" {
+    provide { std.sys.MemFs() } {
+        put("/k/config.yaml", "k9s:\n  readOnly: true\n  ui: {skin: v}\n  logger: {tail: 250}\n  thresholds: {cpu: {critical: 95, warn: 60}}\n")
+        put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")
+        put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")
+        put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")
+        let s = load(["/k", "/none"])
+        assert s.problems.is_empty()
+        assert s.read_only
+        assert s.skin == "v"
+        assert s.log_tail == 250
+        assert s.cpu_warn == 60 && s.memory_warn == 70
+        assert (s.aliases.get_cloned("sec") ?? "") == "v1/secrets"
+        let c = s.colors(s.skin)
+        assert c.ground == 0x102030 && c.text == 0xFFFFFF && s.problems.is_empty()
+        let p = s.place("c", "x/y")
+        assert p.namespace_name == "web" && p.favorites.len() == 2 && p.view == "v1/pods"
+    }
+}
