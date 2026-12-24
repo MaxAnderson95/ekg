@@ -1,0 +1,193 @@
+/// Tables put together from several lists that each stay live: every workload in one place, how
+/// each kind is doing, and what workloads are made of.
+namespace ekg.kube
+
+@derive(Copy, Eq)
+pub enum Blend { Workloads, Pulse, Tree }
+
+pub fn Blend.columns(b: Blend) -> Vec<Column> {
+    match b {
+        .Workloads => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
+        .Tree => [Column { title: "KIND" }, Column { title: "STATUS", tone: true }, Column { title: "READY", right: true }]
+        .Pulse => [
+            Column { title: "HEALTH", tone: true }, Column { title: "OK", right: true, sense: .Number }, Column { title: "BUSY", right: true, sense: .Number }
+            Column { title: "BAD", right: true, sense: .Number }, Column { title: "ALL", right: true, sense: .Number }
+        ]
+    }
+}
+
+/// The kinds it reads, as `Catalog.find` takes them. A tree starts from one kind of the user's.
+pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
+    match b {
+        .Workloads => ["apps/v1/deployments", "apps/v1/statefulsets", "apps/v1/daemonsets", "apps/v1/replicasets", "batch/v1/cronjobs", "batch/v1/jobs", "v1/pods", "v1/services"]
+        .Pulse => [
+            "v1/nodes", "v1/pods", "apps/v1/deployments", "apps/v1/statefulsets", "apps/v1/daemonsets", "apps/v1/replicasets", "batch/v1/jobs", "batch/v1/cronjobs"
+            "v1/persistentvolumeclaims", "v1/persistentvolumes", "v1/events"
+        ]
+        .Tree => match root {
+            "v1/pods" => ["v1/pods"]
+            "apps/v1/deployments" => ["apps/v1/deployments", "apps/v1/replicasets", "v1/pods"]
+            "batch/v1/cronjobs" => ["batch/v1/cronjobs", "batch/v1/jobs", "v1/pods"]
+            _ => [root.clone(), "v1/pods"]
+        }
+    }
+}
+
+pub fn Blend.rows(b: Blend, parts: Vec<Feed>) -> Vec<Row> {
+    match b { .Workloads => workload_rows(parts), .Pulse => pulse_rows(parts), .Tree => tree_rows(parts) }
+}
+
+priv fn status_of(f: Feed, r: u64) -> str {
+    let said = f.cell(r, "STATUS")
+    if !said.is_empty() { return said }
+    match f.rows[r].health { .Good => "OK", .Done => "Done", .Busy => "Not ready", .Bad => "Failing" }
+}
+
+priv fn ready_of(f: Feed, r: u64) -> str {
+    for title in ["READY", "COMPLETIONS"] { let said = f.cell(r, title); if !said.is_empty() { return said } }
+    ""
+}
+
+/// Row `r` of a part as one of a table where rows are of different kinds.
+priv fn mixed(f: Feed, r: u64) -> Row {
+    let from: view Row = f.rows[r]
+    Row {
+        namespace_name: from.namespace_name.clone(), name: from.name.clone(), uid: from.uid.clone(), version: from.version.clone(), created: from.created
+        cells: [f.kind.name.clone(), status_of(f, r), ready_of(f, r)], health: from.health, owner: from.owner.clone(), pods: from.pods.clone(), what: f.kind.whole()
+    }
+}
+
+/// A replica set kept only so that its deployment can go back to it.
+priv fn is_leftover(f: Feed, r: u64) -> bool { f.kind.plural == "replicasets" && f.cell(r, "DESIRED") == "0" }
+
+priv fn workload_rows(parts: Vec<Feed>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for f in parts { for r in 0..f.rows.len() { if !is_leftover(f, r) { out.push(mixed(f, r)) } } }
+    out
+}
+
+/// `■■■■■■■■□□` for a share of a whole.
+priv fn bar(part: f64, whole: f64) -> str {
+    let full: u64 = if whole <= 0.0 { 0 } else { std.num.min<u64>((part * 20.0 / whole + 0.5).to_u64(), 20) }
+    // Anything wrong must show, however small its share.
+    if full == 20 && part < whole { full = 19 }
+    "${"■".repeat(full)}${"□".repeat(20 - full)}"
+}
+
+priv fn usage_row(name: str, part: f64, whole: f64, words: str) -> Row {
+    let percent = if whole > 0.0 { part * 100.0 / whole } else { 0.0 }
+    let health: Health = if percent >= 90.0 { .Bad } else if percent >= 70.0 { .Busy } else { .Good }
+    Row { name: name.clone(), uid: "use/$name", health, cells: ["${bar(part, whole)} $words", "", "", "", ""], what: "v1/nodes" }
+}
+
+priv fn usage_rows(nodes: Feed) -> Vec<Row> {
+    let cpu = Budget {}
+    let used = Reading {}
+    for r in nodes.rows {
+        cpu.cpu_limit += r.budget.cpu_limit
+        cpu.memory_limit += r.budget.memory_limit
+        if nodes.meter.readings.get_cloned(row_key(r)) is .Some(n) { used.cpu += n.cpu; used.memory += n.memory }
+    }
+    [
+        usage_row("cpu in use", used.cpu, cpu.cpu_limit, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
+        usage_row("memory in use", used.memory, cpu.memory_limit, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
+    ]
+}
+
+priv fn pulse_rows(parts: Vec<Feed>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for f in parts {
+        if f.kind.plural == "nodes" && f.meter.works { for r in usage_rows(f) { out.push(r.clone()) } }
+        let good: u64 = 0
+        let busy: u64 = 0
+        let bad: u64 = 0
+        for r in 0..f.rows.len() {
+            if is_leftover(f, r) { continue }
+            match f.rows[r].health { .Good | .Done => good += 1, .Busy => busy += 1, .Bad => bad += 1 }
+        }
+        let all = good + busy + bad
+        if all == 0 && f.state is .Live { continue }
+        let health: Health = if bad > 0 { .Bad } else if busy > 0 { .Busy } else { .Good }
+        let shown = if f.state is .Loading && all == 0 { "loading" } else if !f.problem.is_empty() && all == 0 { f.problem.clone() } else { "${bar(good.to_f64(), all.to_f64())} ${if all == 0 { 0 } else { good * 100 / all }}%" }
+        out.push(Row { name: f.kind.plural.clone(), uid: f.kind.whole(), health, cells: [shown, "$good", "$busy", "$bad", "$all"], what: f.kind.whole() })
+    }
+    out
+}
+
+/// What a pod stands on, as rows under it.
+priv fn footing(pods: Feed, r: u64) -> Vec<Row> {
+    let pod: view Row = pods.rows[r]
+    let out: Vec<Row> = []
+    let account = pods.cell(r, "SERVICE ACCOUNT")
+    if !account.is_empty() { out.push(Row { namespace_name: pod.namespace_name.clone(), name: account, what: "v1/serviceaccounts", cells: ["ServiceAccount", "", ""] }) }
+    for c in pod.claims { out.push(Row { namespace_name: pod.namespace_name.clone(), name: c.clone(), what: "v1/persistentvolumeclaims", cells: ["PersistentVolumeClaim", "", ""] }) }
+    let node = pods.cell(r, "NODE")
+    if !node.is_empty() { out.push(Row { name: node, what: "v1/nodes", cells: ["Node", "", ""] }) }
+    for x in mut out { x.uid = "${pod.uid}/${x.what}/${x.name}"; x.health = .Done }
+    out
+}
+
+/// Who belongs to whom, by the owners' uids.
+priv struct Kin { part: u64, row: u64 }
+
+priv fn grow(mut out: Vec<Row>, parts: Vec<Feed>, kin: Map<str, Vec<Kin>>, part: u64, row: u64, lead: str, branch: str) {
+    let own = mixed(parts[part], row)
+    own.branch = "$lead$branch"
+    let uid = own.uid.clone()
+    out.push(move own)
+    let below = if branch.is_empty() { "" } else if branch == "└ " { "$lead  " } else { "$lead│ " }
+    let children: Vec<Kin> = kin.get_cloned(uid) ?? []
+    for i in 0..children.len() { grow(mut out, parts, kin, children[i].part, children[i].row, below, if i + 1 == children.len() { "└ " } else { "├ " }) }
+    if parts[part].kind.plural != "pods" { return }
+    let last = footing(parts[part], row)
+    for i in 0..last.len() {
+        let x = last[i].clone()
+        x.branch = "$below${if i + 1 == last.len() { "└ " } else { "├ " }}"
+        out.push(move x)
+    }
+}
+
+priv fn tree_rows(parts: Vec<Feed>) -> Vec<Row> {
+    let kin: Map<str, Vec<Kin>> = Map.new()
+    for p in 1..parts.len() {
+        let order = in_order(parts[p].rows)
+        for r in order {
+            if is_leftover(parts[p], r) { continue }
+            let owner: view str = parts[p].rows[r].owner.uid
+            if owner.is_empty() { continue }
+            let list: Vec<Kin> = kin.remove(owner) ?? []
+            list.push(Kin { part: p, row: r })
+            kin.insert(owner.to_owned(), move list)
+        }
+    }
+    let out: Vec<Row> = []
+    for r in in_order(parts[0].rows) { grow(mut out, parts, kin, 0, r, "", "") }
+    out
+}
+
+/// Row numbers by namespace and name.
+priv fn in_order(rows: Vec<Row>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() { out.push(i) }
+    out.sort_by { a, b =>
+        let place = std.text.cmp(rows[a].namespace_name, rows[b].namespace_name)
+        if place is .Equal { std.text.cmp(rows[a].name, rows[b].name) } else { place }
+    }
+    out
+}
+
+test "a tree draws its branches and skips replica sets nobody uses" {
+    let deployments = Feed.fixed("deployments", [], [Row { name: "web", uid: "d" }])
+    let sets = Feed.fixed("replicasets", [Column { title: "DESIRED" }], [
+        Row { name: "web-1", uid: "r1", owner: Owner { uid: "d" }, cells: ["2"] }, Row { name: "web-0", uid: "r0", owner: Owner { uid: "d" }, cells: ["0"] }
+    ])
+    let pods = Feed.fixed("pods", [], [Row { name: "web-1-b", uid: "p2", owner: Owner { uid: "r1" } }, Row { name: "web-1-a", uid: "p1", owner: Owner { uid: "r1" }, claims: ["data"] }])
+    let rows = tree_rows([deployments, sets, pods])
+    let drawn: Vec<str> = []
+    for r in rows { drawn.push("${r.branch}${r.name}") }
+    assert drawn == ["web", "└ web-1", "  ├ web-1-a", "  │ └ data", "  └ web-1-b"]
+}
+
+test "a bar is full only when everything is" {
+    assert !bar(999.0, 1000.0).ends_with("■") && bar(5.0, 5.0).ends_with("■") && bar(0.0, 0.0).starts_with("□")
+}

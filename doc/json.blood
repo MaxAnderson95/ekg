@@ -1,0 +1,58 @@
+/// Reading JSON objects whose fields we do not know beforehand.
+namespace ekg.doc
+
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..v.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// A text as YAML would have it: bare when nothing could mistake it for something else.
+priv fn quoted(s: str) -> str {
+    let raw: [u8] = s
+    let number: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    let plain = !raw.is_empty() && number is .None
+    for b in raw { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '/' || b == ' ') { plain = false } }
+    if raw.len() > 0 && (raw[0] == '-' || raw[0] == ' ' || raw[raw.len() - 1] == ' ') { plain = false }
+    for w in ["true", "false", "null", "yes", "no", "on", "off"] { if std.text.ascii_lower_str(s) == w { plain = false } }
+    if plain { s.clone() } else { std.json.Value.Str { value: s.clone() }.encode() }
+}
+
+priv fn write(mut out: str, v: std.json.Value, depth: u64, inline: bool) {
+    let pad = "  ".repeat(depth)
+    if v.is_object() && v.len() > 0 {
+        let first = inline
+        for key in keys(v) {
+            let .Some(item) = v.get_view(key) else { continue }
+            if !first { out.push("\n$pad") }
+            first = false
+            out.push("${quoted(key)}:")
+            let nested = (item.is_object() || item.is_array()) && item.len() > 0
+            if !nested { out.push(" ") }
+            write(mut out, item, if item.is_array() { depth } else { depth + 1 }, false)
+        }
+    } else if v.is_array() && v.len() > 0 {
+        for i in 0..v.len() {
+            let .Some(item) = v.at_view(i) else { continue }
+            out.push("\n$pad- ")
+            write(mut out, item, depth + 1, true)
+        }
+    } else if v.as_str_view() is .Some(s) {
+        if !s.contains("\n") { out.push(quoted(s.to_owned())); return }
+        out.push(if s.ends_with("\n") { "|" } else { "|-" })
+        for line in s.trim_end().split("\n") { out.push(if line.is_empty() { "\n" } else { "\n$pad$line" }) }
+    } else { out.push(v.encode()) }
+}
+
+/// A JSON value as the YAML people write by hand.
+pub fn to_yaml(v: std.json.Value) -> str {
+    let out = ""
+    write(mut out, v, 0, true)
+    out.push("\n")
+    out
+}
+
+test "YAML by hand" {
+    let v = std.json.Value.parse("{\"a\":{\"b\":[1,{\"c\":\"x\",\"d\":null}],\"e\":{}},\"t\":\"true\",\"n\":\"12\",\"m\":\"one\\ntwo\\n\",\"u\":\"http://x\"}")?
+    assert to_yaml(v) == "a:\n  b:\n  - 1\n  - c: x\n    d: null\n  e: {}\nt: \"true\"\nn: \"12\"\nm: |\n  one\n  two\nu: \"http://x\"\n"
+}

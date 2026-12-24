@@ -12,6 +12,8 @@ pub enum Question {
     /// The current revision of every release; an empty namespace means all.
     Releases { namespace_name: str }
     History { namespace_name: str, name: str }
+    /// What uses an object of kind `plural`.
+    Users { plural: str, namespace_name: str, name: str }
 }
 
 pub struct Report {
@@ -32,11 +34,14 @@ pub fn Report.new(question: Question) -> Report {
         .Subjects { .. } => bindings_column()
         .Releases { .. } => helm.release_columns()
         .History { .. } => helm.history_columns()
+        .Users { .. } => users_column()
     }
     Report { question: question.clone(), columns }
 }
 
 priv fn bindings_column() -> Vec<Column> { [Column { title: "BINDINGS", right: true }] }
+
+priv fn users_column() -> Vec<Column> { [Column { title: "KIND", key: 'K' }] }
 
 priv const RBAC: str = "/apis/rbac.authorization.k8s.io/v1"
 
@@ -48,6 +53,11 @@ priv fn paths(q: Question) -> Vec<str> {
         // Old revisions stay on the server: each can be a megabyte.
         .Releases { namespace_name } => ["${helm.secrets_path(namespace_name)}?labelSelector=owner%3Dhelm%2Cstatus%21%3Dsuperseded"]
         .History { namespace_name, name } => ["${helm.secrets_path(namespace_name)}?labelSelector=owner%3Dhelm%2Cname%3D$name"]
+        .Users { namespace_name, .. } => {
+            let out: Vec<str> = []
+            for p in uses.PLACES { out.push(uses.path(p.0, namespace_name)) }
+            out
+        }
     }
 }
 
@@ -56,6 +66,13 @@ pub fn Report.keep_up(mut r: Report, mut l: Link) {
     r.generation = l.generation
     r.fetches.clear()
     for path in paths(r.question) { r.fetches.push(Fetch.start(mut l, ekg.net.Request { path: path.clone(), gzip: true })) }
+}
+
+/// Forgets what was asked; the rows stay.
+pub fn Report.stop(mut r: Report, mut l: Link) {
+    for f in r.fetches { l.cancel(f.stream) }
+    r.fetches.clear()
+    r.generation = 0
 }
 
 /// Asks again at the next `keep_up`; the rows stay until the answers are in.
@@ -96,5 +113,10 @@ priv fn answer(q: Question, bodies: Vec<Vec<u8>>) -> Vec<Row> fails { std.json.B
         .Subjects { kind } => rbac.subjects(kind, bodies[0], bodies[1])?
         .Releases { .. } => helm.latest(helm.releases(bodies[0])?)
         .History { .. } => helm.releases(bodies[0])?
+        .Users { plural, name, .. } => {
+            let out: Vec<Row> = []
+            for i in 0..bodies.len() { for r in uses.users(bodies[i], uses.PLACES[i], plural, name)? { out.push(r.clone()) } }
+            out
+        }
     }
 }

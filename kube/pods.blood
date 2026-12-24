@@ -37,6 +37,10 @@ pub struct Row {
     /// The volume claims a pod uses.
     pub claims: Vec<str> = []
     pub budget: Budget = Budget {}
+    /// The kind this row is of, as `Kind.whole`, in tables that mix them; else empty.
+    pub what: str = ""
+    /// Drawn before the name, in a tree.
+    pub branch: str = ""
     /// The object's whole message, in feeds that keep it.
     pub raw: Vec<u8> = []
 }

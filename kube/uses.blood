@@ -1,0 +1,74 @@
+/// Who uses a config map, a secret, a service account, a claim or a priority class.
+namespace ekg.kube.uses
+
+/// The lists that can mention one, with the kind each holds.
+pub const PLACES: [(str, str); 8] = [
+    ("apps/v1/deployments", "Deployment"), ("apps/v1/statefulsets", "StatefulSet"), ("apps/v1/daemonsets", "DaemonSet"), ("batch/v1/cronjobs", "CronJob")
+    ("batch/v1/jobs", "Job"), ("v1/pods", "Pod"), ("v1/serviceaccounts", "ServiceAccount"), ("networking.k8s.io/v1/ingresses", "Ingress")
+]
+
+pub fn path(place: str, namespace_name: str) -> str {
+    let parts = place.split("/")
+    let root = if parts.len() == 2 { "/api/${parts[0]}" } else { "/apis/${parts[0]}/${parts[1]}" }
+    let plural = parts[parts.len() - 1].clone()
+    if namespace_name.is_empty() { "$root/$plural" } else { "$root/namespaces/$namespace_name/$plural" }
+}
+
+priv fn is_named(v: std.json.Value, key: str, name: str) -> bool { v.get_view(key) is .Some(found) && found.as_str_view() is .Some(s) && s == name }
+
+/// Whether anything inside an object points at `name`. The API spells each kind of reference the
+/// same way wherever it stands, so the keys are enough.
+priv fn mentions(v: std.json.Value, plural: str, name: str) -> bool {
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(one) && mentions(one, plural, name) { return true } }
+        return false
+    }
+    if !v.is_object() { return false }
+    for key in ekg.doc.keys(v) {
+        let .Some(item) = v.get_view(key) else { continue }
+        let hit = match plural {
+            "configmaps" => (key == "configMap" || key == "configMapRef" || key == "configMapKeyRef") && is_named(item, "name", name)
+            "secrets" => key == "secretName" && item.as_str_view() is .Some(s) && s == name
+                || (key == "secret" || key == "secretRef" || key == "secretKeyRef" || key == "nodePublishSecretRef") && is_named(item, "name", name)
+                || (key == "imagePullSecrets" || key == "secrets") && lists(item, name)
+            "persistentvolumeclaims" => key == "claimName" && item.as_str_view() is .Some(s) && s == name
+            "serviceaccounts" => key == "serviceAccountName" && item.as_str_view() is .Some(s) && s == name
+            "priorityclasses" => key == "priorityClassName" && item.as_str_view() is .Some(s) && s == name
+            _ => false
+        }
+        if hit || mentions(item, plural, name) { return true }
+    }
+    false
+}
+
+priv fn lists(v: std.json.Value, name: str) -> bool {
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) && is_named(one, "name", name) { return true } }
+    false
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { (found.as_str_view() ?? "").to_owned() } else { "" } }
+
+/// The objects of one list that mention it. What another workload made is left out, because its
+/// maker is in here too.
+pub fn users(body: [u8], place: (str, str), plural: str, name: str) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
+    let out: Vec<ekg.kube.Row> = []
+    let list = std.json.Value.parse_bytes(body)?
+    let .Some(items) = list.get_view("items") else { return out }
+    for i in 0..items.len() {
+        let .Some(o) = items.at_view(i) else { continue }
+        let .Some(meta) = o.get_view("metadata") else { continue }
+        if meta.get_view("ownerReferences") is .Some(_) && plural != "persistentvolumeclaims" { continue }
+        if !mentions(o, plural, name) { continue }
+        let made = (std.time.parse_rfc3339(word(meta, "creationTimestamp")) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+        out.push(ekg.kube.Row { namespace_name: word(meta, "namespace"), name: word(meta, "name"), uid: word(meta, "uid"), created: made, cells: [place.1.clone()], what: place.0.clone() })
+    }
+    out
+}
+
+test "finds references wherever they stand" {
+    let text = "{\"items\":[{\"metadata\":{\"name\":\"a\",\"namespace\":\"x\"},\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"envFrom\":[{\"configMapRef\":{\"name\":\"cfg\"}}]}],\"imagePullSecrets\":[{\"name\":\"pull\"}],\"volumes\":[{\"secret\":{\"secretName\":\"tls\"}}]}}}},{\"metadata\":{\"name\":\"b\"},\"spec\":{\"cfg\":\"cfg\"}}]}"
+    let raw: [u8] = text
+    let place: (str, str) = ("apps/v1/deployments", "Deployment")
+    assert users(raw, place, "configmaps", "cfg")?.len() == 1 && users(raw, place, "secrets", "tls")?.len() == 1
+    assert users(raw, place, "secrets", "pull")?[0].name == "a" && users(raw, place, "secrets", "cfg")?.is_empty()
+}
