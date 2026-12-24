@@ -110,7 +110,7 @@ pub fn Children.listen(mut c: Children, mut died: Vec<str>) -> bool needs { std.
             if ended {
                 c.records[k].ended = true
                 if c.records[k].why.is_empty() { c.records[k].why = "kubectl ended" }
-                died.push("${c.records[k].tunnel.object}: ${c.records[k].why}")
+                died.push("${c.records[k].tunnel.about}: ${c.records[k].why}")
             }
         }
     }
@@ -132,7 +132,7 @@ pub fn Children.rows(c: Children) -> Vec<ekg.kube.Row> {
         let ports = std.text.join(if r.open.is_empty() { r.tunnel.pairs } else { r.open }, ", ")
         let (status, health): (str, ekg.kube.Health) = if r.ended { (r.why.clone(), .Bad) } else if r.open.is_empty() { ("Opening", .Busy) } else { ("Open", .Good) }
         out.push(ekg.kube.Row {
-            name: r.tunnel.object.clone(), uid: "${r.id}", created: r.since, health
+            name: r.tunnel.about.clone(), uid: "${r.id}", created: r.since, health
             cells: [r.tunnel.namespace_name.clone(), ports, r.tunnel.address.clone(), r.context.clone(), status]
         })
     }
@@ -189,7 +189,7 @@ pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ())
 
 test "a tunnel's row shows where it listens, then why it died" {
     let c = Children { env: [], running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
-    c.records.push(Record { id: 7, context: "k", tunnel: Tunnel { namespace_name: "web", object: "pods/a", pairs: [":80"], address: "localhost" }, since: 0 })
+    c.records.push(Record { id: 7, context: "k", tunnel: Tunnel { namespace_name: "web", object: "pods/a", about: "pod/a", pairs: [":80"], address: "localhost" }, since: 0 })
     assert c.rows()[0].cells[4] == "Opening" && c.rows()[0].cells[1] == ":80"
     hear(mut c.records[0], "Forwarding from 127.0.0.1:4001 -> 80\nForwarding from [::1]:4001 -> 80\n", "")
     assert c.rows()[0].cells[1] == "127.0.0.1:4001 -> 80" && c.rows()[0].cells[4] == "Open"

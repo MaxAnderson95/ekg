@@ -148,7 +148,7 @@ pub fn pair_ports(remote: str, local: str) -> Vec<str> fails { Error } {
     let i: u64 = 0
     for part in remote.split(",") {
         let r = part.trim()
-        if r.is_empty() { fail Error { detail: "which port?" } }
+        if r.is_empty() { fail Error { detail: "Which port?" } }
         let n = std.num.parse_u64(r) ?? 0
         let raw: [u8] = r
         if raw[0] >= '0' && raw[0] <= '9' && (n == 0 || n > 65535) { fail Error { detail: "$r is not a port" } }

@@ -410,7 +410,7 @@ priv fn Actions.accept(mut s: Actions) {
                 .Ok(pairs) => {
                     let t: view ekg.kube.Target = s.targets[0]
                     let address = if d.text(2).is_empty() { "localhost" } else { d.text(2) }
-                    s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), pairs: pairs.clone(), address }))
+                    s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address }))
                     s.say("forwarding to ${t.name}; f lists every port-forward", true)
                 }
                 .Err(e) => { d.reject(0, e.detail); s.dialog = [move d] }

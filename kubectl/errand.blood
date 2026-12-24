@@ -31,8 +31,10 @@ pub struct Ending {
 
 pub struct Tunnel {
     pub namespace_name: str
-    /// `pods/api-0`
+    /// What kubectl is told: `pods/api-0`.
     pub object: str
+    /// What the user is told: `pod/api-0`.
+    pub about: str
     /// `8080:80`, one for each port; an empty local side takes any free port.
     pub pairs: Vec<str>
     pub address: str
@@ -78,7 +80,7 @@ pub fn editor_of(env: Vec<str>) -> str {
 /// Lines of kubectl's that say nothing about what went wrong.
 priv fn is_noise(line: str) -> bool {
     line.is_empty() || line.starts_with("command terminated with exit code") || line.starts_with("Defaulted container")
-        || line.starts_with("If you don't see a command prompt") || line.starts_with("All commands and output from this session")
+        || line.starts_with("If you don't see a command prompt") || line.starts_with("All commands and output from this session") || line.contains("Unable to use a TTY")
 }
 
 pub fn useful_lines(said: str) -> Vec<str> {
@@ -99,8 +101,8 @@ pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
             if e.code != 0 { ("Could not edit ${e.about}", lines) } else { ("", ["edited ${e.about}"]) }
         }
         .Shell | .Attach => {
-            // A shell ends with its last command's code, which is nobody's failure.
-            if e.code == 0 { return ("", []) }
+            // A shell ends with its last command's code, which is nobody's failure, and 130 is Ctrl-C.
+            if e.code == 0 || e.code == 130 { return ("", []) }
             if !lines.is_empty() { return ("${e.about}", lines) }
             if e.visit is .Shell && (e.code == 126 || e.code == 127) && e.seconds < 3 { return ("${e.about}", ["This container has no shell to run."]) }
             ("", [])
