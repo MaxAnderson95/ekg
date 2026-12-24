@@ -7,6 +7,8 @@ namespace ekg.net
 /// Bytes taken off the socket per `pump`, so a huge list can't hold the screen hostage.
 priv const PUMP_BUDGET: u64 = 262_144
 priv const READ_SIZE: u64 = 65_536
+/// The most one TLS record holds, and so the most one read gives.
+priv const RECORD: u64 = 16_384
 priv const STREAM_WINDOW: u32 = 8_388_608
 /// Silence for this long gets a ping, and as long again without an answer ends the connection.
 /// A laptop that slept, or a VPN that dropped, leaves a socket that never reports an error.
@@ -299,23 +301,23 @@ pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool need
     let taken: u64 = 0
     let more = loop {
         if taken >= PUMP_BUDGET { break true }
-        let start = c.rx.len()
-        c.rx.resize(start + READ_SIZE, 0)
-        let step = try { c.tls.read(mut c.rx.slice_mut(start, start + READ_SIZE))? } catch {
+        // Room for many records at once: making it means clearing it.
+        if c.rx.len() < taken + RECORD { c.rx.resize(taken + READ_SIZE, 0) }
+        let step = try { c.tls.read(mut c.rx.slice_mut(taken, c.rx.len()))? } catch {
             tls.Error { detail } => fail Error { detail }
         }
-        let got: u64 = if step is .Done(n) { n } else { 0 }
-        c.rx.truncate(start + got)
         match step {
             .Done(n) => { taken += n; c.heard = now; c.pinged = false }
             .WantRead => break false
             .WantWrite => { c.want_write = true; break false }
             .Closed => {
+                c.rx.truncate(taken)
                 decode(mut c, mut events)?
                 fail Error { detail: "server closed the connection" }
             }
         }
     }
+    c.rx.truncate(taken)
     decode(mut c, mut events)?
     flush(mut c)?
     more
