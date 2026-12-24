@@ -60,7 +60,7 @@ priv fn context_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "contexts", na
 pub fn App.new(config: ekg.kube.Config, settings: ekg.settings.Settings) -> App {
     App {
         catalog: ekg.kube.Catalog.new(), contexts: context_rows(config), sources: config.source_files(), namespace_name: "", settings: settings.clone()
-        actions: Actions { shell_image: settings.shell_image.clone(), shell_namespace: settings.shell_namespace.clone() }
+        actions: Actions { shell_image: settings.shell_image.clone(), shell_namespace: settings.shell_namespace.clone(), forward_address: settings.forward_address.clone() }
     }
 }
 
@@ -399,9 +399,12 @@ priv fn App.act(mut a: App, code: u32, ctrl: bool) -> bool {
     }
     let (which, hidden) = a.pages[top].table.targets(a.feeds[i].rows)
     let marked: Vec<ekg.kube.Row> = []
+    let known: Set<str> = Set.new()
     for r in which {
         // One request shape fits one kind, and a surprise here could delete the wrong thing.
         if a.feeds[i].rows[r].what != a.feeds[i].rows[at].what { a.note = "the marked objects are of different kinds"; return true }
+        // A tree shows what many pods share under each of them.
+        if !known.insert("${a.feeds[i].rows[r].namespace_name}/${a.feeds[i].rows[r].name}") { continue }
         marked.push(a.feeds[i].rows[r].clone())
     }
     a.actions.begin(kind, marked, hidden, a.feeds[i].rows[at], code, ctrl)

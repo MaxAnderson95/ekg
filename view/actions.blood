@@ -33,6 +33,8 @@ pub struct Actions {
     /// What the pod behind a node shell runs, and where.
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
+    /// Where port-forwards listen unless told otherwise.
+    pub forward_address: str = "localhost"
     /// The time of the last frame, in Unix seconds.
     pub now: i64 = 0
     priv plan: Plan = .Delete
@@ -290,7 +292,7 @@ priv fn Actions.ask(mut s: Actions) {
             let d = Dialog.ask("Port-forward to $what", [line, "Several ports go with commas. An empty local port takes any free one."], "Forward")
             d.add_text("Port", remote)
             d.add_text("Local port", local)
-            d.add_text("Address", "localhost")
+            d.add_text("Address", s.forward_address)
             d
         }
         .Copy => transfer_dialog(s.targets[0].label(), s.details[0].running, if s.inside.is_empty() { s.details[0].favourite } else { s.inside })
@@ -342,12 +344,18 @@ priv fn Actions.learned(mut s: Actions) {
     s.ask()
 }
 
+/// Finishes what must not be left behind when the program ends. `is_settled` tells when it is done.
+pub fn Actions.wind_up(mut s: Actions) { s.dialog = []; s.leave_visit() }
+
+/// Whether nothing we asked the server to change is still unanswered.
+pub fn Actions.is_settled(s: Actions) -> bool { s.works.is_empty() && s.visits.is_empty() }
+
 /// Opens a port-forward to the object in question, or answers what is wrong with the ports.
 priv fn Actions.forward(mut s: Actions, remote: str, local: str, address: str) -> Option<str> {
     match try ekg.kube.pair_ports(remote, local) {
         .Ok(pairs) => {
             let t: view ekg.kube.Target = s.targets[0]
-            s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address: if address.is_empty() { "localhost" } else { address.clone() } }))
+            s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address: if address.is_empty() { s.forward_address.clone() } else { address.clone() } }))
             s.say("forwarding ${std.text.join(pairs, ", ")} to ${t.name}; f lists every port-forward", true)
             .None
         }
@@ -676,7 +684,7 @@ pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
 
 /// Forgets questions and answers about a cluster we have left.
-pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), now: s.now } }
+pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, colors: s.colors, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
 
 /// Paints the question, or on the last line how things are going.
 pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {

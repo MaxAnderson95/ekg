@@ -32,6 +32,7 @@ pub struct Settings {
     pub log_time: bool = false
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
+    pub forward_address: str = "localhost"
     /// Percent: warn and critical, for CPU and for memory.
     pub cpu_warn: u64 = 70
     pub cpu_critical: u64 = 90
@@ -98,6 +99,7 @@ pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.F
         s.log_wrap = ekg.doc.flag(d, logger, "textWrap", s.log_wrap)
         s.log_time = ekg.doc.flag(d, logger, "showTime", s.log_time)
         s.shell_image = ekg.doc.text(d, shell, "image", s.shell_image)
+        s.forward_address = ekg.doc.text(d, k, "portForwardAddress", s.forward_address)
         s.shell_namespace = ekg.doc.text(d, shell, "namespace", s.shell_namespace)
         let cpu = ekg.doc.child(d, limits, "cpu")
         let memory = ekg.doc.child(d, limits, "memory")

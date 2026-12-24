@@ -70,6 +70,9 @@ priv fn show_folder(mut app: view.App, path: str) needs { std.sys.Fs, std.sys.En
     app.show_folder(whole, move rows)
 }
 
+/// How long leaving waits for the server's answer to a change.
+priv const LAST_WORDS: u64 = 2_000_000_000
+
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
 priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, flags: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
@@ -86,7 +89,10 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let paints: u64 = 0
     let dirty = true
     let more = false
+    // When to end even if the server still has not answered. 0 until the user wants to leave.
+    let leave_by: u64 = 0
     loop {
+        if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return }
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
             let trouble = if link.problem.is_empty() { "" } else { "${link.problem}, trying again" }
@@ -106,7 +112,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
             count = 2
         }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
-        if children.is_busy() && wait > 50 { wait = 50 }
+        if (children.is_busy() || leave_by != 0) && wait > 50 { wait = 50 }
         // A window-size signal interrupts the wait; the read below then reports the new size.
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), wait) catch { _ => -1 }
         if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
@@ -119,7 +125,11 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
                 match app.on_event(e) {
-                    .Quit => return
+                    .Quit => {
+                        app.actions.wind_up()
+                        if leave_by != 0 || app.actions.is_settled() { return }
+                        leave_by = std.perf.now_ns() + LAST_WORDS
+                    }
                     .Repaint => dirty = true
                     .Context { name } => {
                         link.switch_to(name)
