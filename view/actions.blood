@@ -10,8 +10,9 @@ priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon
 /// one field.
 priv struct Slot { container: str, init: bool, image: str, mixed: bool = false }
 
-/// Changes on their way to the server.
-priv struct Work { plan: Plan, past: str, targets: Vec<ekg.kube.Target>, batch: ekg.kube.Batch }
+/// Changes on their way to the server, and what to say once they are made: `past` the objects
+/// `tail`.
+priv struct Work { plan: Plan, past: str, tail: str = "", targets: Vec<ekg.kube.Target>, batch: ekg.kube.Batch }
 
 /// A pod made for a shell on a node, from asking for it until it is deleted again.
 priv struct Visit {
@@ -350,6 +351,7 @@ priv fn Actions.accept(mut s: Actions) {
     s.dialog = []
     let asks: Vec<ekg.net.Request> = []
     let past = ""
+    let tail = ""
     match s.plan {
         .Delete => {
             let how: str = match d.picked(0) { 0 => "Background", 1 => "Foreground", 2 => "Orphan", _ => "" }
@@ -360,7 +362,8 @@ priv fn Actions.accept(mut s: Actions) {
         .Scale => {
             let .Some(n) = d.number(0) else { d.reject(0, "How many?"); s.dialog = [move d]; return }
             for t in s.targets { asks.push(ekg.kube.scale_request(t, n)) }
-            past = "scaled to $n:"
+            past = "scaled"
+            tail = " to $n"
         }
         .Restart => { for t in s.targets { asks.push(ekg.kube.restart_request(t, std.time.format_rfc3339(std.time.Timestamp { ns: s.now * 1_000_000_000 }))) }; past = "restarted" }
         .Cordon | .Uncordon => { let on = s.plan is .Cordon; for t in s.targets { asks.push(ekg.kube.cordon_request(t, on)) }; past = if on { "cordoned" } else { "uncordoned" } }
@@ -383,7 +386,7 @@ priv fn Actions.accept(mut s: Actions) {
             s.targets = move changed
             past = "set the image of"
         }
-        .Rollback => { let r: view ekg.kube.Revision = s.revisions[d.picked(0)]; asks.push(ekg.kube.rollback_request(r)); past = "went back to revision ${r.number} with" }
+        .Rollback => { let r: view ekg.kube.Revision = s.revisions[d.picked(0)]; asks.push(ekg.kube.rollback_request(r)); past = "rolled back"; tail = " to revision ${r.number}" }
         .Trigger => {
             for i in 0..s.targets.len() {
                 let made: Result<ekg.net.Request, std.json.Bad> = try ekg.kube.trigger_request(s.targets[i], s.bodies[i])
@@ -422,7 +425,7 @@ priv fn Actions.accept(mut s: Actions) {
         }
         .Edit => return
     }
-    s.works.push(Work { plan: s.plan, past, targets: s.targets.clone(), batch: ekg.kube.Batch.new(move asks) })
+    s.works.push(Work { plan: s.plan, past, tail, targets: s.targets.clone(), batch: ekg.kube.Batch.new(move asks) })
 }
 
 priv fn Actions.start_visit(mut s: Actions, image: str, namespace_name: str) {
@@ -546,7 +549,7 @@ priv fn Actions.report(mut s: Actions, w: Work) {
         s.tell(if w.targets.len() == 1 { "Refused: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} refused" }, move lines)
         return
     }
-    let line = "${w.past} ${subject(w.targets)}"
+    let line = "${w.past} ${subject(w.targets)}${w.tail}"
     if w.plan is .Trigger && w.targets.len() == 1 { line = "started job ${made_name(w.batch.replies[0].body).1}" }
     if w.plan is .Restart | .Image | .Rollback {
         for r in w.batch.replies { if is_paused(r.body) { line.push("; its rollouts are paused, so no pod changes until they resume"); break } }

@@ -166,8 +166,8 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid) {
     let inner = w - 4
     let text: Vec<str> = []
     for line in d.lines { text.append_move(wrap(line, inner)) }
-    // Title, blank, text, blank and fields, blank and problem or buttons, all inside a border.
-    let extra: u64 = 6 + if d.fields.is_empty() { 0 } else { d.fields.len() + 1 }
+    // Title, blank, text, blank, fields, blank or the problem, buttons, blank, border.
+    let extra: u64 = 6 + d.fields.len() + if d.fields.is_empty() || text.is_empty() { 0 } else { 1 }
     let room = if g.rows > extra + 1 { g.rows - extra } else { 1 }
     if text.len() > room {
         let hidden = text.len() - room + 1
@@ -186,7 +186,7 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid) {
     let _ = terminal.put_str_clipped(mut g, x + 2, y, inner, " ${d.title} ", terminal.style_full(p.strong, ground, terminal.ATTR_BOLD))
     let at = y + 2
     for line in text { let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, line, plain); at += 1 }
-    if !d.fields.is_empty() { at += 1 }
+    if !d.fields.is_empty() && !text.is_empty() { at += 1 }
 
     let label_w: u64 = 0
     for f in d.fields { if !(f.kind is .Check) && f.label.str_width() > label_w { label_w = f.label.str_width() } }
