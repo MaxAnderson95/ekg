@@ -21,6 +21,7 @@ priv struct Record {
 }
 
 pub linear struct Children {
+    priv config: ekg.kube.Config
     priv env: Vec<str>
     priv running: Vec<Running>
     priv records: Vec<Record>
@@ -30,7 +31,7 @@ pub linear struct Children {
 pub fn Children.new(config: ekg.kube.Config) -> Children {
     let env = config.child_env()
     env.push("KUBE_EDITOR=${editor_of(env)}")
-    Children { env: move env, running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
+    Children { config: config.clone(), env: move env, running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
 }
 
 pub fn Children.close(move c: Children) needs { std.sys.Process } {
@@ -55,7 +56,9 @@ priv fn why_not(e: std.sys.IoError) -> str { if e.kind is .NotFound { "kubectl i
 
 pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
-    for a in ["-c", LEASH, "sh", "--context", context.clone(), "port-forward", "-n", t.namespace_name.clone(), "--address", t.address.clone(), t.object.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ["-c", LEASH, "sh"] { std.sys.arg(mut cmd, a) }
+    for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) }
+    for a in ["port-forward", "-n", t.namespace_name.clone(), "--address", t.address.clone(), t.object.clone()] { std.sys.arg(mut cmd, a) }
     for p in t.pairs { std.sys.arg(mut cmd, p) }
     cmd.env = .Some(c.env.clone())
     let record = Record { id: c.next_id, context: context.clone(), tunnel: t.clone(), since: now }
@@ -143,7 +146,7 @@ pub fn Children.rows(c: Children) -> Vec<ekg.kube.Row> {
 /// second so that the connection stays alive. The caller has already left the screen.
 pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ()) -> Ending needs { std.sys.Process, std.sys.Stdio, std.sys.ProcSys } {
     let cmd = std.sys.command("kubectl")
-    for a in ["--context", context.clone()] { std.sys.arg(mut cmd, a) }
+    for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) }
     for a in s.args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(c.env.clone())
     let ending = Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: "" }
@@ -188,7 +191,7 @@ pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ())
 }
 
 test "a tunnel's row shows where it listens, then why it died" {
-    let c = Children { env: [], running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
+    let c = Children { config: ekg.kube.Config.empty(), env: [], running: std.Vec.new_linear<Running>(), records: [], next_id: 1 }
     c.records.push(Record { id: 7, context: "k", tunnel: Tunnel { namespace_name: "web", object: "pods/a", about: "pod/a", pairs: [":80"], address: "localhost" }, since: 0 })
     assert c.rows()[0].cells[4] == "Opening" && c.rows()[0].cells[1] == ":80"
     hear(mut c.records[0], "Forwarding from 127.0.0.1:4001 -> 80\nForwarding from [::1]:4001 -> 80\n", "")

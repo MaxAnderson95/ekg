@@ -116,17 +116,11 @@ priv fn brief(v: std.json.Value) -> str {
         for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(if item.is_object() { "(${brief(item)})" } else { brief(item) }) } }
         return std.text.join(out, ", ")
     }
-    for key in keys(v) {
+    for key in ekg.doc.keys(v) {
         let .Some(item) = v.get_view(key) else { continue }
         out.push(if is_simple(item) { "$key=${brief(item)}" } else { "$key=(${brief(item)})" })
     }
     std.text.join(out, ", ")
-}
-
-priv fn keys(v: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    if v is .Object { keys, .. } { for i in 0..v.len() { out.push(keys[i].clone()) } }
-    out
 }
 
 priv fn say(v: std.json.Value, path: str) -> str { if look(v, path) is .Some(found) { brief(found) } else { "" } }
@@ -139,7 +133,7 @@ priv fn len_of(v: std.json.Value, path: str) -> u64 { if look(v, path) is .Some(
 priv fn listed(v: std.json.Value, path: str, between: str, without: str) -> str {
     let .Some(found) = look(v, path) else { return "" }
     let out: Vec<str> = []
-    for key in keys(found) { if key != without && found.get_view(key) is .Some(item) { out.push("$key$between${brief(item)}") } }
+    for key in ekg.doc.keys(found) { if key != without && found.get_view(key) is .Some(item) { out.push("$key$between${brief(item)}") } }
     std.text.join(out, "\n")
 }
 
@@ -192,7 +186,7 @@ priv fn table_keys(v: std.json.Value) -> Vec<str> {
     for i in 0..v.len() {
         let .Some(item) = v.at_view(i) else { continue }
         if !item.is_object() { return [] }
-        for key in keys(item) {
+        for key in ekg.doc.keys(item) {
             if item.get_view(key) is .Some(cell) && (cell.is_object() || cell.is_array() && cell.at_view(0) is .Some(inner) && !is_simple(inner) || brief(cell).len() > 60 || brief(cell).contains("\n")) { return [] }
             if !head.contains(key) { head.push(key.clone()) }
         }
@@ -250,7 +244,7 @@ priv fn Sheet.nest(mut s: Sheet, depth: u64, key: str, name: str, v: std.json.Va
 /// Plain members first, so that they aren't lost between the nested ones.
 priv fn Sheet.members(mut s: Sheet, depth: u64, v: std.json.Value, raw_names: bool) {
     for nested in [false, true] {
-        for key in keys(v) {
+        for key in ekg.doc.keys(v) {
             let .Some(item) = v.get_view(key) else { continue }
             let deep = item.is_object() || item.is_array() && item.at_view(0) is .Some(first) && !is_simple(first) || item.as_str_view() is .Some(t) && t.contains("\n")
             if deep == nested { s.nest(depth, key, if raw_names { key.clone() } else { spelled(key) }, item) }
@@ -337,7 +331,7 @@ priv fn command_text(v: std.json.Value) -> str {
 }
 
 priv fn Sheet.container_state(mut s: Sheet, key: str, v: std.json.Value) {
-    for kind in keys(v) {
+    for kind in ekg.doc.keys(v) {
         let .Some(at) = v.get_view(kind) else { continue }
         let reason = say(at, "reason")
         let words = if kind == "running" { "Running since ${s.moment(say(at, "startedAt"))}" } else if kind == "waiting" { if reason.is_empty() { "Waiting" } else { reason.clone() } } else {
@@ -439,7 +433,7 @@ priv fn projected_text(v: std.json.Value) -> str {
     if look(v, "sources") is .Some(all) {
         for i in 0..all.len() {
             let .Some(source) = all.at_view(i) else { continue }
-            for key in keys(source) { out.push("${std.text.ascii_lower_str(spelled(key))} ${say(source, "$key.name")}".trim().clone()) }
+            for key in ekg.doc.keys(source) { out.push("${std.text.ascii_lower_str(spelled(key))} ${say(source, "$key.name")}".trim().clone()) }
         }
     }
     "of ${std.text.join(out, ", ")}"
@@ -450,7 +444,7 @@ priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
         s.heading(0, "Volumes")
         for i in 0..all.len() {
             let .Some(v) = all.at_view(i) else { continue }
-            for key in keys(v) {
+            for key in ekg.doc.keys(v) {
                 let .Some(source) = v.get_view(key) else { continue }
                 if key == "name" { continue }
                 let what = say(v, "$key.${match key { "secret" => "secretName", "persistentVolumeClaim" => "claimName", "hostPath" => "path", "nfs" => "path", _ => "name" }}")
@@ -556,7 +550,7 @@ priv fn service(mut s: Sheet, o: std.json.Value) {
 
 priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     let roles: Vec<str> = []
-    if look(o, "metadata.labels") is .Some(labels) { for key in keys(labels) { if key.starts_with("node-role.kubernetes.io/") { roles.push(key[24..key.len()].clone()) } } }
+    if look(o, "metadata.labels") is .Some(labels) { for key in ekg.doc.keys(labels) { if key.starts_with("node-role.kubernetes.io/") { roles.push(key[24..key.len()].clone()) } } }
     s.pair(0, "Roles", std.text.join(roles, ", "))
     if say(o, "spec.unschedulable") == "true" { s.toned(0, "Scheduling", "off: cordoned", s.p.busy) }
     let taints: Vec<str> = []
@@ -569,7 +563,7 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     s.heading(0, "Resources")
     let rows: Vec<Vec<str>> = []
     if look(o, "status.capacity") is .Some(all) {
-        for key in keys(all) {
+        for key in ekg.doc.keys(all) {
             let row: Vec<str> = [key.clone(), say(all, key), if look(o, "status.allocatable") is .Some(a) { say(a, key) } else { "" }]
             let most = ekg.kube.milli.parse(row[2])
             for sum in r.sums {
@@ -607,7 +601,7 @@ priv fn secret(mut s: Sheet, o: std.json.Value, decoded: bool) {
     s.pair(0, "Type", say(o, "type"))
     let .Some(data) = look(o, "data") else { return }
     s.heading(0, "Data")
-    for key in keys(data) {
+    for key in ekg.doc.keys(data) {
         let bytes = plain_bytes(say(data, key))
         let words: Option<str> = try { .Some(bytes.to_str()?) } catch { _ => .None }
         if !decoded || words is .None { s.pair(1, key, bytes_text(bytes.len())); continue }
@@ -620,11 +614,11 @@ priv fn secret(mut s: Sheet, o: std.json.Value, decoded: bool) {
 priv fn config_map(mut s: Sheet, o: std.json.Value) {
     if look(o, "data") is .Some(data) {
         s.heading(0, "Data")
-        for key in keys(data) { s.heading(1, key); s.block(2, say(data, key)) }
+        for key in ekg.doc.keys(data) { s.heading(1, key); s.block(2, say(data, key)) }
     }
     if look(o, "binaryData") is .Some(data) {
         s.heading(0, "Binary data")
-        for key in keys(data) { s.pair(1, key, bytes_text(plain_bytes(say(data, key)).len())) }
+        for key in ekg.doc.keys(data) { s.pair(1, key, bytes_text(plain_bytes(say(data, key)).len())) }
         s.flush()
     }
 }
@@ -659,7 +653,7 @@ priv fn backend_text(v: std.json.Value, path: str) -> str {
 
 priv fn anything(mut s: Sheet, o: std.json.Value) {
     let waiting: Vec<str> = []
-    for key in keys(o) {
+    for key in ekg.doc.keys(o) {
         if key == "apiVersion" || key == "kind" || key == "metadata" { continue }
         let .Some(item) = o.get_view(key) else { continue }
         // How it is doing comes before the details.

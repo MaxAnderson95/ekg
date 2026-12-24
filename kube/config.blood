@@ -145,6 +145,19 @@ pub fn Config.namespace_of(c: Config, name: str) -> str {
     c.contexts[i].namespace_name.clone()
 }
 
+pub fn Config.empty() -> Config { Config {} }
+
+/// What a kubectl needs on its command line to go where we are, as whom we are.
+pub fn Config.kubectl_flags(c: Config, context: str) -> Vec<str> {
+    let out: Vec<str> = ["--context", context.clone()]
+    let o: view Overrides = c.overrides
+    let pairs: Vec<(str, str)> = [("--cluster", o.cluster.clone()), ("--user", o.user.clone()), ("--token", o.token.clone()), ("--as", o.act_as.clone())]
+    for pair in pairs { if !pair.1.is_empty() { out.push(pair.0.clone()); out.push(pair.1.clone()) } }
+    for g in o.act_groups { out.push("--as-group"); out.push(g.clone()) }
+    if o.insecure { out.push("--insecure-skip-tls-verify") }
+    out
+}
+
 /// The environment for a kubectl that has to see the same contexts we do.
 pub fn Config.child_env(c: Config) -> Vec<str> {
     let out: Vec<str> = ["KUBECONFIG=${c.source}"]

@@ -22,6 +22,9 @@ pub fn Kind.path(k: Kind, namespace_name: str) -> str {
     if k.namespaced && !namespace_name.is_empty() { "$root/namespaces/$namespace_name/${k.plural}" } else { "$root/${k.plural}" }
 }
 
+/// `apps/v1/deployments`, the way K9s writes kinds.
+pub fn Kind.whole(k: Kind) -> str { if k.group.is_empty() { "${k.version}/${k.plural}" } else { "${k.group}/${k.version}/${k.plural}" } }
+
 pub fn Kind.can(k: Kind, verb: str) -> bool { for v in k.verbs { if v == verb { return true } } else { false } }
 
 pub struct Catalog {
@@ -111,11 +114,7 @@ priv fn nickname(word: str) -> str {
 /// The kind a word names: plural, singular, short name or kind, alone or as `plural.group`.
 pub fn Catalog.find(c: Catalog, typed: str) -> Option<Kind> {
     if typed.contains("/") {
-        // K9s writes kinds as `v1/pods` and `apps/v1/deployments`.
-        for k in c.kinds {
-            let whole = if k.group.is_empty() { "${k.version}/${k.plural}" } else { "${k.group}/${k.version}/${k.plural}" }
-            if whole == typed { return .Some(k.clone()) }
-        }
+        for k in c.kinds { if k.whole() == typed { return .Some(k.clone()) } }
         return .None
     }
     let word = nickname(std.text.ascii_lower_str(typed))
