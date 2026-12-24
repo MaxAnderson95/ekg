@@ -1,0 +1,268 @@
+/// One HTTP/2 connection to an API server that never blocks its caller.
+///
+/// The owner polls `fd` for what `wants_write` says, calls `pump`, and reads the events it
+/// appended. Every list, watch and log follow shares this connection as its own stream.
+namespace hound.net
+
+/// Bytes taken off the socket per `pump`, so a huge list can't hold the screen hostage.
+priv const PUMP_BUDGET: u64 = 262_144
+priv const READ_SIZE: u64 = 65_536
+priv const STREAM_WINDOW: u32 = 8_388_608
+
+pub struct Error { pub detail: str }
+
+pub enum Event {
+    Head { stream: u32, status: u16, gzip: bool }
+    Data { stream: u32, bytes: Vec<u8> }
+    End { stream: u32 }
+    /// The server dropped this one stream; the connection lives on.
+    Reset { stream: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Dialing, Handshaking, Open }
+
+pub struct Request {
+    pub method: str = "GET"
+    pub path: str
+    pub accept: str = "application/json"
+    pub content_type: str = ""
+    pub body: str = ""
+}
+
+pub linear struct Client {
+    priv fd: std.os.Fd
+    priv tls: tls.Session
+    priv h2: http.H2Conn
+    priv phase: Phase
+    priv rx: std.bytes.Bytes
+    priv at: u64
+    priv tx: std.bytes.Bytes
+    priv sent: u64
+    priv want_write: bool
+    priv authority: str
+    priv token: str
+}
+
+pub struct Target {
+    pub host: str
+    pub port: u16
+    pub token: str = ""
+    pub tls: tls.Config
+}
+
+priv fn io_error(what: str, e: std.sys.IoError) -> Error {
+    let reason: str = match e.kind {
+        .Other { code } => if code == std.os.ECONNREFUSED { "connection refused" } else { std.os.Errno.message(std.os.Errno { code }) }
+        .TimedOut => "timed out"
+        .Denied => "not permitted"
+        k => "$k"
+    }
+    Error { detail: "$what: $reason" }
+}
+
+priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    let names: Vec<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) { [host.clone()] } else {
+        try { std.sys.Dns.resolve(host)? } catch { _ => fail Error { detail: "cannot resolve $host" } }
+    }
+    // IPv4 first: clusters that publish both families are reliably reachable on it.
+    let six: Option<std.sys.Ipv6Addr> = .None
+    for name in names {
+        match try std.sys.IpAddr.parse(name) {
+            .Ok(ip) => match ip {
+                .V4(v4) => return std.sys.SocketAddr.v4(v4, port)
+                .V6(v6) => { if six is .None { six = .Some(v6) } }
+            }
+            .Err(_) => {}
+        }
+    }
+    let .Some(v6) = six else { fail Error { detail: "cannot resolve $host" } }
+    std.sys.SocketAddr.v6(v6, port)
+}
+
+/// Starts the connection and returns at once; `pump` finishes the handshake. Requests may be
+/// queued straight away.
+pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, std.sys.Dns, tls.Native } fails { Error } {
+    let addr = address_of(target.host, target.port)?
+    let started = try { std.sys.Net.connect_start(addr)? } catch {
+        e => fail io_error("${target.host}:${target.port}", e)
+    }
+    let phase: Phase = .Dialing
+    let fd = match move started {
+        .Connected { fd } => { phase = .Handshaking; move fd }
+        .InProgress { fd } => move fd
+    }
+    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let opened: Result<tls.Session, tls.Error> = try tls.Session.open(raw, target.tls)
+    let session = match move opened {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { detail: e.detail.clone() }
+        }
+    }
+    let tx = std.bytes.Bytes.new()
+    let config = http.H2Config.streaming()
+    config.initial_stream_window = STREAM_WINDOW
+    let h2 = http.H2Conn.open(.Client, config, mut tx)
+    Client {
+        fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
+        want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone()
+    }
+}
+
+pub fn Client.raw_fd(c: Client) -> i32 { std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(c.fd)) }
+
+/// Whether the owner should wait for the socket to take bytes as well as to have some.
+pub fn Client.wants_write(c: Client) -> bool { c.want_write }
+
+pub fn Client.is_open(c: Client) -> bool { c.phase is .Open }
+
+/// Queues a request and answers its stream. The bytes leave on the next `pump`.
+pub fn Client.send(mut c: Client, r: Request) -> u32 fails { Error } {
+    let headers: Vec<http.H2Field> = []
+    let method: [u8] = r.method
+    let path: [u8] = r.path
+    let authority: [u8] = c.authority
+    headers.push(http.H2Field.new(b":method", method))
+    headers.push(http.H2Field.new(b":scheme", b"https"))
+    headers.push(http.H2Field.new(b":authority", authority))
+    headers.push(http.H2Field.new(b":path", path))
+    let accept: [u8] = r.accept
+    headers.push(http.H2Field.new(b"accept", accept))
+    headers.push(http.H2Field.new(b"user-agent", b"hound"))
+    if !c.token.is_empty() {
+        let bearer: str = "Bearer ${c.token}"
+        let value: [u8] = bearer
+        let field = http.H2Field.new(b"authorization", value)
+        field.never_index = true
+        headers.push(move field)
+    }
+    if !r.content_type.is_empty() {
+        let kind: [u8] = r.content_type
+        headers.push(http.H2Field.new(b"content-type", kind))
+    }
+    let bodyless = r.body.is_empty()
+    let id = c.h2.open_stream(move headers, bodyless, mut c.tx) catch { _ => fail Error { detail: "too many requests in flight" } }
+    if !bodyless {
+        let body: [u8] = r.body
+        c.h2.send_data(id, body, true, mut c.tx) catch { _ => fail Error { detail: "request too large" } }
+    }
+    c.want_write = true
+    id
+}
+
+/// Stops caring about a stream: a watch whose view is gone, a log follow that ended.
+pub fn Client.cancel(mut c: Client, stream: u32) {
+    c.h2.cancel(stream, mut c.tx)
+    c.want_write = true
+}
+
+priv fn flush(mut c: Client) needs { tls.Native } fails { Error } {
+    while c.sent < c.tx.len() {
+        match c.tls.write(c.tx.view_range(c.sent, c.tx.len())) catch { tls.Error { detail } => fail Error { detail } } {
+            .Done(n) => c.sent += n
+            .WantRead => return
+            .WantWrite => { c.want_write = true; return }
+            .Closed => fail Error { detail: "server closed the connection" }
+        }
+    }
+    c.tx.clear()
+    c.sent = 0
+}
+
+priv fn status_of(headers: Vec<http.H2Field>) -> (u16, bool) {
+    let status: u16 = 0
+    let gzip = false
+    for h in headers {
+        if h.named(":status") {
+            for b in h.value { if b >= '0' && b <= '9' { status = status * 10 + (b - '0').to_u16() } }
+        }
+        if h.named("content-encoding") { gzip = std.bytes.eq(h.value, b"gzip") }
+    }
+    (status, gzip)
+}
+
+priv fn decode(mut c: Client, mut events: Vec<Event>) fails { Error } {
+    while c.at < c.rx.len() {
+        let got = c.h2.receive_stream(c.rx.view_of(), mut c.at, mut c.tx) catch {
+            http.H2Error { stream, code } => {
+                if stream == 0 { fail Error { detail: "HTTP/2 error: ${code.to_u32()}" } }
+                events.push(.Reset { stream })
+                continue
+            }
+        }
+        let .Some(event) = move got else { continue }
+        match move event {
+            .Headers { stream, headers, end_stream } => {
+                let (status, gzip) = status_of(headers)
+                events.push(.Head { stream, status, gzip })
+                if end_stream { events.push(.End { stream }) }
+            }
+            .Data { stream, bytes, end_stream } => {
+                let n = bytes.len()
+                if n > 0 {
+                    c.h2.release_stream_capacity_lazy(stream, n, mut c.tx) catch { _ => {} }
+                    events.push(.Data { stream, bytes: move bytes })
+                }
+                if end_stream { events.push(.End { stream }) }
+            }
+            .Trailers { stream, .. } => events.push(.End { stream })
+            .Reset { stream, .. } => events.push(.Reset { stream })
+            .Informational { .. } => {}
+            // The server is going away; its open streams still finish, then the socket closes.
+            .GoAway { .. } => {}
+        }
+    }
+    c.rx.clear()
+    c.at = 0
+}
+
+/// Moves whatever can move without waiting. Answers whether more input may already be waiting,
+/// in which case the owner should come back without polling.
+pub fn Client.pump(mut c: Client, mut events: Vec<Event>) -> bool needs { std.sys.Net, tls.Native } fails { Error } {
+    c.want_write = false
+    if c.phase is .Dialing {
+        std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(c.authority, e) }
+        c.phase = .Handshaking
+    }
+    if c.phase is .Handshaking {
+        match c.tls.handshake() catch { tls.Error { detail } => fail Error { detail } } {
+            .Done(_) => c.phase = .Open
+            .WantRead => return false
+            .WantWrite => { c.want_write = true; return false }
+            .Closed => fail Error { detail: "server closed the connection during the TLS handshake" }
+        }
+    }
+    flush(mut c)?
+    let taken: u64 = 0
+    let more = loop {
+        if taken >= PUMP_BUDGET { break true }
+        let start = c.rx.len()
+        c.rx.resize(start + READ_SIZE, 0)
+        let step = try { c.tls.read(mut c.rx.slice_mut(start, start + READ_SIZE))? } catch {
+            tls.Error { detail } => fail Error { detail }
+        }
+        let got: u64 = if step is .Done(n) { n } else { 0 }
+        c.rx.truncate(start + got)
+        match step {
+            .Done(n) => taken += n
+            .WantRead => break false
+            .WantWrite => { c.want_write = true; break false }
+            .Closed => {
+                decode(mut c, mut events)?
+                fail Error { detail: "server closed the connection" }
+            }
+        }
+    }
+    decode(mut c, mut events)?
+    flush(mut c)?
+    more
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, tls.Native } {
+    let Client { fd, tls, token, .. } = move c
+    token.zeroize()
+    tls.close()
+    std.sys.Net.close_quiet(move fd)
+}

@@ -1,0 +1,233 @@
+/// kubeconfig: which clusters there are, and how to prove who we are to each.
+namespace hound.kube
+
+pub struct Error { pub detail: str }
+
+pub struct Context {
+    pub name: str
+    pub cluster: str
+    pub user: str
+    pub namespace_name: str
+}
+
+priv struct Cluster {
+    server: str
+    ca: str
+    ca_file: str
+    insecure: bool
+    tls_name: str
+}
+
+priv struct ExecPlugin {
+    command: str
+    args: Vec<str>
+    env: Vec<(str, str)>
+    api_version: str
+}
+
+priv struct User {
+    token: str
+    token_file: str
+    cert: str
+    cert_file: str
+    key: str
+    key_file: str
+    exec: Option<ExecPlugin>
+}
+
+pub struct Config {
+    pub contexts: Vec<Context> = []
+    pub current: str = ""
+    priv clusters: Map<str, Cluster> = Map.new()
+    priv users: Map<str, User> = Map.new()
+}
+
+/// What `connect` needs, with credentials already fetched.
+pub struct Access {
+    pub target: hound.net.Target
+    /// When a plugin's credential stops working, in Unix seconds; 0 when it never says.
+    pub expires: i64 = 0
+}
+
+priv fn text(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> str {
+    let .Some(map) = at else { return "" }
+    let .Some(node) = d.get(map, key) else { return "" }
+    if d.is_null(node) { return "" }
+    d.as_str(node) ?? ""
+}
+
+priv fn child(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
+    let .Some(map) = at else { return .None }
+    let .Some(node) = d.get(map, key) else { return .None }
+    if d.is_null(node) { .None } else { .Some(node) }
+}
+
+priv fn items(d: yaml.Doc, at: Option<yaml.NodeId>, key: str) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let .Some(list) = child(d, at, key) else { return out }
+    for i in 0..d.child_count(list) { if d.at(list, i) is .Some(n) { out.push(n) } }
+    out
+}
+
+/// PEM text out of a `*-data` field.
+priv fn decoded(value: str) -> str {
+    if value.is_empty() { return "" }
+    let raw: [u8] = value
+    let bytes = std.enc.base64_decode_vec(raw, .Standard) ?? []
+    bytes.into_str() ?? ""
+}
+
+/// Paths in a kubeconfig are relative to the file that names them.
+priv fn beside(dir: str, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(dir, path) }
+}
+
+priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
+    let d = yaml.parse(body) catch { yaml.Error { line, msg, .. } => fail Error { detail: "kubeconfig line $line: $msg" } }
+    let root = d.root_id()
+    if c.current.is_empty() { c.current = text(d, root, "current-context") }
+    for n in items(d, root, "clusters") {
+        let name = text(d, .Some(n), "name")
+        if c.clusters.contains(name) { continue }
+        let at = child(d, .Some(n), "cluster")
+        c.clusters.insert(name, Cluster {
+            server: text(d, at, "server"), ca: decoded(text(d, at, "certificate-authority-data"))
+            ca_file: beside(dir, text(d, at, "certificate-authority")), insecure: text(d, at, "insecure-skip-tls-verify") == "true"
+            tls_name: text(d, at, "tls-server-name")
+        })
+    }
+    for n in items(d, root, "users") {
+        let name = text(d, .Some(n), "name")
+        if c.users.contains(name) { continue }
+        let at = child(d, .Some(n), "user")
+        let exec: Option<ExecPlugin> = .None
+        let plugin = child(d, at, "exec")
+        if plugin is .Some(_) {
+            let args: Vec<str> = []
+            for a in items(d, plugin, "args") { args.push(d.as_str(a) ?? "") }
+            let env: Vec<(str, str)> = []
+            for e in items(d, plugin, "env") { env.push((text(d, .Some(e), "name"), text(d, .Some(e), "value"))) }
+            exec = .Some(ExecPlugin { command: text(d, plugin, "command"), args, env, api_version: text(d, plugin, "apiVersion") })
+        }
+        c.users.insert(name, User {
+            token: text(d, at, "token"), token_file: beside(dir, text(d, at, "tokenFile"))
+            cert: decoded(text(d, at, "client-certificate-data")), cert_file: beside(dir, text(d, at, "client-certificate"))
+            key: decoded(text(d, at, "client-key-data")), key_file: beside(dir, text(d, at, "client-key")), exec: move exec
+        })
+    }
+    for n in items(d, root, "contexts") {
+        let name = text(d, .Some(n), "name")
+        if c.find(name) is .Some(_) { continue }
+        let at = child(d, .Some(n), "context")
+        c.contexts.push(Context {
+            name, cluster: text(d, at, "cluster"), user: text(d, at, "user"), namespace_name: text(d, at, "namespace")
+        })
+    }
+}
+
+pub fn Config.find(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.contexts.len() { if c.contexts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reads every file `$KUBECONFIG` names, or `~/.kube/config`. The first file to name something
+/// wins, as in kubectl.
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let listed = std.sys.Env.var("KUBECONFIG") ?? ""
+    let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
+    let c = Config {}
+    let read: u64 = 0
+    for f in files {
+        if f.is_empty() { continue }
+        let body = std.sys.Fs.read_text(f) catch { _ => continue }
+        merge(mut c, body, std.path.parent(f) ?? ".")?
+        read += 1
+    }
+    if read == 0 { fail Error { detail: "no kubeconfig at ${std.text.join(files, ", ")}" } }
+    if c.contexts.is_empty() { fail Error { detail: "the kubeconfig has no contexts" } }
+    c
+}
+
+priv fn read_pem(inline: str, file: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !inline.is_empty() || file.is_empty() { return inline.clone() }
+    std.sys.Fs.read_text(file) catch { _ => fail Error { detail: "cannot read $file" } }
+}
+
+priv struct Credential { token: str, cert: str, key: str, expires: i64 }
+
+/// Runs a credential plugin (`aws eks get-token`, `kubelogin`, ...) and reads its answer.
+priv fn run_plugin(p: ExecPlugin, cluster: Cluster) -> Credential needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(p.command)
+    for a in p.args { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? ""
+        let value = entry.value.to_str() ?? ""
+        if !name.is_empty() { env.push("$name=$value") }
+    }
+    for pair in p.env { env.push("${pair.0}=${pair.1}") }
+    let info = "{\"apiVersion\":\"${p.api_version}\",\"kind\":\"ExecCredential\",\"spec\":{\"interactive\":false,\"cluster\":{\"server\":${std.json.encode(cluster.server)}}}}"
+    env.push("KUBERNETES_EXEC_INFO=$info")
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail Error { detail: "cannot run credential plugin ${p.command}" } }
+    if !(out.status is .Code { code: 0 }) {
+        let lines = out.stderr.trim().lines()
+        let last: str = lines.pop() ?? "no output"
+        fail Error { detail: "${p.command}: $last" }
+    }
+    let raw: [u8] = out.stdout
+    try {
+        let status = std.json.Cursor.new(raw).field("status")?
+        let stamp = status.str_or("expirationTimestamp", "")?
+        let expires: i64 = if stamp.is_empty() { 0 } else { (std.time.parse_rfc3339(stamp) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000 }
+        Credential {
+            token: status.str_or("token", "")?, cert: status.str_or("clientCertificateData", "")?
+            key: status.str_or("clientKeyData", "")?, expires
+        }
+    } catch { std.json.Bad { .. } => fail Error { detail: "${p.command}: not an ExecCredential" } }
+}
+
+/// `https://host:port/path` as its parts.
+priv fn split_server(server: str) -> (str, u16) fails { Error } {
+    let rest = std.text.strip_prefix(server, "https://") catch { _ => fail Error { detail: "$server: only https servers are supported" } }
+    let end = rest.find("/") catch { _ => rest.len() }
+    let authority = rest[0..end].clone()
+    let colon = std.text.rfind(authority, ":") catch { _ => return (authority, 443) }
+    if authority.ends_with("]") { return (authority, 443) }
+    let port = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 443
+    let host = ""
+    for c in authority[0..colon].chars() { if c != '[' && c != ']' { std.text.push_scalar(mut host, c) } }
+    (host, port.to_u16())
+}
+
+/// Resolves a context to an address and credentials. May run a credential plugin, so it can take
+/// a while.
+pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let .Some(i) = c.find(name) else { fail Error { detail: "no context named $name" } }
+    let ctx: view Context = c.contexts[i]
+    let .Some(cluster) = c.clusters.get_view(ctx.cluster) else { fail Error { detail: "context $name: no cluster ${ctx.cluster}" } }
+    let (host, port) = split_server(cluster.server)?
+    let cert = ""
+    let key = ""
+    let token = ""
+    let expires: i64 = 0
+    if c.users.get_view(ctx.user) is .Some(user) {
+        cert = read_pem(user.cert, user.cert_file)?
+        key = read_pem(user.key, user.key_file)?
+        token = if user.token.is_empty() { read_pem("", user.token_file)?.trim() } else { user.token.clone() }
+        if user.exec is .Some(plugin) {
+            let got = run_plugin(plugin, cluster)?
+            cert = got.cert.clone()
+            key = got.key.clone()
+            token = got.token.clone()
+            expires = got.expires
+        }
+    }
+    let tls = hound.net.tls.Config {
+        ca: read_pem(cluster.ca, cluster.ca_file)?, cert, key
+        server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure
+    }
+    Access { target: hound.net.Target { host, port, token, tls: move tls }, expires }
+}

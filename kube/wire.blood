@@ -1,0 +1,83 @@
+/// Reads protobuf messages in place. Kubernetes objects are skimmed for a few fields, so there
+/// is no schema here, only the wire format; damaged input ends the walk early.
+namespace hound.kube.wire
+
+/// One field: `value` for numbers, `bytes` for strings and nested messages.
+@derive(Copy)
+pub struct Field {
+    pub num: u32
+    pub value: u64
+    pub bytes: [u8]
+}
+
+/// The base-128 number at `at`, which moves past it.
+pub fn varint(src: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < src.len() && shift < 64 {
+        let b = src[at].to_u64()
+        at += 1
+        if shift == 63 && b > 1 { return .None }
+        out = out | ((b & 0x7f) << shift)
+        if b < 0x80 { return .Some(out) }
+        shift += 7
+    }
+    .None
+}
+
+/// The field at `at`, which moves past it; `None` at the end.
+pub fn next(src: [u8], mut at: u64) -> Option<Field> from { src } {
+    let .Some(tag) = varint(src, mut at) else { return .None }
+    let num = (tag >> 3).to_u32()
+    let none: [u8] = src[0..0]
+    match tag & 7 {
+        0 => {
+            let .Some(value) = varint(src, mut at) else { return .None }
+            .Some(Field { num, value, bytes: none })
+        }
+        1 => {
+            if at + 8 > src.len() { return .None }
+            at += 8
+            .Some(Field { num, value: 0, bytes: src[at - 8..at] })
+        }
+        2 => {
+            let .Some(len) = varint(src, mut at) else { return .None }
+            if len > src.len() - at { return .None }
+            at += len
+            .Some(Field { num, value: 0, bytes: src[at - len..at] })
+        }
+        5 => {
+            if at + 4 > src.len() { return .None }
+            at += 4
+            .Some(Field { num, value: 0, bytes: src[at - 4..at] })
+        }
+        _ => .None
+    }
+}
+
+/// The first field `num` of a message, empty when absent.
+pub fn first(src: [u8], num: u32) -> [u8] from { src } {
+    let at: u64 = 0
+    while next(src, mut at) is .Some(f) { if f.num == num { return f.bytes } }
+    src[0..0]
+}
+
+pub fn number(src: [u8], num: u32) -> i64 {
+    let at: u64 = 0
+    while next(src, mut at) is .Some(f) { if f.num == num { return f.value.to_i64() } }
+    0
+}
+
+pub fn text(src: [u8]) -> str { std.text.from_utf8_lossy(src) }
+
+test "walks nested fields and stops at damage" {
+    // 1: 150, 2: "hi", then a length that runs off the end.
+    let src: [u8] = b"\x08\x96\x01\x12\x02hi\x1a\x7f"
+    let at: u64 = 0
+    let one = next(src, mut at)
+    assert one is .Some(f) && f.num == 1 && f.value == 150
+    assert text(first(src, 2)) == "hi"
+    assert number(src, 1) == 150
+    let _ = next(src, mut at)
+    assert next(src, mut at) is .None
+}
