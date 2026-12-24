@@ -1,0 +1,170 @@
+/// How cells compare: by what they mean, not by how they are spelled.
+namespace ekg.view
+
+/// `3h2m`, `12d`, `45s` or plain seconds, in seconds.
+priv fn seconds_of(s: str) -> Option<f64> {
+    let raw: [u8] = s
+    let total: f64 = 0.0
+    let n: f64 = 0.0
+    let digits = false
+    if raw.len() == 0 { return .None }
+    for b in raw {
+        if b >= '0' && b <= '9' { n = n * 10.0 + (b - '0').to_f64(); digits = true; continue }
+        let unit: f64 = match b { 's' => 1.0, 'm' => 60.0, 'h' => 3600.0, 'd' => 86400.0, 'y' => 31536000.0, _ => return .None }
+        if !digits { return .None }
+        total += n * unit
+        n = 0.0
+        digits = false
+    }
+    .Some(total + n)
+}
+
+/// The time in a cell made by `ekg.kube.moment`; 0 when it is not one.
+pub fn moment_of(cell: str) -> i64 {
+    if !cell.starts_with("@") { return 0 }
+    std.num.parse_i64(cell[1..cell.len()]) catch { _ => 0 }
+}
+
+/// What a cell is worth in a column of numbers. None when it says nothing, such as `n/a`.
+pub fn worth(sense: ekg.kube.Sense, cell: str, now: i64) -> Option<f64> {
+    if cell.is_empty() { return .None }
+    let since = moment_of(cell)
+    match sense {
+        .Moment | .Duration => if since != 0 { .Some((now - since).to_f64()) } else { seconds_of(cell) }
+        .Ratio => {
+            let cut = cell.find("/") catch { _ => return ekg.kube.quantity(cell) }
+            let have = ekg.kube.quantity(cell[0..cut]) ?? 0.0
+            let of = ekg.kube.quantity(cell[cut + 1..cell.len()]) ?? 0.0
+            .Some(if of == 0.0 { 1.0 } else { have / of })
+        }
+        .Text => .None
+        _ => ekg.kube.quantity(cell)
+    }
+}
+
+/// Text with the numbers in it compared as numbers, so `node-9` comes before `node-10`.
+pub fn natural(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1 }
+            while j < y.len() && y[j] == '0' { j += 1 }
+            let m = digits_end(x, i)
+            let n = digits_end(y, j)
+            // More digits make a larger number; as many compare digit by digit.
+            if m - i != n - j { return if m - i < n - j { .Less } else { .Greater } }
+            while i < m {
+                if x[i] != y[j] { return if x[i] < y[j] { .Less } else { .Greater } }
+                i += 1
+                j += 1
+            }
+            continue
+        }
+        if x[i] != y[j] { return if x[i] < y[j] { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    if i < x.len() { .Greater } else if j < y.len() { .Less } else { .Equal }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digits_end(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at < raw.len() && is_digit(raw[at]) { at += 1 }
+    at
+}
+
+/// Whether the first press of a column's key puts the largest on top, which is what one wants of
+/// usage and counts.
+pub fn starts_high(sense: ekg.kube.Sense) -> bool {
+    match sense { .Number | .Quantity | .Percent => true, _ => false }
+}
+
+/// What a list is sorted by; `Place` is by namespace, then name.
+@derive(Copy)
+pub enum By { Place, Namespace, Name, Age, Cell { at: u64, sense: ekg.kube.Sense } }
+
+priv fn by_place(x: ekg.kube.Row, y: ekg.kube.Row) -> Ordering {
+    let place = std.text.cmp(x.namespace_name, y.namespace_name)
+    if place is .Equal { std.text.cmp(x.name, y.name) } else { place }
+}
+
+/// Puts row numbers in order. Rows that are equal go by place, and those that say nothing go last
+/// whichever way the rest runs.
+pub fn sort_rows(mut order: Vec<u64>, rows: Vec<ekg.kube.Row>, by: By, falling: bool, now: i64) {
+    let worths: Vec<Option<f64>> = []
+    let numbers = match by {
+        .Age => true
+        .Cell { sense, .. } => sense != ekg.kube.Sense.Text
+        _ => false
+    }
+    if numbers {
+        // Reading a number costs more than comparing two, so each is read once.
+        for r in rows {
+            worths.push(match by {
+                .Cell { at, sense } => if at < r.cells.len() { worth(sense, r.cells[at], now) } else { .None }
+                _ => .Some((0 - r.created).to_f64())
+            })
+        }
+    }
+    order.sort_by { a, b =>
+        let x: view ekg.kube.Row = rows[a]
+        let y: view ekg.kube.Row = rows[b]
+        let first: Ordering = if numbers {
+            match (worths[a], worths[b]) {
+                (.Some(m), .Some(n)) => turned(if m < n { .Less } else if m > n { .Greater } else { .Equal }, falling)
+                (.Some(_), .None) => .Less
+                (.None, .Some(_)) => .Greater
+                _ => .Equal
+            }
+        } else {
+            match by {
+                .Namespace => turned(std.text.cmp(x.namespace_name, y.namespace_name), falling)
+                .Name => turned(std.text.cmp(x.name, y.name), falling)
+                .Cell { at, .. } => compare_texts(x, y, at, falling)
+                _ => .Equal
+            }
+        }
+        if first is .Equal { by_place(x, y) } else { first }
+    }
+}
+
+priv fn turned(o: Ordering, falling: bool) -> Ordering {
+    if !falling { return o }
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+priv fn compare_texts(x: ekg.kube.Row, y: ekg.kube.Row, at: u64, falling: bool) -> Ordering {
+    let mute = at >= x.cells.len() || x.cells[at].is_empty()
+    if at >= y.cells.len() || y.cells[at].is_empty() { return if mute { .Equal } else { .Less } }
+    if mute { .Greater } else { turned(natural(x.cells[at], y.cells[at]), falling) }
+}
+
+test "cells compare by what they mean" {
+    let k: Vec<(ekg.kube.Sense, str, str)> = [
+        (.Quantity, "900m", "1"), (.Quantity, "1000Mi", "1Gi"), (.Number, "9", "10"), (.Percent, "9", "85")
+        (.Ratio, "2/10", "1/1"), (.Ratio, "0/3", "1/3"), (.Duration, "59s", "2m"), (.Duration, "7h59m", "2d"), (.Duration, "65", "@800"), (.Moment, "@990", "@10")
+    ]
+    for (sense, small, large) in k { assert (worth(sense, small, 1000) ?? 0.0) < (worth(sense, large, 1000) ?? 0.0) }
+    assert worth(.Percent, "n/a", 0) is .None && worth(.Duration, "<none>", 0) is .None
+}
+
+test "text counts" {
+    let k: Vec<(str, str)> = [("node-9", "node-10"), ("10.0.0.9", "10.0.0.10"), ("a", "a1"), ("v1.9.2", "v1.30.0"), ("a01", "a2")]
+    for (small, large) in k { assert natural(small, large) is .Less && natural(large, small) is .Greater }
+    assert natural("a1", "a1") is .Equal
+}
+
+test "rows that say nothing go last both ways" {
+    let rows: Vec<ekg.kube.Row> = []
+    for (name, cpu) in [("a", ""), ("b", "9m"), ("c", "1"), ("d", "80m")] { rows.push(ekg.kube.Row { name: name.clone(), cells: [cpu.clone()] }) }
+    let order: Vec<u64> = [0, 1, 2, 3]
+    sort_rows(mut order, rows, .Cell { at: 0, sense: .Quantity }, true, 0)
+    assert order == [2, 3, 1, 0]
+    sort_rows(mut order, rows, .Cell { at: 0, sense: .Quantity }, false, 0)
+    assert order == [1, 3, 2, 0]
+}
