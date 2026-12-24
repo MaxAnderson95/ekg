@@ -29,7 +29,7 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
         }
     }
     if changed { app.show_forwards(children.rows(), died) }
-    changed
+    app.actions.take_stirred() || changed
 }
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.

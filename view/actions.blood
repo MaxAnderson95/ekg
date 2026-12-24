@@ -50,6 +50,8 @@ pub struct Actions {
     priv halt: bool = false
     priv visits: Vec<Visit> = []
     priv errands: Vec<ekg.kubectl.Errand> = []
+    /// Something on screen changed without an event having caused it.
+    priv stirred: bool = false
     priv said: str = ""
     priv good: bool = true
 }
@@ -216,7 +218,7 @@ priv fn Actions.ask(mut s: Actions) {
         .Drain => {
             names.push("Cordons it and moves its pods away. Pods of DaemonSets stay unless you say otherwise, and then the drain stops.")
             let d = Dialog.warn("Drain $what?", move names, "Drain")
-            d.add_number("Grace seconds, empty for each pod's own", "")
+            d.add_number("Grace seconds, empty for as set", "")
             d.add_number("Give up after seconds, 0 for never", "0")
             d.add_check("Leave DaemonSet pods where they are", true)
             d.add_check("Lose the data in emptyDir volumes", false)
@@ -493,9 +495,21 @@ priv fn Actions.check_visit(mut s: Actions) {
     } else if row.health is .Bad { s.fail_visit("Its pod did not start: ${row.cells[1]}.") }
 }
 
+/// Changes whenever something starts, moves on or ends, and so whenever `keep_up` changed what
+/// `paint` shows.
+priv fn Actions.pulse(s: Actions) -> (u64, u64, u64) {
+    let drained: u64 = 0
+    for d in s.drains { drained += d.revision }
+    (s.reading.len() + s.works.len() + s.visits.len(), s.drains.len(), drained)
+}
+
+/// Whether the screen is out of date through no event; asking resets it.
+pub fn Actions.take_stirred(mut s: Actions) -> bool { std.mem.replace(mut s.stirred, false) }
+
 /// Sends whatever is due. Runs before every wait.
 pub fn Actions.keep_up(mut s: Actions, mut l: ekg.kube.Link) {
     let now = std.perf.now_ns()
+    let before = s.pulse()
     if !s.reading.is_empty() {
         s.reading[0].keep_up(mut l)
         if s.reading[0].is_done() { s.learned() }
@@ -509,6 +523,7 @@ pub fn Actions.keep_up(mut s: Actions, mut l: ekg.kube.Link) {
     for i in 0..s.drains.len() { s.drains[i].keep_up(mut l, now) }
     s.finish_drains()
     s.keep_visit(mut l, now)
+    if s.pulse() != before { s.stirred = true }
 }
 
 /// Takes what belongs to something of ours.
