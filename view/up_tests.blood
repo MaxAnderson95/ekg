@@ -1,0 +1,128 @@
+/// Pressing Esc on an app without a server.
+namespace ekg.view
+
+/// An app on the context `b` of three, which knows the kinds a cluster has.
+priv fn app_on_cluster() -> App needs { std.sys.Fs } {
+    let config = ekg.kube.Config.empty()
+    for name in ["a", "b", "c"] { config.contexts.push(ekg.kube.Context { name: name.clone(), cluster: name.clone(), user: name.clone(), namespace_name: "" }) }
+    let a = App.new(config, ekg.settings.load([], []))
+    a.enter_context("b", "web", "", [], ekg.settings.Colors {})
+    for (group, plural, namespaced) in [("apps", "deployments", true), ("batch", "cronjobs", true), ("example.com", "widgets", true), ("", "nodes", false), ("rbac.authorization.k8s.io", "clusterroles", false)] {
+        a.catalog.kinds.push(ekg.kube.Kind { group: group.clone(), plural: plural.clone(), singular: plural[0..plural.len() - 1].clone(), namespaced, verbs: ["list", "watch", "get"] })
+    }
+    a.catalog.revision = 1
+    a
+}
+
+/// The kind on screen and the namespace it is limited to.
+priv fn screen_of(a: App) -> str {
+    let p: view Page = a.pages[a.pages.len() - 1]
+    if p.namespace_name.is_empty() { p.kind.plural.clone() } else { "${p.kind.plural} in ${p.namespace_name}" }
+}
+
+/// The name under the cursor.
+priv fn row_here(a: App) -> str { if under_cursor(a) is .Some((i, r)) { a.feeds[i].rows[r].name.clone() } else { "" } }
+
+/// Has rows arrive from the server.
+priv fn deliver(mut a: App, plural: str, rows: Vec<ekg.kube.Row>) {
+    for f in mut a.feeds { if f.kind.plural == plural { f.rows = rows.clone(); f.revision += 1 } }
+    let _ = a.refresh()
+}
+
+priv fn namespaces_named(names: Vec<str>) -> Vec<ekg.kube.Row> {
+    let out: Vec<ekg.kube.Row> = []
+    for n in names { out.push(ekg.kube.Row { name: n.clone(), uid: "uid-$n" }) }
+    out
+}
+
+/// What lies above a page and the row its cursor looks for; empty for a dead end.
+priv fn way_up(a: App, p: Page) -> str { if page_above(a, p) is .Some(up) { "${up.kind.plural} ${up.table.sought}" } else { "" } }
+
+test "every page a command opens has a way up to the contexts" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        for line in ["pods", "pods web /x", "deployments web", "cronjobs web", "widgets web", "workloads web", "pulse web", "releases web", "xray deployments web"] {
+            let _ = a.run(line)
+            assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "namespaces web"
+        }
+        for line in ["pods all", "widgets all", "nodes", "clusterroles", "namespaces", "workloads all", "pulse all", "releases all", "xray pods all", "portforwards", "aliases", "users", "groups", "can bob", "can g:devs", "can s:web/bot"] {
+            let _ = a.run(line)
+            assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "contexts b"
+        }
+        let _ = a.run("contexts")
+        assert way_up(a, a.pages[0]).is_empty()
+        // What only ever lies on top of something, should it come to lie at the bottom.
+        for kind in [own_kind("dir", "manifest", false), own_kind("rules", "rule", false), own_kind("permissions", "permission", true), own_kind("help", "help", false), own_kind("file", "file", false), own_kind("some-day", "new", true)] {
+            assert way_up(a, page_of(a, kind, "", "", "", "")) == "contexts b"
+        }
+        for kind in [ekg.kube.containers_kind(), own_kind("revisions", "revision", true), own_kind("rules", "rule", true), own_kind("usedby", "user", true), own_kind("release", "release", true)] {
+            assert way_up(a, page_of(a, kind, "web", "", "", "")) == "namespaces web"
+        }
+        // Until a context is picked, the namespaces are out of reach.
+        a.context = ""
+        for place in ["", "web"] { assert way_up(a, page_of(a, own_kind("some-day", "new", true), place, "", "", "")) == "contexts " }
+    }
+}
+
+test "Esc leads from a log back through every page, and on to the contexts" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        let _ = a.run("deployments")
+        let past = a.past.len()
+        deliver(mut a, "deployments", [ekg.kube.Row { namespace_name: "web", name: "x", uid: "1", pods: "app=x" }])
+        let _ = hit(mut a, terminal.KEY_ENTER)
+        deliver(mut a, "pods", [ekg.kube.Row { namespace_name: "web", name: "x-1", uid: "2" }])
+        let _ = hit(mut a, terminal.KEY_ENTER)
+        deliver(mut a, "containers", [ekg.kube.Row { namespace_name: "web", name: "main", uid: "3" }])
+        let _ = hit(mut a, terminal.KEY_ENTER)
+        assert a.pages.len() == 4 && !a.pages[3].reader.is_empty()
+        let seen: Vec<str> = []
+        for _ in 0..8 { let _ = hit(mut a, terminal.KEY_ESCAPE); seen.push(screen_of(a)) }
+        assert seen == ["containers in web", "pods in web", "deployments in web", "namespaces", "contexts", "contexts", "contexts", "contexts"]
+        assert a.pages.len() == 1 && row_here(a) == "b" && a.leaving.len() == 1
+        // Going up is no command and no choice of a namespace.
+        assert a.namespace_name == "web" && a.past.len() == past && a.context == "b"
+    }
+}
+
+test "a filter goes first, and a command still waiting does not pull the user back" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        let _ = a.run("pods web /x")
+        let _ = hit(mut a, 'q')
+        assert screen_of(a) == "pods in web" && a.pages[0].table.filter.is_empty()
+        a.catalog = ekg.kube.Catalog.new()
+        let _ = a.run("gadgets")
+        assert !a.waiting.is_empty()
+        let _ = hit(mut a, 'q')
+        assert screen_of(a) == "namespaces" && a.waiting.is_empty()
+    }
+}
+
+test "the cursor waits for the namespace it came from, unless the user moves first" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        let _ = a.run("pods web")
+        let _ = hit(mut a, terminal.KEY_ESCAPE)
+        assert row_here(a) == ""
+        deliver(mut a, "namespaces", namespaces_named(["a", "b"]))
+        assert row_here(a) == "a"
+        deliver(mut a, "namespaces", namespaces_named(["a", "b", "web", "z"]))
+        assert row_here(a) == "web"
+        let _ = hit(mut a, 'k')
+        deliver(mut a, "namespaces", namespaces_named(["a", "aa", "b", "web", "z"]))
+        assert row_here(a) == "b"
+        // Entered from here, a namespace is walked back out of, and then up.
+        let _ = hit(mut a, terminal.KEY_ENTER)
+        assert screen_of(a) == "pods in b" && a.pages.len() == 2
+        let _ = hit(mut a, terminal.KEY_ESCAPE)
+        assert row_here(a) == "b"
+        let _ = a.run("pods web")
+        a.feeds.retain { f => f.kind.plural != "namespaces" }
+        let _ = hit(mut a, terminal.KEY_ESCAPE)
+        deliver(mut a, "namespaces", namespaces_named(["a", "b"]))
+        let _ = hit(mut a, 'j')
+        deliver(mut a, "namespaces", namespaces_named(["a", "b", "web"]))
+        assert row_here(a) == "b"
+    }
+}

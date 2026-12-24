@@ -165,7 +165,7 @@ priv fn run(program: str, move args: Vec<str>, about: str) -> ekg.kubectl.Sessio
 pub fn App.act_on_own(mut a: App, code: u32, ctrl: bool) -> bool {
     let top = a.pages.len() - 1
     let page = a.pages[top].kind.plural.clone()
-    let contexts = page == "contexts" && a.pages[top].kind.verbs.is_empty()
+    let contexts = is_contexts(a.pages[top].kind)
     if a.pages[top].kind.group != OWN && !contexts || !a.pages[top].reader.is_empty() { return false }
     let .Some(i) = find_feed(a, a.pages[top]) else { return false }
     let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }

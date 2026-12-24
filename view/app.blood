@@ -74,6 +74,9 @@ priv fn forward_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "portforwards"
 
 priv fn context_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "contexts", namespaced: false } }
 
+/// Whether this is our own list of contexts, and not a kind of the server's with that name.
+priv fn is_contexts(k: ekg.kube.Kind) -> bool { k.plural == "contexts" && k.verbs.is_empty() }
+
 /// Starts empty: `enter_context` says where to begin.
 pub fn App.new(config: ekg.kube.Config, settings: ekg.settings.Settings) -> App {
     App {
@@ -100,11 +103,7 @@ pub fn App.open(mut a: App, kind: ekg.kube.Kind, namespace_name: str, selector: 
 }
 
 priv fn show(mut a: App, move p: Page) {
-    if a.afresh {
-        a.start_over()
-        // Esc has to lead back to where a context can be picked.
-        if a.context.is_empty() && p.kind.plural != "contexts" { a.open(context_kind(), "", "", "") }
-    }
+    if a.afresh { a.start_over() }
     a.pages.push(move p)
     a.use_feed()
 }
@@ -150,7 +149,7 @@ pub fn App.use_feed(mut a: App) {
 
 /// A new feed for a page, with whatever rows the warm ones already have for it.
 priv fn feed_for(a: App, p: Page) -> ekg.kube.Feed {
-    if p.kind.plural == "contexts" && p.kind.verbs.is_empty() {
+    if is_contexts(p.kind) {
         return ekg.kube.Feed.fixed("contexts", [ekg.kube.Column { title: "CLUSTER" }, ekg.kube.Column { title: "USER" }, ekg.kube.Column { title: "NAMESPACE" }], a.contexts.clone())
     }
     if p.kind.group == OWN { return own_feed(a, p) }
@@ -432,7 +431,7 @@ priv fn App.revisit(mut a: App, code: u32) -> Wish {
 
 /// Runs a command line: a kind narrowed in any of the ways `Order` knows, `ns name`, or one of our
 /// own words. What it opens takes the place of every page, as in K9s: Esc goes up from where a
-/// command led, and `[` and `-` go back to earlier ones.
+/// command led (`page_above`), and `[` and `-` go back to earlier ones.
 pub fn App.run(mut a: App, line: str) -> Wish {
     a.afresh = true
     let w = a.follow_command(line, [])
@@ -533,15 +532,21 @@ priv fn App.enter(mut a: App) -> Wish {
     .Repaint
 }
 
-/// Leaves the top page for the one under it.
+/// Leaves the top page for the one under it, and the last one for what it belongs to.
 pub fn App.back(mut a: App) -> Wish {
     if a.pages.len() > 1 {
         let closed = std.mem.take(mut a.pages[a.pages.len() - 1].reader)
         for r in move closed { a.leaving.push(move r) }
         let _ = try a.pages.pop()
-        a.use_feed()
-        let _ = a.refresh()
+    } else {
+        let .Some(up) = page_above(a, a.pages[0]) else { return .Repaint }
+        // A command still waiting for the catalog would take the user away from there again.
+        a.waiting = ""
+        a.start_over()
+        a.pages.push(move up)
     }
+    a.use_feed()
+    let _ = a.refresh()
     .Repaint
 }
 
@@ -613,7 +618,7 @@ pub fn App.know_settings(mut a: App, s: ekg.settings.Settings) { a.settings = s.
 pub fn App.know_contexts(mut a: App, config: ekg.kube.Config) {
     a.contexts = context_rows(config)
     a.sources = config.source_files()
-    for f in mut a.feeds { if f.kind.plural == "contexts" && f.kind.verbs.is_empty() { f.rows = a.contexts.clone(); f.revision += 1 } }
+    for f in mut a.feeds { if is_contexts(f.kind) { f.rows = a.contexts.clone(); f.revision += 1 } }
 }
 
 /// Whether leaving the cluster has to wait for a second go, because it would break something off.
@@ -939,9 +944,11 @@ test "without a context, what needs a cluster says so and changes nothing" {
 
 test "without a context, Esc leads back to the list of them from anywhere" {
     let a = placeless()
-    for (line, there) in [("help", "contexts › help"), ("pf", "contexts › portforwards"), ("ctx", "")] {
+    for (line, there) in [("help", "help"), ("pf", "portforwards"), ("ctx", "contexts")] {
         let _ = enter_line(mut a, line)
-        assert crumbs_of(a.pages) == there
+        assert a.pages[a.pages.len() - 1].kind.plural == there
+        let _ = hit(mut a, terminal.KEY_ESCAPE)
+        assert a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
     }
     a.show_folder("/x", [ekg.kube.Row { name: "a.yaml", uid: "/x/a.yaml", cells: ["manifest"] }])
     let _ = a.refresh()
@@ -950,7 +957,9 @@ test "without a context, Esc leads back to the list of them from anywhere" {
     for _ in 0..3 { let _ = hit(mut a, terminal.KEY_ESCAPE) }
     assert a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
     let _ = hit(mut a, '[')
-    assert a.pages[0].kind.plural == "contexts" && enter_line(mut a, "q") is .Quit
+    assert a.pages[0].kind.plural == "portforwards"
+    let _ = hit(mut a, terminal.KEY_ESCAPE)
+    assert a.pages.len() == 1 && a.pages[0].kind.plural == "contexts" && enter_line(mut a, "q") is .Quit
 }
 
 test "without a context, any can be renamed or deleted, down to the last" {

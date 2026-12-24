@@ -25,6 +25,7 @@ the guide and its internals are not.
 - `kube/memory.blood`: rows kept on disk for the first moments of the next start. `Feed.borrow_from` does the same within a run.
 - `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
 - `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.
+- `view/up.blood`: `page_above`, where Esc leads from the last page. Everything has a way up to the contexts.
 - `view/jump.blood`: Enter where the user's jumps lead. `view/command.blood`: what a command line asks for.
 - `view/app.blood`: pages, and who gets which key.
 - `main.blood`: the event loop.
