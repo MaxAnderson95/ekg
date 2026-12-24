@@ -46,9 +46,12 @@ pub fn Catalog.held(c: Catalog) -> str { if c.core.held.is_empty() { c.groups.he
 /// Whether the server has told us everything, so that an unknown word is really unknown.
 pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
 
-/// Knows pods from the start, so the first screen needs no discovery.
+/// Knows pods from the start, so the first screen needs no discovery, and namespaces, which lie above it.
 pub fn Catalog.new() -> Catalog {
-    Catalog { kinds: [Kind { plural: "pods", singular: "pod", name: "Pod", short: ["po"], verbs: ["list", "watch", "get", "delete", "patch"] }] }
+    Catalog { kinds: [
+        Kind { plural: "pods", singular: "pod", name: "Pod", short: ["po"], verbs: ["list", "watch", "get", "delete", "patch"] }
+        Kind { plural: "namespaces", singular: "namespace", name: "Namespace", short: ["ns"], namespaced: false, verbs: ["list", "watch", "get", "delete", "patch"] }
+    ] }
 }
 
 pub fn Catalog.keep_up(mut c: Catalog, mut l: Link) {

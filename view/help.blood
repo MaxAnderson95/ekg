@@ -60,7 +60,7 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
             _ => return out
         }
     }
-    if k.plural == "contexts" && k.verbs.is_empty() { return [("Enter", "switch to it"), ("r", "rename"), ("Ctrl-D", "delete")] }
+    if is_contexts(k) { return [("Enter", "switch to it"), ("r", "rename"), ("Ctrl-D", "delete")] }
     if k.plural == "portforwards" && k.verbs.is_empty() { return [("Ctrl-D", "stop it")] }
     let pods = k.plural == "pods" || k.plural == "containers"
     let enter: str = match k.plural {
@@ -114,7 +114,7 @@ priv fn open_help(mut a: App) -> Wish {
         h.keys(sorts, false)
         h.heading("Table")
         h.keys([
-            ("/", "filter (!not, -f fuzzy, -l a=b)"), ("Esc q", "clear it, or go back"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
+            ("/", "filter (!not, -f fuzzy, -l a=b)"), ("Esc q", "clear it, or back up to contexts"), ("Space", "mark"), ("Ctrl-Space", "mark up to here"), ("Ctrl-\\", "clear the marks")
             ("Ctrl-W", "every column"), ("Ctrl-Z", "only what has problems"), ("w", "the same kind in its namespace"), ("0", "all namespaces"), ("1-9", "favourite namespaces")
             ("c n", "copy the name, the namespace"), ("Ctrl-S", "save as CSV"), ("Ctrl-R", "ask again"), ("f", "port-forwards")
         ], false)

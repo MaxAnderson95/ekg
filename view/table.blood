@@ -55,8 +55,10 @@ pub struct Table {
     priv cursor: u64 = 0
     priv scroll: u64 = 0
     /// The object the cursor is on, which it follows when rows come, go and move. Empty until the
-    /// user moves, so a list that is still loading keeps the cursor on top.
+    /// user moves or the row in `sought` arrives, so a list that is still loading keeps the cursor on top.
     priv held: str = ""
+    /// The name of the row to start on, until it arrives or the user moves.
+    priv sought: str = ""
     priv page: u64 = 20
     /// Objects picked for the next action, by `row_id`, and the last one picked by hand.
     priv marks: Set<str> = Set.new()
@@ -310,6 +312,9 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
     let by: By = if key == 0 { if t.ordered { .Given } else { .Place } } else if key == 1 { .Namespace } else if key == 2 { .Name } else if key == t.columns.len() + 3 { .Age }
         else { .Cell { at: key - 3, sense: t.columns[key - 3].sense } }
     sort_rows(mut t.order, rows, by, falling, t.now)
+    if !t.sought.is_empty() {
+        for i in t.order { if rows[i].name == t.sought { t.held = rows[i].uid.clone(); t.sought = ""; break } }
+    }
     if t.held.is_empty() { t.cursor = 0 } else {
         for k in 0..t.order.len() { if rows[t.order[k]].uid == t.held { t.cursor = k; break } }
     }
@@ -325,6 +330,7 @@ priv fn hold(mut t: Table, rows: Vec<ekg.kube.Row>) {
 }
 
 priv fn move_to(mut t: Table, rows: Vec<ekg.kube.Row>, to: i64) {
+    t.sought = ""
     let last = t.order.len().to_i64() - 1
     t.cursor = if to < 0 || last < 0 { 0 } else if to > last { last.to_u64() } else { to.to_u64() }
     follow(mut t)

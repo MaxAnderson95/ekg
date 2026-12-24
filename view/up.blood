@@ -1,0 +1,17 @@
+/// Where Esc leads from a page that nothing lies under: up through what the page belongs to, until the
+/// contexts. That is worked out when Esc is pressed, since opening the pages above along with every
+/// page would start watches nobody asked for.
+namespace ekg.view
+
+/// The page above one, with the cursor on where it belongs. Only the contexts have none: whatever is
+/// not about one namespace lies right under them, so that no page is a dead end. Until a context is
+/// picked everything does, as the namespaces need a cluster.
+priv fn page_above(a: App, p: Page) -> Option<Page> {
+    if is_contexts(p.kind) { return .None }
+    let kind = context_kind()
+    let from = a.context.clone()
+    if !a.context.is_empty() && !p.namespace_name.is_empty() && a.catalog.find("namespaces") is .Some(k) { kind = k; from = p.namespace_name.clone() }
+    let up = page_of(a, kind, "", "", "", "")
+    up.table.sought = move from
+    .Some(up)
+}

@@ -67,7 +67,7 @@ Press `?` on any page for the keys that work there. The ones to start with:
 |---|---|
 | `:` | go to a kind (`:deploy`, `:svc shop`, `:pods /api`), or run a command such as `:ctx` or `:xray deploy` |
 | `/` | filter: a pattern, `!pattern`, `-f fuzzy`, or labels as `-l app=web` |
-| `Enter`, `Esc` | go into the thing under the cursor, and back out |
+| `Enter`, `Esc` | go into the thing under the cursor, and back out, all the way up to the contexts |
 | `d` `y` `l` | describe, YAML, logs |
 | `s` `e` `Ctrl-D` | shell (or scale), edit, delete |
 | `Space` | mark a row, so that the next action applies to every marked one |
@@ -85,6 +85,7 @@ It writes to `~/.local/state/ekg`, in files that nobody else can read: what you 
 
 - Left out: HTTP benchmarks, image vulnerability scans, charts, and the browser for saved screens.
 - `:pulse` is a table instead of dials.
+- `Esc` on the page a command opened goes up: to the namespaces if the page is about one of them, then to the contexts.
 - Changing something that was deleted and made again since you opened the dialog is refused, not applied to the new one.
 - A question that does not fit in the terminal is not asked.
 - A drain checks for pods that cannot be evicted before it cordons the node.
