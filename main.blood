@@ -2,7 +2,7 @@ namespace ekg
 
 /// The program: waits on the keyboard and the server together, and answers the keyboard first.
 priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
 } {
     let app = view.App.new(config, config.namespace_of(link.context))
     let size = host.size()
@@ -23,7 +23,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, a
             if !host.show(mut screen, bytes) { return }
             dirty = false
         }
-        app.tend(mut link)
+        app.tend(mut link, std.perf.now_ns())
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
         if link.waits_on() is .Some(socket) {
@@ -52,6 +52,8 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, config: kube.Config, a
                         events.clear()
                         dirty = true
                     }
+                    .Copy { text } => { app.say(keep.copy(mut host, text)); dirty = true }
+                    .Save { name, text } => { app.say(keep.save(link.context, name, text)); dirty = true }
                     .Nothing => {}
                 }
             }

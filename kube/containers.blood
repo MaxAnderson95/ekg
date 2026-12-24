@@ -31,6 +31,24 @@ pub struct Pod {
     /// The one the owner marked as the interesting one, usually beside injected sidecars.
     pub favourite: str = ""
     pub containers: Vec<Container> = []
+    pub phase: str = ""
+    /// The persistent volume claims it mounts.
+    pub claims: Vec<str> = []
+}
+
+/// What the scheduler counts for a resource, in thousandths: the containers that run together, or
+/// one init container that needs more than those.
+pub fn Pod.total(p: Pod, resource: str, limits: bool) -> i64 {
+    let together: i64 = 0
+    let alone: i64 = 0
+    for c in p.containers {
+        for a in if limits { c.limits } else { c.requests } {
+            if a.0 != resource { continue }
+            let n = quantity.parse(a.1)
+            if c.role is .Init { alone = std.num.max<i64>(alone, together + n) } else { together += n }
+        }
+    }
+    std.num.max<i64>(alone, together)
 }
 
 pub fn containers_kind() -> Kind { Kind { plural: "containers", singular: "container", name: "Container", verbs: ["list", "watch"] } }
@@ -117,8 +135,15 @@ pub fn read_pod(src: [u8]) -> Pod {
             p.containers.push(read_container(if part.0 == 34 { wire.first(f.bytes, 1) } else { f.bytes }, part.1))
         }
     }
-    let status = wire.first(src, 3)
     let at: u64 = 0
+    while wire.next(spec, mut at) is .Some(f) {
+        if f.num != 1 { continue }
+        let claim = wire.text(wire.first(wire.first(wire.first(f.bytes, 2), 10), 1))
+        if !claim.is_empty() { p.claims.push(claim) }
+    }
+    let status = wire.first(src, 3)
+    p.phase = wire.text(wire.first(status, 1))
+    at = 0
     while wire.next(status, mut at) is .Some(f) {
         if f.num != 8 && f.num != 10 && f.num != 13 { continue }
         let name = wire.text(wire.first(f.bytes, 1))

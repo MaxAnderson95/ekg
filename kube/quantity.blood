@@ -1,0 +1,36 @@
+/// Kubernetes' amounts of things: `250m`, `1.5`, `128Mi`, `2G`.
+namespace ekg.kube.quantity
+
+/// In thousandths, so that `250m` is whole. 0 for what is no amount.
+pub fn parse(s: str) -> i64 {
+    let scales: [(str, f64); 14] = [
+        ("Ki", 1024.0), ("Mi", 1048576.0), ("Gi", 1073741824.0), ("Ti", 1099511627776.0), ("Pi", 1125899906842624.0)
+        ("n", 0.000000001), ("u", 0.000001), ("m", 0.001), ("k", 1000.0), ("M", 1000000.0), ("G", 1000000000.0), ("T", 1000000000000.0), ("P", 1000000000000000.0)
+        ("", 1.0)
+    ]
+    for scale in scales {
+        if !s.ends_with(scale.0) { continue }
+        let n = std.num.parse_f64(s[0..s.len() - scale.0.len()]) ?? 0.0
+        let out = n * scale.1 * 1000.0
+        // Beyond this an amount means "no limit", and would not fit.
+        return if out > 9.0e18 || out < 0.0 { 0 } else { out.ceil().to_i64() }
+    }
+    0
+}
+
+pub fn cpu_text(thousandths: i64) -> str { if thousandths % 1000 == 0 { "${thousandths / 1000}" } else { "${thousandths}m" } }
+
+/// In the largest unit that keeps it above 10.
+pub fn memory_text(thousandths: i64) -> str {
+    let n = thousandths / 1000
+    let units: [str; 5] = ["", "Ki", "Mi", "Gi", "Ti"]
+    let i: u64 = 0
+    while i < 4 && n >= 10 * 1024 { n = n / 1024; i += 1 }
+    "$n${units[i]}"
+}
+
+test "amounts in every notation" {
+    assert parse("250m") == 250 && parse("1.5") == 1500 && parse("2") == 2000 && parse("") == 0
+    assert parse("1Ki") == 1_024_000 && parse("1M") == 1_000_000_000 && parse("12e3") == 12_000_000
+    assert cpu_text(300) == "300m" && cpu_text(2000) == "2" && memory_text(parse("314Mi")) == "314Mi" && memory_text(parse("31812360Ki")) == "30Gi"
+}

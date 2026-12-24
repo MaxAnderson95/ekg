@@ -132,6 +132,20 @@ pub fn Follow.restart(mut f: Follow, mut l: Link) {
     f.settled = false
 }
 
+/// Whether these are several pods' logs, now or later.
+pub fn Follow.is_wide(f: Follow) -> bool { !f.owner.is_empty() }
+
+/// The one pod and container being read; `None` when there may be more.
+pub fn Follow.single(f: Follow) -> Option<(str, str)> {
+    if f.is_wide() || f.sources.len() != 1 { .None } else { .Some((f.sources[0].pod.clone(), f.sources[0].container.clone())) }
+}
+
+/// Whether the server has answered for every container, so that no lines means there are none.
+pub fn Follow.is_reading(f: Follow) -> bool {
+    for s in f.sources { if s.stream != 0 && s.status == 0 { return false } }
+    f.settled
+}
+
 /// Whether the pods have containers that are not being shown.
 pub fn Follow.has_more(f: Follow) -> bool {
     if f.pods.is_empty() || f.pods[0].rows.is_empty() { return false }

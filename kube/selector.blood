@@ -21,6 +21,12 @@ pub fn escape_param(s: str) -> str {
 /// `fieldSelector=metadata.name%3Dweb`: the one object with that name.
 pub fn only_named(name: str) -> str { "fieldSelector=${escape_param("metadata.name=$name")}" }
 
+/// Whether objects of this kind say which pods are theirs.
+pub fn picks_pods(k: Kind) -> bool {
+    for w in ["services", "deployments", "statefulsets", "daemonsets", "replicasets", "replicationcontrollers", "jobs"] { if w == k.plural { return true } }
+    false
+}
+
 priv fn read_labels(labels: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
     let fields = labels
     while fields.next_field()? is .Some(f) { out.push("${std.text.from_utf8_lossy(f.key_raw)}=${f.value.as_str()?}") }
