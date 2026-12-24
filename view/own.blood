@@ -76,7 +76,7 @@ priv fn own_feed(a: App, p: Page) -> ekg.kube.Feed {
 priv fn blend_of(a: App, p: Page, blend: ekg.kube.Blend) -> ekg.kube.Feed {
     let kinds: Vec<ekg.kube.Kind> = []
     for word in blend.kinds(p.selector) { if a.catalog.find(word) is .Some(k) { kinds.push(k) } }
-    ekg.kube.Feed.blended(p.kind, p.namespace_name, p.selector, blend, kinds)
+    ekg.kube.Feed.blended(p.kind, p.namespace_name, p.selector, blend, kinds, a.settings.limits)
 }
 
 priv fn alias_columns() -> Vec<ekg.kube.Column> {
@@ -113,8 +113,7 @@ priv fn run_own(mut a: App, word: str, args: Vec<str>, filter: str, line: str) -
         "help" => return open_help(mut a)
         "contexts" => {
             if first.is_empty() { a.open(context_kind(), "", "", filter); return .Repaint }
-            for c in a.contexts { if c.name == first { return .Context { name: first } } }
-            a.note = "no context named $first"
+            return go_to_context(mut a, first, "")
         }
         "portforwards" => a.open(forward_kind(), "", "", filter)
         "aliases" => open_own(mut a, "aliases", "alias", false, "", "", "", filter)

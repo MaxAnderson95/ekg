@@ -3,13 +3,13 @@ namespace ekg
 priv fn pick(first: str, otherwise: str) -> str { if first.is_empty() { otherwise.clone() } else { first.clone() } }
 
 /// Puts the app on a context: where the flags say when starting, else where K9s left it, else
-/// where the kubeconfig points.
-priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
+/// where the kubeconfig points. A `line` to run there comes before the usual view.
+priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Settings, flags: Flags, context: str, line: str, starting: bool) needs { std.sys.Fs, std.sys.Env } {
     let place = settings.place(config.cluster_of(context), context)
     let usual_place = pick(config.namespace_of(context), place.namespace_name)
     let usual_view = pick(place.view, settings.default_view)
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
-    let first = if starting { pick(flags.command ?? "", usual_view) } else { usual_view.clone() }
+    let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.clone()
     app.enter_context(context, namespace_name, first, place.favorites, mine.colors(skin))
@@ -79,7 +79,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
 } {
     let config = known.clone()
     let app = view.App.new(config, settings)
-    arrive(mut app, config, settings, flags, link.context, true)
+    arrive(mut app, config, settings, flags, link.context, "", true)
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let events: Vec<net.Event> = []
@@ -132,10 +132,10 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 match app.on_event(e) {
                     .Quit => { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)); return }
                     .Repaint => dirty = true
-                    .Context { name } => {
+                    .Context { name, line } => {
                         keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000))
                         link.switch_to(name)
-                        arrive(mut app, config, settings, flags, name, false)
+                        arrive(mut app, config, settings, flags, name, line, false)
                         events.clear()
                         dirty = true
                     }

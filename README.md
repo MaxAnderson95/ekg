@@ -1,0 +1,80 @@
+> [!WARNING]
+> This project is a work in progress. It is still being built and is not ready for use.
+
+# ekg
+
+A Kubernetes terminal UI for people who know [K9s](https://k9scli.io) and wish it were faster. It has the same keys and the same commands, and it reads your K9s settings. It is written from scratch in [Blood](https://github.com/anomalyco/blood), shares no code with K9s, and is not affiliated with it.
+
+```
+ pods in shop 6                                                                          kind-dev  v1.37.0
+ NAME                       READY  STATUS            RESTARTS   CPU  %CPU/R    MEM  %MEM/R  NODE       AGE
+ api-7d9f6c5b8-2xkqp          1/1  Running                  0   12m      12  180Mi      70  worker-1    3d
+ api-7d9f6c5b8-lm4zt          1/1  Running                  0   11m      11  176Mi      69  worker-2    3d
+ checkout-5b8c9d7f4-9wq2n     0/1  CrashLoopBackOff        17                               worker-2   71m
+ ? help  : go to  / filter  Enter containers  d describe  y YAML  l logs  s shell
+```
+
+## How fast
+
+BENCH
+
+## Requirements
+
+- Linux or macOS, and a terminal with 256 colours or more
+- OpenSSL 3
+- `kubectl` on the `PATH` for shells, attaching, editing, copying files and port-forwards
+- `helm` on the `PATH` to roll back or uninstall a release (looking at releases does not need it)
+
+## Install
+
+There are no releases yet. Build it with the Blood toolchain named in `package.blood`:
+
+```sh
+blood build -o ekg
+install ekg ~/.local/bin/
+```
+
+## Use
+
+```sh
+ekg                        # the context, namespace and view K9s last left you in
+ekg -n shop -c deploy      # deployments in one namespace
+ekg --context prod --readonly
+ekg info                   # where settings are read from, and what is wrong with them
+ekg completion zsh         # also bash and fish
+```
+
+Press `?` on any page for the keys that work there. The ones to start with:
+
+| Key | |
+|---|---|
+| `:` | go to a kind (`:deploy`, `:svc shop`, `:pods /api`), or run a command such as `:ctx` or `:xray deploy` |
+| `/` | filter: a pattern, `!pattern`, `-f fuzzy`, or labels as `-l app=web` |
+| `Enter`, `Esc` | go into the thing under the cursor, and back out |
+| `d` `y` `l` | describe, YAML, logs |
+| `s` `e` `Ctrl-D` | shell (or scale), edit, delete |
+| `Space` | mark a row, so that the next action applies to every marked one |
+| `[` `]` `-` | the earlier, later and last command |
+
+Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:workloads`, `:xray KIND`, `:helm`, `:can USER`, `:users`, `:groups`, `:pf`, `:dir PATH`, `:aliases`, `:help`.
+
+## Settings
+
+ekg reads K9s's files where K9s keeps them, and never writes to them: `config.yaml`, `aliases.yaml`, `hotkeys.yaml`, `plugins.yaml`, `views.yaml`, `jumps.yaml`, `skins/`, and the files per cluster and context. `K9S_CONFIG_DIR` and `K9S_SKIN` work as they do for K9s.
+
+It writes to `~/.local/state/ekg` only, in files that nobody else can read: what you save with `Ctrl-S`, and the rows of the tables you last looked at. Those rows are what you see in the first moments of the next start, marked with their age, until the server answers. ConfigMaps, Secrets and custom resources are never kept that way, and nothing can be changed or deleted from such a row. Delete the folder whenever you like.
+
+## Differences from K9s
+
+- Left out: HTTP benchmarks, image vulnerability scans, charts, and the browser for saved screens.
+- `:pulse` is a table instead of dials.
+- A drain checks for pods that cannot be evicted before it cordons the node.
+- Nothing polls except CPU and memory, every 15 seconds, for the table on screen.
+
+## Not to be confused with
+
+[nobl9/ekg](https://github.com/nobl9/ekg), Essential Kubernetes Gauges, is a set of ready-made service level objectives for judging a cluster's health. It has nothing to do with this project.
+
+## License
+
+[MIT](LICENSE)

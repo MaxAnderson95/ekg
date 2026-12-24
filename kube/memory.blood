@@ -20,7 +20,7 @@ priv fn plain_labels(selector: str) -> Option<Vec<str>> {
 
 /// Takes the rows a warm feed already has for our question. Answers whether it could tell.
 pub fn Feed.borrow_from(mut f: Feed, wide: Feed) -> bool {
-    if !(f.shape is .Decoded) || wide.kind.plural != f.kind.plural || wide.kind.group != f.kind.group || !wide.selector.is_empty() || wide.version.is_empty() { return false }
+    if !(f.shape is .Decoded) || wide.kind.plural != f.kind.plural || wide.kind.group != f.kind.group || !wide.selector.is_empty() || !wide.beside.is_empty() || wide.version.is_empty() { return false }
     if !wide.namespace_name.is_empty() && wide.namespace_name != f.namespace_name { return false }
     let labels: Vec<str> = []
     let node = ""
@@ -50,7 +50,7 @@ pub fn Feed.borrow_from(mut f: Feed, wide: Feed) -> bool {
 
 /// The name of the file for this feed's rows; empty when it keeps none.
 pub fn Feed.memory_name(f: Feed) -> str {
-    if !(f.shape is .Decoded) || !f.selector.is_empty() { return "" }
+    if !(f.shape is .Decoded) || !f.selector.is_empty() || !f.beside.is_empty() { return "" }
     "${f.kind.plural}${if f.kind.group.is_empty() { "" } else { ".${f.kind.group}" }}@${f.namespace_name}"
 }
 
