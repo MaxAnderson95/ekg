@@ -36,6 +36,8 @@ pub struct Doc {
     priv beside_seen: u64 = 0
     priv related: Related = Related {}
     priv live: bool = true
+    /// The watches have been stopped because the page is not live; what they brought stays.
+    priv frozen: bool = false
     priv managed: bool = false
     priv decoded: bool = false
     priv problem: str = ""
@@ -108,7 +110,7 @@ priv fn Doc.dress(mut d: Doc, now: i64) {
         d.related = read_related(o, d.beside[0].rows)
     }
     let none: Vec<ekg.kube.Row> = []
-    let known = !d.events.is_empty() && d.events[0].state is .Live
+    let known = !d.events.is_empty() && (d.events[0].state is .Live || d.frozen)
     d.text.set_lines(describe(o, if d.events.is_empty() { none } else { d.events[0].rows }, known, d.related, now, d.decoded, d.text.colors))
 }
 
@@ -124,7 +126,12 @@ pub fn Doc.tend(mut d: Doc, mut l: ekg.kube.Link) {
         d.fetch = ekg.kube.Fetch.start(mut l, ekg.net.Request { path: d.subject.path(), accept, gzip: true })
         d.want = d.fetch.stream == 0
     }
-    if !d.live { return }
+    if !d.live {
+        if !d.frozen { d.stop_watches(mut l); d.frozen = true }
+        return
+    }
+    // New watches start by comparing versions, so nothing missed stays missed.
+    if d.frozen { d.halt(mut l); d.frozen = false; d.find_related() }
     if d.watch.is_empty() { d.watch.push(ekg.kube.Feed.new(d.subject.kind, d.subject.namespace_name, ekg.kube.only_named(d.subject.name))) }
     d.watch[0].keep_up(mut l)
     if d.style is .Yaml { return }
@@ -144,10 +151,14 @@ pub fn Doc.pause(mut d: Doc, mut l: ekg.kube.Link) {
     d.generation = 0
 }
 
-priv fn Doc.halt(mut d: Doc, mut l: ekg.kube.Link) {
+priv fn Doc.stop_watches(mut d: Doc, mut l: ekg.kube.Link) {
     for f in mut d.watch { f.stop(mut l) }
     for f in mut d.events { f.stop(mut l) }
     for f in mut d.beside { f.stop(mut l) }
+}
+
+priv fn Doc.halt(mut d: Doc, mut l: ekg.kube.Link) {
+    d.stop_watches(mut l)
     d.beside.clear()
     d.watch.clear()
     d.events.clear()
@@ -164,7 +175,14 @@ priv fn Doc.compare(mut d: Doc) {
     d.want = true
 }
 
-priv fn Doc.take_answer(mut d: Doc, mut l: ekg.kube.Link) {
+/// Starts the list a description needs beside the object, if it does.
+priv fn Doc.find_related(mut d: Doc) {
+    if d.style is .Yaml || !d.beside.is_empty() || !d.live { return }
+    let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
+    if object is .Ok(o) && related_list(o) is .Some(f) { d.beside.push(f); d.beside_seen = 0 }
+}
+
+priv fn Doc.take_answer(mut d: Doc) {
     let ok = d.fetch.is_ok()
     let status = d.fetch.status
     let body = d.fetch.take_body()
@@ -174,16 +192,13 @@ priv fn Doc.take_answer(mut d: Doc, mut l: ekg.kube.Link) {
     d.body = std.text.from_utf8_lossy(body)
     d.version = version_in(d.style, d.body)
     d.behind = true
-    if d.style is .Yaml { return }
-    if !d.beside.is_empty() || !d.live { return }
-    let object: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(d.body)
-    if object is .Ok(o) && related_list(o) is .Some(f) { d.beside.push(f); d.beside_seen = 0 }
+    d.find_related()
 }
 
 /// Takes an event if it belongs to this page.
 pub fn Doc.on_event(mut d: Doc, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
     if d.fetch.on_event(e) {
-        if d.fetch.ended { d.take_answer(mut l) }
+        if d.fetch.ended { d.take_answer() }
         return true
     }
     if !d.watch.is_empty() && d.watch[0].on_event(mut l, e) { d.compare(); return true }
@@ -194,8 +209,6 @@ pub fn Doc.on_event(mut d: Doc, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool 
 pub fn Doc.on_key(mut d: Doc, code: u32) -> Act {
     if code == 'r' {
         d.live = !d.live
-        // A new watch starts by comparing versions, so nothing missed stays missed.
-        d.generation = 0
         return .Repaint
     }
     if d.style is .Yaml && code == 'm' { d.managed = !d.managed; d.behind = true; return .Repaint }
@@ -210,7 +223,7 @@ pub fn Doc.paint(mut d: Doc, mut g: terminal.Grid, move f: Frame) {
     if !d.events.is_empty() && d.events[0].revision != d.events_seen { d.events_seen = d.events[0].revision; d.behind = true }
     // Those can be thousands of rows that change all the time; once a second is often enough.
     if !d.beside.is_empty() && d.beside[0].state is .Live && d.beside[0].revision != d.beside_seen && (d.beside_seen == 0 || f.now != d.dressed_at) { d.behind = true }
-    if d.behind || d.style is .Described && f.now >= d.dressed_at + STALE { d.dress(f.now) }
+    if d.behind || d.live && d.style is .Described && f.now >= d.dressed_at + STALE { d.dress(f.now) }
     if f.problem.is_empty() { f.problem = d.problem.clone() }
     if d.body.is_empty() && f.problem.is_empty() { f.state = .Loading }
     let hints: Vec<Hint> = [Hint { text: "/ search" }, Hint { text: "n N next" }, Hint { text: "w wrap", on: d.text.wrap }, Hint { text: "r live", on: d.live }]
