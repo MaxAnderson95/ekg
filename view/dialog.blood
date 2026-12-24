@@ -25,7 +25,7 @@ pub struct Dialog {
     /// What the button that goes ahead says; empty when there is only something to read.
     priv verb: str = ""
     priv danger: bool = false
-    /// A field's number, then Cancel, then the verb.
+    /// A field's number, then the two buttons.
     priv focus: u64 = 0
     /// Why the answers were not accepted.
     pub problem: str = ""
@@ -39,6 +39,10 @@ pub fn Dialog.ask(title: str, move lines: Vec<str>, verb: str) -> Dialog { Dialo
 
 /// Asks before doing something that cannot be taken back, starting on Cancel.
 pub fn Dialog.warn(title: str, move lines: Vec<str>, verb: str) -> Dialog { Dialog { title: title.clone(), lines: move lines, verb: verb.clone(), danger: true } }
+
+/// Where Cancel is in the order of the keyboard, and the verb. Cancel comes first only when a slip
+/// would do harm: after filling in a field, Tab and Enter go ahead.
+priv fn Dialog.buttons(d: Dialog) -> (u64, u64) { let n = d.fields.len(); if d.danger || n == 0 { (n, n + 1) } else { (n + 1, n) } }
 
 /// Something to read and close.
 pub fn Dialog.tell(title: str, move lines: Vec<str>) -> Dialog { Dialog { title: title.clone(), lines: move lines } }
@@ -110,14 +114,14 @@ pub fn Dialog.on_event(mut d: Dialog, e: terminal.Event) -> Answer {
     let back = (mods & terminal.MOD_SHIFT) != 0
     if code == terminal.KEY_ESCAPE { return .Cancel }
     if d.verb.is_empty() { return if code == terminal.KEY_ENTER || code == 'q' || code == ' ' { .Cancel } else { .Nothing } }
-    let cancel = d.fields.len()
-    let stops = cancel + 2
+    let (cancel, verb) = d.buttons()
+    let stops = d.fields.len() + 2
     d.problem = ""
     if code == terminal.KEY_UP || code == terminal.KEY_TAB && back { d.focus = (d.focus + stops - 1) % stops; return .Repaint }
     if code == terminal.KEY_DOWN || code == terminal.KEY_TAB { d.focus = (d.focus + 1) % stops; return .Repaint }
     if code == terminal.KEY_ENTER {
         if d.focus == cancel { return .Cancel }
-        if d.focus > cancel || !d.danger { return .Accept }
+        if d.focus == verb || !d.danger { return .Accept }
         d.focus += 1
         return .Repaint
     }
@@ -127,9 +131,9 @@ pub fn Dialog.on_event(mut d: Dialog, e: terminal.Event) -> Answer {
     let left = code == terminal.KEY_LEFT
     let step = left || code == terminal.KEY_RIGHT || code == ' '
     if !step { return .Nothing }
-    if d.focus >= cancel {
+    if d.focus >= d.fields.len() {
         if code == ' ' { return if d.focus == cancel { .Cancel } else { .Accept } }
-        d.focus = if d.focus == cancel { cancel + 1 } else { cancel }
+        d.focus = if d.focus == cancel { verb } else { cancel }
     } else if d.fields[d.focus].kind is .Check { d.fields[d.focus].on = !d.fields[d.focus].on }
     else {
         let n = d.fields[d.focus].options.len()
@@ -226,11 +230,12 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, p: Palette) {
     let yes = " ${d.verb} "
     let start = x + w - 2 - no.str_width() - if d.verb.is_empty() { 0 } else { yes.str_width() + 1 }
     let lit = terminal.style_full(p.strong, p.select, terminal.ATTR_BOLD)
-    let cancel = d.fields.len()
-    let next = terminal.put_str(mut g, start, at, no, if d.focus == cancel || d.verb.is_empty() { lit } else { muted })
-    if d.verb.is_empty() { return }
+    let (cancel, verb) = d.buttons()
+    if d.verb.is_empty() { let _ = terminal.put_str(mut g, start, at, no, lit); return }
     let hot = if d.danger { terminal.style_full(terminal.hex_color(0x2B1111), p.bad, terminal.ATTR_BOLD) } else { lit }
-    let _ = terminal.put_str(mut g, next + 1, at, yes, if d.focus == cancel + 1 { hot } else { terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground) })
+    let (no_at, yes_at) = if cancel < verb { (start, start + no.str_width() + 1) } else { (start + yes.str_width() + 1, start) }
+    let _ = terminal.put_str(mut g, no_at, at, no, if d.focus == cancel { lit } else { muted })
+    let _ = terminal.put_str(mut g, yes_at, at, yes, if d.focus == verb { hot } else { terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground) })
 }
 
 priv fn type_key(mut d: Dialog, code: u32) -> Answer { d.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
@@ -252,6 +257,8 @@ test "typing replaces a filled-in value, moving first edits it" {
     let digits: Vec<u32> = ['1', 'x', '2']
     for c in digits { let _ = type_key(mut d, c) }
     assert d.number(0) == .Some(12)
+    // As in K9s, Tab leads from the last field to the button that goes ahead.
+    assert type_key(mut d, terminal.KEY_TAB) is .Repaint && type_key(mut d, terminal.KEY_ENTER) is .Accept
     d = Dialog.ask("Image", [], "Set")
     d.add_text("app", "web:1.0")
     let _ = type_key(mut d, terminal.KEY_BACKSPACE)

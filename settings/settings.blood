@@ -49,6 +49,8 @@ pub struct Settings {
     pub shell_image: str = "busybox:1.36"
     pub shell_namespace: str = "default"
     pub forward_address: str = "localhost"
+    /// Say how many pods each node runs, which takes the list of all of them.
+    pub count_pods: bool = true
     pub limits: Limits = Limits {}
     /// Typed word to `group/version/plural`, `version/plural`, or another command line.
     pub aliases: Map<str, str> = Map.new()
@@ -121,6 +123,7 @@ pub fn load(dirs: Vec<str>, plugin_dirs: Vec<str>) -> Settings needs { std.sys.F
         s.log_time = ekg.doc.flag(d, logger, "showTime", s.log_time)
         s.shell_image = ekg.doc.text(d, shell, "image", s.shell_image)
         s.forward_address = ekg.doc.text(d, k, "portForwardAddress", s.forward_address)
+        s.count_pods = !ekg.doc.flag(d, k, "disablePodCounting", !s.count_pods)
         s.shell_namespace = ekg.doc.text(d, shell, "namespace", s.shell_namespace)
         let cpu = ekg.doc.child(d, limits, "cpu")
         let memory = ekg.doc.child(d, limits, "memory")

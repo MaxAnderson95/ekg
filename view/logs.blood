@@ -187,7 +187,7 @@ pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
         v.follow.since = if code == '0' { .Tail } else if code == '1' { .Head } else { .Seconds { n: 60 * minutes[(code - '0').to_u64()] } }
         return v.start_over()
     }
-    if code == '/' { v.text.typing = true; return .Repaint }
+    if code == '/' { v.filter(""); v.text.typing = true; return .Repaint }
     if code == terminal.KEY_ESCAPE && v.text.is_searching() { v.filter(""); return .Repaint }
     if code == 's' { v.text.follow = !v.text.follow; return .Repaint }
     if code == 't' { v.times = !v.times; v.show_all(); return .Repaint }
@@ -201,12 +201,12 @@ pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
 priv fn Logs.set_hints(mut v: Logs) {
     let since = v.follow.since
     v.text.hints = [
-        Hint { text: "0 tail", on: since is .Tail }, Hint { text: "1 head", on: since is .Head }
-        Hint { text: "2 1m", on: since == .Seconds { n: 60 } }, Hint { text: "3 5m", on: since == .Seconds { n: 300 } }
-        Hint { text: "4 15m", on: since == .Seconds { n: 900 } }, Hint { text: "5 30m", on: since == .Seconds { n: 1800 } }
-        Hint { text: "6 1h", on: since == .Seconds { n: 3600 } }, Hint { text: "s scroll", on: v.text.follow }, Hint { text: "w wrap", on: v.text.wrap }
-        Hint { text: "t time", on: v.times }, Hint { text: "a all", on: v.follow.all }, Hint { text: "m mark" }, Hint { text: "C clear" }
-        Hint { text: "/ filter" }, Hint { text: "c copy" }, Hint { text: "^S save" }, Hint { text: "f full" }
+        Hint { key: "/", text: "filter" }, Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }
+        Hint { key: "t", text: "time", on: v.times }, Hint { key: "a", text: "all", on: v.follow.all }, Hint { key: "m", text: "mark" }, Hint { key: "C", text: "clear" }
+        Hint { key: "0", text: "tail", on: since is .Tail }, Hint { key: "1", text: "head", on: since is .Head }
+        Hint { key: "2", text: "1m", on: since == .Seconds { n: 60 } }, Hint { key: "3", text: "5m", on: since == .Seconds { n: 300 } }
+        Hint { key: "4", text: "15m", on: since == .Seconds { n: 900 } }, Hint { key: "5", text: "30m", on: since == .Seconds { n: 1800 } }
+        Hint { key: "6", text: "1h", on: since == .Seconds { n: 3600 } }, Hint { key: "c", text: "copy" }, Hint { key: "^S", text: "save" }, Hint { key: "f", text: "full" }
     ]
 }
 

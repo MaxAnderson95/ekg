@@ -267,6 +267,9 @@ priv fn mark_range(mut t: Table, rows: Vec<ekg.kube.Row>) {
     if t.cursor < t.order.len() { t.marked_last = row_id(rows[t.order[t.cursor]]) }
 }
 
+/// Forgets every mark.
+pub fn Table.unmark(mut t: Table) { t.marks.clear() }
+
 /// The rows an action is about, in display order, and how many of them the filter hides: every
 /// marked one, else the one under the cursor.
 pub fn Table.targets(t: Table, rows: Vec<ekg.kube.Row>) -> (Vec<u64>, u64) {
@@ -395,7 +398,7 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
         'k' => move_to(mut t, rows, at - 1)
         'g' => move_to(mut t, rows, 0)
         'G' => move_to(mut t, rows, t.order.len().to_i64())
-        '/' => t.typing = true
+        '/' => { t.typing = true; t.filter = ""; t.arrange(rows) }
         ' ' => toggle_mark(mut t, rows)
         _ => {
             if code == terminal.KEY_HOME { move_to(mut t, rows, 0) }
@@ -521,6 +524,22 @@ priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f
     if x + note.str_width() + where_len + 5 < g.cols { let _ = terminal.put_str(mut g, g.cols - where_len - 1, 0, f.context, muted) }
 }
 
+/// Narrows the widest of some columns until everything fits, none below `floor` or its title.
+priv fn take_from(mut widths: Vec<u64>, which: Vec<u64>, floor: u64, mut total: u64, cols: u64, titles: Vec<str>) {
+    while total > cols {
+        let widest: Option<u64> = .None
+        for k in which {
+            let least = if k < titles.len() { std.num.max<u64>(floor, titles[k].str_width()) } else { floor }
+            if widths[k] <= least { continue }
+            if widest is .Some(w) && widths[w] >= widths[k] { continue }
+            widest = .Some(k)
+        }
+        let .Some(k) = widest else { return }
+        widths[k] -= 1
+        total -= 1
+    }
+}
+
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
     let p = palette(f.colors)
     let none: terminal.Color = .Default
@@ -563,6 +582,17 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         if away { behind -= 1 }
         if t.is_shown(k) && !away { total += widths[k] + GAP } else { widths[k] = 0 }
     }
+    let elastic = t.elastic()
+    let wordy = elastic > 1 && t.columns.len() > elastic - 2 && t.columns[elastic - 2].flex
+    // What the narrow view shortens, apart from the name and the column a row is about: words, not
+    // numbers and not a status.
+    let others: Vec<u64> = if t.show_namespace { [0] } else { [] }
+    for k in 0..t.columns.len() { if k + 2 != elastic && !t.columns[k].right && !t.columns[k].tone { others.push(k + 2) } }
+    if !t.wide {
+        // A list of ports or addresses may be endless, and must not cost other columns their place.
+        take_from(mut widths, others, 40, mut total, g.cols, titles)
+        if elastic > 1 { take_from(mut widths, [elastic], 45, mut total, g.cols, titles) }
+    }
     // The wide view keeps everything and scrolls; the other gives up what matters least.
     for spare in [true, false] {
         for k in 0..t.columns.len() {
@@ -570,12 +600,26 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
             if !t.wide && total > g.cols && widths[i] > 0 && t.columns[i - 2].optional && t.columns[i - 2].spare == spare { total -= widths[i] + GAP; widths[i] = 0 }
         }
     }
-    // One column takes what is spare, and gives what is missing.
-    let elastic = t.elastic()
+    // An event's age says no more than when it was last seen.
+    if wordy && !t.wide && total > g.cols && t.places.is_empty() && widths[count - 1] > 0 { total -= widths[count - 1] + GAP; widths[count - 1] = 0 }
     t.cut_off = t.wide && total > g.cols
+    // One column takes what is spare; what is missing comes from the names last.
     if total < g.cols { widths[elastic] += std.num.min<u64>(g.cols - total, SPREAD) } else if !t.wide {
-        let over = total - g.cols
-        widths[elastic] = if widths[elastic] > over + 8 { widths[elastic] - over } else { 8 }
+        for floor in [20u64, 14] {
+            take_from(mut widths, others, floor, mut total, g.cols, titles)
+            if elastic > 1 { take_from(mut widths, [elastic], 2 * floor - 12, mut total, g.cols, titles) }
+        }
+        if !wordy {
+            // An IPv4 address is never cut before a list is.
+            let lists: Vec<u64> = []
+            for k in others { if widths[k] > 0 && !t.columns[std.num.max<u64>(k, 2) - 2].title.ends_with("-IP") { lists.push(k) } }
+            take_from(mut widths, lists, 9, mut total, g.cols, titles)
+            if elastic > 1 { take_from(mut widths, [elastic], 10, mut total, g.cols, titles) }
+        }
+        for floor in [30u64, 16] { take_from(mut widths, [1], floor, mut total, g.cols, titles) }
+        let every: Vec<u64> = []
+        for k in 0..count { every.push(k) }
+        take_from(mut widths, every, 8, mut total, g.cols, [])
     }
 
     let tally = if t.filter.is_empty() && !t.troubled { "${t.total}" } else { "${t.order.len()} of ${t.total}${if t.troubled { " with problems" } else { "" }}" }
@@ -616,7 +660,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
                 shift = r.branch.str_width()
                 let _ = terminal.put_str(mut g, at, y, r.branch, terminal.style_fg_bg(p.muted, ground))
             }
-            let shown = ui.tokens.fit(s, w - shift, .Middle)
+            // A sentence or a list is read from its start; a name says as much at its end.
+            let shown = ui.tokens.fit(s, w - shift, if k > 1 && (s.contains(" ") || s.contains(",")) { .Right } else { .Middle })
             let _ = terminal.put_str(mut g, at + shift, y, shown, terminal.style_fg_bg(ink, ground))
             if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], terminal.style_full(p.accent, ground, terminal.ATTR_BOLD)) }
             at += w + GAP

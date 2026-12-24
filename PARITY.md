@@ -51,7 +51,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Edit `e`, scale `s`, restart `r`, set image `i`, rollback ctrl-l
 - [x] Shell `s`, attach `a`, node shell
 - [x] File transfer `t`, sanitize `z`
-- [x] Port-forward shift-f with annotations, from a container too, list `f`, stop
+- [x] Port-forward shift-f with annotations, from a container too, list `f`, stop; ends with its pod, and a taken local port is refused
 - [x] Cordon and uncordon, drain with options
 - [x] CronJob trigger and suspend
 - [x] Read-only mode disables every change

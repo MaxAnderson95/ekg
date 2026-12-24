@@ -19,7 +19,7 @@ the guide and its internals are not.
 - `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.
 - `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal), port-forwards, and copies and other commands out of sight (`Children.quietly`). None can wake the loop, which looks every 50 ms while `Children.is_busy`.
 - `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
-- `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
+- `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/guard.blood`: ends a port-forward when its pod is gone. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
 - `settings/`: K9s's own files, read and never written. `views.blood` has its custom views and jumps, `plugins.blood` its plugins, and `Settings.in_context` what one context adds.
 - `doc/path.blood`: values out of JSON by JSONPath, and Go templates over them. A feed made `with_paths` ends its rows in such cells, at the price of whole objects.
 - `kube/memory.blood`: rows kept on disk for the first moments of the next start. `Feed.borrow_from` does the same within a run.

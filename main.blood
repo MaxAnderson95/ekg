@@ -27,10 +27,16 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
     std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
     let died: Vec<str> = []
-    let changed = children.listen(mut died)
+    let opened: Vec<str> = []
+    let changed = children.listen(mut opened, mut died)
     match app.errand() {
         .Nothing => {}
-        .Open(tunnel) => { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000); changed = true }
+        .Open(tunnel) => {
+            let port = kubectl.taken_port(tunnel)
+            if port.is_empty() { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000) } else { app.actions.refuse_forward("Something on this machine already listens on port $port.") }
+            changed = true
+        }
+        .Lose { id, why } => { if children.lose(id, why) is .Some(line) { died.push(line) }; changed = true }
         .Quiet(session) => { children.quietly(link.context, session); changed = true }
         .Close(ids) => { children.stop(ids); changed = true }
         .Hand(session) => {
@@ -53,7 +59,7 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
         if e.code == 0 { config.reload(); link.know(config); app.know_contexts(config) }
         app.returned(e)
     }
-    if changed { app.show_forwards(children.rows(), died) }
+    if changed { app.show_forwards(children.rows(), opened, died) }
     app.actions.take_stirred() || changed
 }
 
@@ -141,7 +147,9 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                 let e = screen.read_event_at(input, host.now())
                 if e is .None { break }
                 if e is .Resize { .. } { dirty = true; continue }
-                match app.on_event(e) {
+                let wish = app.on_event(e)
+                if (wish is .Quit || wish is .Context { .. }) && leave_by == 0 && app.holds_back() { dirty = true; continue }
+                match wish {
                     .Quit => {
                         app.actions.wind_up()
                         if leave_by == 0 { keep.remember(link.context, app.memoirs(std.time.wall_ns() / 1_000_000_000)) }

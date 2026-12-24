@@ -88,6 +88,9 @@ pub struct Revision {
     pub owner: str
     pub owner_uid: str
     pub images: Vec<str>
+    /// The replica set's own name, and why it came about if somebody wrote that down.
+    pub name: str
+    pub cause: str
     pub created: i64
     /// The pod template, as the server wrote it.
     pub template: str
@@ -112,7 +115,7 @@ pub fn read_revisions(body: [u8]) -> Vec<Revision> fails { std.json.Bad } {
         for c in d.containers { if !c.init { images.push(c.image.clone()) } }
         out.push(Revision {
             number, uid: meta.str_or("uid", "")?, namespace_name: meta.str_or("namespace", "")?, owner: owner.str_or("name", "")?, owner_uid: owner.str_or("uid", "")?
-            images: move images, created: (std.time.parse_rfc3339(meta.str_or("creationTimestamp", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+            images: move images, name: meta.str_or("name", "")?, cause: notes.str_or("kubernetes.io/change-cause", "")?, created: (std.time.parse_rfc3339(meta.str_or("creationTimestamp", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
             template: std.text.from_utf8_lossy(template.raw()?)
         })
     }

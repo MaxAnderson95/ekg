@@ -62,6 +62,12 @@ pub struct App {
     pub crumbs: bool = true
     /// The port-forwards as rows, whichever cluster they lead to.
     priv forwards: Vec<ekg.kube.Row> = []
+    /// Watches the pods they lead to.
+    priv guards: Vec<Guard> = []
+    /// How wide the last frame was.
+    priv cols: u64 = 120
+    /// Until when, in Unix seconds, leaving in the middle of a drain is meant.
+    priv warned: i64 = 0
 }
 
 priv fn forward_kind() -> ekg.kube.Kind { ekg.kube.Kind { plural: "portforwards", singular: "port-forward", namespaced: false } }
@@ -146,6 +152,10 @@ priv fn feed_for(a: App, p: Page) -> ekg.kube.Feed {
     if p.kind.group == OWN { return own_feed(a, p) }
     if p.kind.plural == "portforwards" && p.kind.verbs.is_empty() { return ekg.kube.Feed.fixed("portforwards", ekg.kubectl.tunnel_columns(), a.forwards.clone()) }
     let feed = ekg.kube.Feed.with_paths(p.kind, p.namespace_name, p.selector, p.paths)
+    if a.settings.count_pods && p.kind.plural == "nodes" && p.kind.group.is_empty() && a.catalog.find("pods") is .Some(pods) {
+        feed.with_census(pods)
+        for f in a.feeds { if feed.count_from(f) { break } }
+    }
     for i in 0..a.feeds.len() { if feed.borrow_from(a.feeds[a.feeds.len() - 1 - i]) { break } }
     feed
 }
@@ -196,6 +206,7 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     a.catalog.keep_up(mut l)
     a.actions.keep_up(mut l)
     keep_leaping(mut a, mut l)
+    keep_guards(mut a, mut l)
     while a.feeds.len() > WARM {
         a.feeds[0].stop(mut l)
         let _ = try a.feeds.remove(0)
@@ -333,7 +344,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         let taken = false
         while i > 0 && !taken { i -= 1; taken = a.feeds[i].on_event(mut l, e) }
         if !taken { taken = a.ahead.on_event(e) }
-        if !taken && (a.actions.on_network(mut l, e) || take_leap(mut a, e)) { taken = true; changed = true }
+        if !taken && (a.actions.on_network(mut l, e) || take_leap(mut a, e) || take_guards(mut a, mut l, e)) { taken = true; changed = true }
         if !taken { let _ = a.catalog.on_event(e) }
     }
     if a.catalog.revision != known && !a.waiting.is_empty() {
@@ -366,7 +377,10 @@ pub fn App.say(mut a: App, what: str) { a.note = what.clone() }
 /// Forgets everything about the cluster we were on and starts afresh on `view`, a command line.
 pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: str, favorites: Vec<str>, colors: ekg.settings.Colors) {
     a.context = context.clone()
-    a.favorites = favorites.clone()
+    a.favorites = []
+    // `0` already goes to all of them, and K9s numbers the others from 1.
+    for f in favorites { if f != "all" { a.favorites.push(f.clone()) } }
+    a.guards.clear()
     a.colors = colors
     a.actions.colors = colors
     a.catalog = ekg.kube.Catalog.new()
@@ -497,7 +511,7 @@ priv fn App.enter(mut a: App) -> Wish {
             let place = a.namespace_name.clone()
             a.open(inside, place, "", "")
         }
-        _ => return open_inside(mut a)
+        _ => { let inside = open_inside(mut a); return if inside is .Nothing { a.open_doc(.Described, false) } else { inside } }
     }
     .Repaint
 }
@@ -585,8 +599,18 @@ pub fn App.know_contexts(mut a: App, config: ekg.kube.Config) {
     for f in mut a.feeds { if f.kind.plural == "contexts" && f.kind.verbs.is_empty() { f.rows = a.contexts.clone(); f.revision += 1 } }
 }
 
-/// The port-forwards changed; `died` says how some of them ended.
-pub fn App.show_forwards(mut a: App, move rows: Vec<ekg.kube.Row>, died: Vec<str>) {
+/// Whether leaving the cluster has to wait for a second go, because it would break off a drain.
+pub fn App.holds_back(mut a: App) -> bool {
+    let node = a.actions.draining()
+    if node.is_empty() || a.actions.now < a.warned { return false }
+    a.warned = a.actions.now + 10
+    a.note = "still draining $node: again to leave it cordoned and half empty"
+    true
+}
+
+/// The port-forwards changed; `opened` says which began to listen, `died` says how some of them ended.
+pub fn App.show_forwards(mut a: App, move rows: Vec<ekg.kube.Row>, opened: Vec<str>, died: Vec<str>) {
+    for line in opened { a.actions.won_forward(line) }
     for line in died { a.actions.lost_forward(line) }
     a.forwards = move rows
     for i in 0..a.feeds.len() {
@@ -597,7 +621,12 @@ pub fn App.show_forwards(mut a: App, move rows: Vec<ekg.kube.Row>, died: Vec<str
 pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     if a.settings.keep_on_interrupt && e is .Key { code: 'c', mods, .. } && (mods & terminal.MOD_CTRL) != 0 { return .Nothing }
     let top = a.pages.len() - 1
-    if a.actions.is_open() { return match a.actions.on_event(e) { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit } }
+    if a.actions.is_open() {
+        let act = a.actions.on_event(e)
+        // What was marked is on its way out; the next key means the row under the cursor again.
+        if a.actions.take_spent() { a.pages[top].table.unmark() }
+        return match act { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
+    }
     if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         let ctrl = (mods & terminal.MOD_CTRL) != 0
         // Whoever presses a key has moved on.
@@ -804,6 +833,7 @@ pub fn reverse_lit(mut g: terminal.Grid) {
 
 pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, now: i64) {
     let top = a.pages.len() - 1
+    a.cols = g.cols
     let _ = a.refresh()
     let said = if trouble.is_empty() { a.note.clone() } else { trouble.clone() }
     let about: Vec<str> = []

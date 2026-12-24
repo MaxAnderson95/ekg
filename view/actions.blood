@@ -66,6 +66,7 @@ pub struct Actions {
     priv chores: Vec<ekg.kubectl.Session> = []
     /// Something on screen changed without an event having caused it.
     priv stirred: bool = false
+    priv spent: bool = false
     priv said: str = ""
     priv good: bool = true
 }
@@ -256,7 +257,7 @@ priv fn Actions.ask(mut s: Actions) {
         .Rollback => {
             let d = Dialog.warn("Roll back deployment ${s.revisions[0].namespace_name}/${s.revisions[0].owner}?", ["Its pods are replaced with those of the revision."], "Roll back")
             let options: Vec<str> = []
-            for r in s.revisions { options.push("revision ${r.number}: ${std.text.join(r.images, ", ")}") }
+            for r in s.revisions { options.push("${r.number}, ${age_text(s.now - r.created)} old, ${std.text.join(r.images, ", ")}, ${r.name}${if r.cause.is_empty() { "" } else { ", ${r.cause}" }}") }
             d.add_choice("Back to", move options, 0)
             d
         }
@@ -356,7 +357,7 @@ priv fn Actions.forward(mut s: Actions, remote: str, local: str, address: str) -
         .Ok(pairs) => {
             let t: view ekg.kube.Target = s.targets[0]
             s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), about: "${t.kind.word()}/${t.name}", pairs: pairs.clone(), address: if address.is_empty() { s.forward_address.clone() } else { address.clone() } }))
-            s.say("forwarding ${std.text.join(pairs, ", ")} to ${t.name}; f lists every port-forward", true)
+            s.say("opening a port-forward to ${t.name}", true)
             .None
         }
         .Err(e) => .Some(e.detail.clone())
@@ -509,6 +510,7 @@ priv fn Actions.accept(mut s: Actions) {
         }
         .Edit => return
     }
+    s.spent = s.plan is .Delete | .Kill
     s.works.push(Work { plan: s.plan, past, tail, targets: s.targets.clone(), batch: ekg.kube.Batch.new(move asks) })
 }
 
@@ -681,6 +683,21 @@ pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
     let (title, lines) = e.verdict()
     if !title.is_empty() { s.tell(title, lines.clone()) } else if !lines.is_empty() { s.say(lines[0], true) }
 }
+
+/// Port-forwards that listen by now.
+pub fn Actions.won_forward(mut s: Actions, line: str) { s.say("$line; f lists every port-forward", true) }
+
+/// Tells the user why a port-forward was not even tried.
+pub fn Actions.refuse_forward(mut s: Actions, line: str) { s.said = ""; s.tell("Cannot forward", [line.clone()]) }
+
+/// Ends a port-forward that leads nowhere any more.
+pub fn Actions.lose_forward(mut s: Actions, id: str, why: str) { s.errands.push(.Lose { id: id.clone(), why: why.clone() }) }
+
+/// The node being drained, if any.
+pub fn Actions.draining(s: Actions) -> str { if s.drains.is_empty() { "" } else { s.drains[0].node.name.clone() } }
+
+/// Whether what was just sent takes the marked objects away. True once.
+pub fn Actions.take_spent(mut s: Actions) -> bool { std.mem.replace(mut s.spent, false) }
 
 /// A port-forward died by itself.
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }

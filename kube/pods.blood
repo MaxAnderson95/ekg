@@ -218,10 +218,10 @@ pub fn pod_columns() -> Vec<Column> {
         Column { title: "READY", right: true, sense: .Ratio, key: 'R' }, Column { title: "STATUS", tone: true, key: 'S' }
         Column { title: "RESTARTS", right: true, optional: true, sense: .Number, key: 'T' }
         Column { title: "LAST RESTART", right: true, wide: true, sense: .Moment }
-        Column { title: "CPU", right: true, sense: .Quantity, key: 'C', gauge: .Cpu }
+        Column { title: "CPU", right: true, optional: true, sense: .Quantity, key: 'C', gauge: .Cpu }
         Column { title: "%CPU/R", right: true, sense: .Percent, key: 'X', gauge: .CpuOfRequest, optional: true, spare: true }
         Column { title: "%CPU/L", right: true, sense: .Percent, gauge: .CpuOfLimit, optional: true }
-        Column { title: "MEM", right: true, sense: .Quantity, key: 'M', gauge: .Memory }
+        Column { title: "MEM", right: true, optional: true, sense: .Quantity, key: 'M', gauge: .Memory }
         Column { title: "%MEM/R", right: true, sense: .Percent, key: 'Z', gauge: .MemoryOfRequest, optional: true, spare: true }
         Column { title: "%MEM/L", right: true, sense: .Percent, gauge: .MemoryOfLimit, optional: true }
         Column { title: "CPU/RL", right: true, wide: true }, Column { title: "MEM/RL", right: true, wide: true }

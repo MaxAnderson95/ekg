@@ -61,6 +61,15 @@ pub fn rules_of(role: [u8], namespace_name: str, through: str) -> Vec<ekg.kube.R
 
 priv struct Grant { namespace_name: str, role_kind: str, role: str }
 
+/// Whether a binding for `kind` `name` holds for the one asked about, itself or as one of a group
+/// everybody of its sort is in. Which other groups a user is in, only their sign-in knows.
+priv fn covers(kind: str, name: str, namespace_name: str, who: str, whose: str, its_namespace: str) -> bool {
+    if kind == who && name == whose { return who != "ServiceAccount" || its_namespace.is_empty() || namespace_name == its_namespace }
+    if who == "ServiceAccount" && kind == "User" { return name == "system:serviceaccount:$its_namespace:$whose" }
+    if kind != "Group" || who == "Group" { return false }
+    name == "system:authenticated" || who == "ServiceAccount" && (name == "system:serviceaccounts" || name == "system:serviceaccounts:$its_namespace")
+}
+
 /// The roles a list of bindings gives a subject, each with the namespace it holds in.
 priv fn grants(bindings: [u8], kind: str, subject_namespace: str, name: str) -> Vec<Grant> fails { std.json.Bad } {
     let out: Vec<Grant> = []
@@ -70,8 +79,7 @@ priv fn grants(bindings: [u8], kind: str, subject_namespace: str, name: str) -> 
         let .Some(found) = b.opt_field("subjects")? else { continue }
         let subjects = found
         while subjects.next_elem()? is .Some(s) {
-            if s.str_or("kind", "")? != kind || s.str_or("name", "")? != name { continue }
-            if kind == "ServiceAccount" && !subject_namespace.is_empty() && s.str_or("namespace", place)? != subject_namespace { continue }
+            if !covers(s.str_or("kind", "")?, s.str_or("name", "")?, s.str_or("namespace", place)?, kind, name, subject_namespace) { continue }
             let role = b.field("roleRef")?
             out.push(Grant { namespace_name: place.clone(), role_kind: role.str_or("kind", "")?, role: role.str_or("name", "")? })
             break
@@ -83,7 +91,9 @@ priv fn grants(bindings: [u8], kind: str, subject_namespace: str, name: str) -> 
 pub fn can(kind: str, subject_namespace: str, name: str, cluster_bindings: [u8], bindings: [u8], cluster_roles: [u8], roles: [u8]) -> Vec<ekg.kube.Row> fails { std.json.Bad } {
     let held = grants(cluster_bindings, kind, subject_namespace, name)?
     for g in grants(bindings, kind, subject_namespace, name)? { held.push(g.clone()) }
+    // Everybody signed in may read a dozen paths, which must not push down what matters.
     let out: Vec<ekg.kube.Row> = []
+    let paths: Vec<ekg.kube.Row> = []
     for pair in [("ClusterRole", cluster_roles), ("Role", roles)] {
         let items = std.json.Cursor.new(pair.1).field("items")?
         while items.next_elem()? is .Some(role) {
@@ -93,10 +103,13 @@ pub fn can(kind: str, subject_namespace: str, name: str, cluster_bindings: [u8],
             // The same cluster role can be bound in many namespaces, and each one counts.
             for g in held {
                 if g.role_kind != pair.0 || g.role != role_name || pair.0 == "Role" && g.namespace_name != place { continue }
-                for r in read_rules(role, g.namespace_name, "${if pair.0 == "Role" { "role" } else { "clusterrole" }}/$role_name")? { out.push(r.clone()) }
+                for r in read_rules(role, g.namespace_name, "${if pair.0 == "Role" { "role" } else { "clusterrole" }}/$role_name")? { if r.cells[0] == "URL path" { paths.push(r.clone()) } else { out.push(r.clone()) } }
             }
         }
     }
+    out.sort_by { a, b => "${a.namespace_name} ${a.name}".cmp("${b.namespace_name} ${b.name}") }
+    paths.sort_by { a, b => a.name.cmp(b.name) }
+    for r in paths { out.push(r.clone()) }
     out
 }
 
@@ -120,6 +133,12 @@ pub fn subjects(kind: str, cluster_bindings: [u8], bindings: [u8]) -> Vec<ekg.ku
     let out: Vec<ekg.kube.Row> = []
     for name in names { out.push(ekg.kube.Row { name: name.clone(), uid: name.clone(), cells: ["${count.get_cloned(name) ?? 0}"] }) }
     out
+}
+
+test "a service account has what its groups have, and a user what everybody signed in has" {
+    for g in ["system:serviceaccounts", "system:serviceaccounts:web", "system:authenticated"] { assert covers("Group", g, "", "ServiceAccount", "bot", "web") }
+    assert !covers("Group", "system:serviceaccounts:other", "", "ServiceAccount", "bot", "web") && covers("User", "system:serviceaccount:web:bot", "", "ServiceAccount", "bot", "web")
+    assert covers("Group", "system:authenticated", "", "User", "bob", "") && !covers("Group", "system:masters", "", "User", "bob", "") && !covers("Group", "system:authenticated", "", "Group", "devs", "")
 }
 
 test "a role bound in two namespaces counts in both, and service accounts match by namespace" {

@@ -1,0 +1,32 @@
+/// Port-forwards end with their pod. kubectl notices only when somebody next connects, so we watch
+/// the pods ourselves. One to a service or deployment is left to kubectl, which picked the pod.
+namespace ekg.view
+
+priv struct Guard { id: str, pod: ekg.kube.Feed, uid: str = "" }
+
+priv fn guards(a: App, id: str) -> bool { for g in a.guards { if g.id == id { return true } } else { false } }
+
+priv fn keep_guards(mut a: App, mut l: ekg.kube.Link) {
+    for r in a.forwards {
+        if r.health != ekg.kube.Health.Good || !r.name.starts_with("pod/") || r.cells[3] != a.context || guards(a, r.uid) { continue }
+        let .Some(pods) = a.catalog.find("pods") else { return }
+        a.guards.push(Guard { id: r.uid.clone(), pod: ekg.kube.Feed.new(pods, r.cells[0], ekg.kube.only_named(r.name[4..r.name.len()].clone())) })
+    }
+    let i: u64 = 0
+    while i < a.guards.len() {
+        let open = for r in a.forwards { if r.uid == a.guards[i].id && r.health == ekg.kube.Health.Good { break true } } else { false }
+        if open { a.guards[i].pod.keep_up(mut l); i += 1 } else { a.guards[i].pod.stop(mut l); let _ = try a.guards.remove(i) }
+    }
+}
+
+priv fn take_guards(mut a: App, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
+    for i in 0..a.guards.len() {
+        if !a.guards[i].pod.on_event(mut l, e) { continue }
+        if !(a.guards[i].pod.state is .Live) { return true }
+        let now = if a.guards[i].pod.rows.is_empty() { "" } else { a.guards[i].pod.rows[0].uid.clone() }
+        if a.guards[i].uid.is_empty() && !now.is_empty() { a.guards[i].uid = now }
+        else if now != a.guards[i].uid || now.is_empty() { let id = a.guards[i].id.clone(); a.actions.lose_forward(id, "its pod is gone") }
+        return true
+    }
+    false
+}

@@ -71,6 +71,8 @@ pub enum Errand {
     Open { tunnel: Tunnel }
     /// Ends tunnels, by the `uid` of their rows.
     Close { ids: Vec<str> }
+    /// Ends one whose far end is gone, and keeps it in the list with the reason.
+    Lose { id: str, why: str }
 }
 
 pub fn shell_session(pod: ekg.kube.Target, container: str) -> Session {

@@ -16,7 +16,7 @@ pub struct Styled {
 }
 
 /// A key and what it does, on the bottom line; lit while it is switched on.
-pub struct Hint { pub text: str, pub on: bool = false }
+pub struct Hint { pub key: str, pub text: str, pub on: bool = false }
 
 pub struct Text {
     pub colors: ekg.settings.Colors = ekg.settings.Colors {}
@@ -411,8 +411,9 @@ priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>, f: Frame, p: Palette
     let long = crumbs.str_width() + 2
     if f.taken == 0 && long > 2 && long * 2 < g.cols { room = g.cols - long; let _ = terminal.put_str(mut g, room, g.rows - 1, crumbs, terminal.style_fg(p.muted)) }
     for h in hints {
-        if x + h.text.str_width() >= room { break }
-        x = terminal.put_str(mut g, x, g.rows - 1, h.text, terminal.style_fg(if h.on { p.accent } else { p.muted })) + 2
+        let line = "${h.key} ${h.text}"
+        if x + line.str_width() >= room { break }
+        x = terminal.put_str(mut g, x, g.rows - 1, line, terminal.style_fg(if h.on { p.accent } else { p.muted })) + 2
     }
 }
 

@@ -153,19 +153,47 @@ pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs {
     c.records.push(move record)
 }
 
+priv fn is_taken(at: std.sys.SocketAddr) -> bool needs { std.os.Libc } {
+    let fd = std.os.tcp_listen_with(at, std.sys.ListenOptions {}) catch { e => return e.code == std.os.EADDRINUSE }
+    std.os.close_quiet(move fd)
+    false
+}
+
+/// Which local port of a tunnel somebody else listens on; empty for none. kubectl would not say:
+/// it settles for whichever of IPv4 and IPv6 it can get.
+pub fn taken_port(t: Tunnel) -> str needs { std.os.Libc } {
+    for host in (if t.address == "localhost" { "127.0.0.1,::1" } else { t.address }).split(",") {
+        let ip = std.sys.IpAddr.parse(host.trim()) catch { _ => continue }
+        for p in t.pairs {
+            let port = std.num.parse_u64(p.split(":")[0]) ?? 0
+            if port == 0 || port > 65535 { continue }
+            if is_taken(std.sys.SocketAddr.from_ip(ip, port.to_u16())) { return "$port" }
+        }
+    }
+    ""
+}
+
+/// Ends a tunnel for a reason of ours.
+pub fn Children.lose(mut c: Children, id: str, why: str) -> Option<str> needs { std.sys.Process } {
+    let n = std.num.parse_u64(id) ?? 0
+    end(mut c, n)
+    for r in mut c.records { if r.id == n && !r.ended { r.ended = true; r.why = why.clone(); return .Some("${r.tunnel.about}: $why") } }
+    .None
+}
+
 pub fn Children.stop(mut c: Children, ids: Vec<str>) needs { std.sys.Process } {
     for id in ids { let n = std.num.parse_u64(id) ?? 0; end(mut c, n); c.records.retain { r => r.id != n } }
 }
 
 /// `Forwarding from 127.0.0.1:8080 -> 80` without its first words.
-priv fn opened(line: str) -> Option<str> {
+priv fn way_in(line: str) -> Option<str> {
     let head: str = "Forwarding from "
     if line.starts_with(head) { .Some(line[head.len()..line.len()].clone()) } else { .None }
 }
 
 priv fn hear(mut r: Record, out: str, err: str) {
     for line in out.split("\n") {
-        let .Some(way) = opened(line) else { continue }
+        let .Some(way) = way_in(line) else { continue }
         // Both families are reported, IPv6 last; it is worth showing only when it is all there is.
         let port = way[way.rfind(" -> ") ?? 0..way.len()].clone()
         let seen = false
@@ -175,9 +203,9 @@ priv fn hear(mut r: Record, out: str, err: str) {
     for line in useful_lines(err) { r.why = line.clone() }
 }
 
-/// Listens to every tunnel without waiting. Answers whether the list changed, and with what a
-/// tunnel that just died said last.
-pub fn Children.listen(mut c: Children, mut died: Vec<str>) -> bool needs { std.sys.Process } {
+/// Listens to every tunnel without waiting. Answers whether the list changed, which tunnels just
+/// opened, and with what one that just died said last.
+pub fn Children.listen(mut c: Children, mut opened: Vec<str>, mut died: Vec<str>) -> bool needs { std.sys.Process } {
     let changed = false
     let gone: Vec<u64> = []
     for i in 0..c.running.len_linear() {
@@ -203,7 +231,9 @@ pub fn Children.listen(mut c: Children, mut died: Vec<str>) -> bool needs { std.
         }
         for k in 0..c.records.len() {
             if c.records[k].id != c.running[i].id { continue }
+            let fresh = c.records[k].open.is_empty()
             hear(mut c.records[k], std.text.from_utf8_lossy(out), std.text.from_utf8_lossy(err))
+            if fresh && !ended && !c.records[k].open.is_empty() { opened.push("forwarding ${std.text.join(c.records[k].open, ", ")} of ${c.records[k].tunnel.about}") }
             if ended {
                 c.records[k].ended = true
                 if c.records[k].why.is_empty() { c.records[k].why = "kubectl ended" }

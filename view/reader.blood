@@ -34,6 +34,9 @@ priv fn Reader.text(r: Reader) -> view Text { if !r.texts.is_empty() { r.texts[0
 pub fn Reader.is_typing(r: Reader) -> bool { r.text().is_typing() }
 pub fn Reader.is_searching(r: Reader) -> bool { r.text().is_searching() }
 
+/// Its keys, as its bottom line has them.
+pub fn Reader.hints(r: Reader) -> Vec<Hint> { r.text().hints.clone() }
+
 /// Asks for what is missing. Runs before every wait while the page is on top.
 pub fn Reader.tend(mut r: Reader, mut l: ekg.kube.Link, now: u64) {
     r.running = true

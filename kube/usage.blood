@@ -8,7 +8,7 @@ priv const RETRY: u64 = 60 * SECOND
 
 /// What a column takes from the metrics.
 @derive(Copy, Eq)
-pub enum Gauge { None, Cpu, CpuOfRequest, CpuOfLimit, Memory, MemoryOfRequest, MemoryOfLimit }
+pub enum Gauge { None, Pods, Cpu, CpuOfRequest, CpuOfLimit, Memory, MemoryOfRequest, MemoryOfLimit }
 
 /// How bad it is to be this full, in percent.
 pub fn strain(percent: f64, limit: ekg.settings.Limit) -> Health { if percent >= limit.critical { .Bad } else if percent >= limit.warn { .Busy } else { .Good } }
@@ -109,7 +109,7 @@ pub fn Meter.fill(m: Meter, columns: Vec<Column>, mut r: Row) {
     if !m.works { return }
     let found = m.readings.lookup(row_key(r))
     for k in 0..columns.len() {
-        if columns[k].gauge == Gauge.None || k >= r.cells.len() { continue }
+        if columns[k].gauge == Gauge.None || columns[k].gauge == Gauge.Pods || k >= r.cells.len() { continue }
         let .Some(u) = found else { r.cells[k] = ""; continue }
         r.cells[k] = match columns[k].gauge {
             .Cpu => cpu_text(u.cpu)
@@ -118,7 +118,7 @@ pub fn Meter.fill(m: Meter, columns: Vec<Column>, mut r: Row) {
             .Memory => memory_text(u.memory)
             .MemoryOfRequest => memory_share(u.memory, r.budget.memory_request)
             .MemoryOfLimit => memory_share(u.memory, r.budget.memory_limit)
-            .None => ""
+            .None | .Pods => ""
         }
     }
 }

@@ -102,6 +102,8 @@ pub struct Feed {
     /// Where the cells come from that a kind we decode does not have: the same list as tables with
     /// whole objects. None or one.
     priv beside: Vec<Feed> = []
+    /// Every pod, for a list of nodes that says how many each runs. None or one.
+    priv census: Vec<Feed> = []
     /// The rows come in an order that means something.
     pub ordered: bool = false
 }
@@ -141,8 +143,9 @@ priv fn join(beside: Feed, count: u64, mut r: Row) {
 
 /// Rows worked out from several answers.
 pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Question) -> Feed {
+    let ordered = question is .Can { .. }
     let report = Report.new(question)
-    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: report.columns.clone() }, report: [move report] }
+    Feed { ordered, kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: report.columns.clone() }, report: [move report] }
 }
 
 /// Rows put together from the lists of several kinds.
@@ -156,6 +159,7 @@ pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend
 pub fn Feed.settle(mut f: Feed) {
     if !f.unsettled { return }
     f.unsettled = false
+    if !f.census.is_empty() { count_pods(mut f) }
     if !f.beside.is_empty() {
         let count = f.layout.columns.len()
         for r in mut f.rows { join(f.beside[0], count, mut r) }
@@ -163,6 +167,7 @@ pub fn Feed.settle(mut f: Feed) {
         f.revision += 1
         return
     }
+    if f.parts.is_empty() { return }
     f.rows = f.blend.rows(f.parts, f.limits)
     f.revision += 1
     f.state = .Live
@@ -171,6 +176,23 @@ pub fn Feed.settle(mut f: Feed) {
         if p.state is .Loading { f.state = .Loading }
         if !p.problem.is_empty() { f.problem = p.problem.clone() }
     }
+}
+
+/// Has a list of nodes say how many pods each runs.
+pub fn Feed.with_census(mut f: Feed, pods: Kind) { f.census = [Feed.new(pods, "", "")]; f.unsettled = true }
+
+/// Starts the count from a warm list of every pod.
+pub fn Feed.count_from(mut f: Feed, warm: Feed) -> bool { for c in mut f.census { return c.borrow_from(warm) }; false }
+
+priv fn count_pods(mut f: Feed) {
+    let at = for k in 0..f.layout.columns.len() { if f.layout.columns[k].gauge == Gauge.Pods { break k } } else { return }
+    let pods: view Feed = f.census[0]
+    if pods.rows.is_empty() && !(pods.state is .Live) { return }
+    let node_at = for k in 0..pods.layout.columns.len() { if pods.layout.columns[k].title == "NODE" { break k } } else { return }
+    let count: Map<str, u64> = Map.new()
+    for r in pods.rows { if node_at < r.cells.len() { count.insert(r.cells[node_at].clone(), (count.get_cloned(r.cells[node_at]) ?? 0) + 1) } }
+    for r in mut f.rows { if at < r.cells.len() { r.cells[at] = "${count.get_cloned(r.name) ?? 0}" } }
+    f.revision += 1
 }
 
 /// Whether its rows are the outcome of a few answers, which nothing keeps up to date.
@@ -183,6 +205,7 @@ pub fn Feed.refresh(mut f: Feed) {
     for r in mut f.report { r.refresh() }
     for p in mut f.parts { p.refresh() }
     for b in mut f.beside { b.refresh() }
+    for c in mut f.census { c.refresh() }
 }
 
 /// Keeps every object's whole protobuf message in its row's `raw`, for callers that read more than
@@ -193,7 +216,7 @@ pub fn Feed.whole(kind: Kind, namespace_name: str, selector: str) -> Feed {
 
 pub fn Feed.columns(f: Feed) -> Vec<Column> {
     let out = f.layout.columns.clone()
-    for c in mut out { if c.gauge != Gauge.None { c.hidden = !f.meter.works } }
+    for c in mut out { if c.gauge == Gauge.Pods { c.hidden = f.census.is_empty() || !f.census[0].problem.is_empty() } else if c.gauge != Gauge.None { c.hidden = !f.meter.works } }
     out
 }
 
@@ -261,6 +284,7 @@ pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.keep_up(mut l) }
     for p in mut f.parts { p.keep_up(mut l) }
     for b in mut f.beside { b.keep_up(mut l) }
+    for c in mut f.census { c.keep_up(mut l) }
     if f.generation == l.generation || f.kind.verbs.is_empty() { return }
     f.generation = l.generation
     f.page = Fetch {}
@@ -273,6 +297,7 @@ priv fn row_key(r: Row) -> str { "${r.namespace_name}/${r.name}" }
 priv fn put(mut f: Feed, move r: Row) {
     f.meter.fill(f.layout.columns, mut r)
     if !f.beside.is_empty() { join(f.beside[0], f.layout.columns.len(), mut r) }
+    if !f.census.is_empty() { f.unsettled = true }
     let key = row_key(r)
     if f.index.get_cloned(key) is .Some(i) { f.rows[i] = move r } else {
         f.index.insert(move key, f.rows.len())
@@ -403,6 +428,10 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
         let known = b.revision
         if b.on_event(mut l, e) { if b.revision != known { f.unsettled = true }; return true }
     }
+    for c in mut f.census {
+        let known = c.revision
+        if c.on_event(mut l, e) { if c.revision != known { f.unsettled = true }; return true }
+    }
     let measured = false
     if f.meter.on_event(e, mut measured) {
         if measured { for r in mut f.rows { f.meter.fill(f.layout.columns, mut r) }; f.revision += 1 }
@@ -451,5 +480,6 @@ pub fn Feed.stop(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.stop(mut l) }
     for p in mut f.parts { p.stop(mut l) }
     for b in mut f.beside { b.stop(mut l) }
+    for c in mut f.census { c.stop(mut l) }
     f.state = .Stale
 }

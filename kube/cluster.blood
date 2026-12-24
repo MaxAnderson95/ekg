@@ -3,11 +3,11 @@ namespace ekg.kube
 
 pub fn node_columns() -> Vec<Column> {
     [
-        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "ROLES", key: 'R' }, Column { title: "TAINTS", right: true, sense: .Number, optional: true }
-        Column { title: "VERSION", key: 'V' }
-        Column { title: "CPU", right: true, sense: .Quantity, key: 'C', gauge: .Cpu }, Column { title: "CPU/A", right: true, sense: .Quantity }
+        Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "ROLES", key: 'R' }, Column { title: "TAINTS", right: true, sense: .Number, optional: true, spare: true }
+        Column { title: "VERSION", key: 'V' }, Column { title: "PODS", right: true, sense: .Number, gauge: .Pods, optional: true }
+        Column { title: "CPU", right: true, optional: true, sense: .Quantity, key: 'C', gauge: .Cpu }, Column { title: "CPU/A", right: true, sense: .Quantity, optional: true, spare: true }
         Column { title: "%CPU", right: true, sense: .Percent, key: 'X', gauge: .CpuOfLimit }
-        Column { title: "MEM", right: true, sense: .Quantity, key: 'M', gauge: .Memory }, Column { title: "MEM/A", right: true, sense: .Quantity }
+        Column { title: "MEM", right: true, optional: true, sense: .Quantity, key: 'M', gauge: .Memory }, Column { title: "MEM/A", right: true, sense: .Quantity, optional: true, spare: true }
         Column { title: "%MEM", right: true, sense: .Percent, key: 'Z', gauge: .MemoryOfLimit }
         Column { title: "PODS/A", right: true, sense: .Number, wide: true }, Column { title: "GPU/A", right: true, sense: .Quantity, wide: true }
         Column { title: "INTERNAL-IP", wide: true }, Column { title: "EXTERNAL-IP", wide: true }, Column { title: "ARCH", wide: true }
@@ -69,7 +69,7 @@ pub fn node_row(src: [u8]) -> Row {
     let budget = Budget { cpu_limit: amount(status, 2, "cpu"), memory_limit: amount(status, 2, "memory") }
     let roles = node_roles(meta.labels)
     let row = row_of(move meta, [
-        std.text.join(words, ","), roles, "${wire.count(spec, 5)}", wire.text(wire.first(info, 7))
+        std.text.join(words, ","), roles, "${wire.count(spec, 5)}", wire.text(wire.first(info, 7)), ""
         "", cpu_text(budget.cpu_limit), "", "", memory_text(budget.memory_limit), "", amount_text(status, 2, "pods"), gpus(status)
         std.text.join(inner, ","), std.text.join(outer, ","), wire.text(wire.first(info, 10)), wire.text(wire.first(info, 5))
         wire.text(wire.first(info, 4)), wire.text(wire.first(info, 6))
@@ -88,7 +88,7 @@ pub fn namespace_row(src: [u8]) -> Row {
 pub fn event_columns() -> Vec<Column> {
     [
         Column { title: "LAST SEEN", right: true, sense: .Moment, key: 'L', leads: true }, Column { title: "TYPE", tone: true, key: 'T' }, Column { title: "REASON", key: 'R' }
-        Column { title: "OBJECT", key: 'O' }, Column { title: "COUNT", right: true, sense: .Number, key: 'C' }, Column { title: "MESSAGE", flex: true }
+        Column { title: "OBJECT", key: 'O' }, Column { title: "COUNT", right: true, sense: .Number, key: 'C', optional: true, spare: true }, Column { title: "MESSAGE", flex: true }
         Column { title: "SOURCE", wide: true, key: 'S' }, Column { title: "FIRST SEEN", right: true, sense: .Moment, wide: true, key: 'F' }, labels_column()
     ]
 }
