@@ -1,0 +1,394 @@
+/// Several containers' logs as one: finds the containers, reads each log as its own stream over
+/// the shared connection, and picks each up again after a restart or a lost connection.
+namespace ekg.kube
+
+/// The server allows about a hundred streams per connection, and the lists need some of them.
+priv const MOST_STREAMS: u64 = 60
+/// The most a view keeps, so asking for more is pointless.
+pub const LOG_CAP: u64 = 20_000
+/// Lines asked for per container at the start; fewer when there are many containers.
+priv const TAIL: u64 = 500
+priv const HEAD_BYTES: u64 = 262_144
+
+/// Where to start reading.
+@derive(Copy, Eq, Show)
+pub enum Since { Tail, Head, Seconds { n: u64 } }
+
+pub struct LogLine {
+    /// Nanoseconds since 1970, from the node's clock.
+    pub at: i64
+    /// Which of `Follow.sources` it is about.
+    pub source: u64
+    /// Something we say about the container, not something it wrote.
+    pub note: bool = false
+    pub body: str
+}
+
+/// One container of one pod.
+pub struct LogSource {
+    pub pod: str
+    pub container: str
+    /// The pods' order of appearance, for colouring.
+    pub pod_number: u64
+    priv uid: str
+    priv stream: u32 = 0
+    priv status: u16 = 0
+    /// The start of a line whose end hasn't come yet, or the text of a refusal.
+    priv part: Vec<u8> = []
+    /// The run being read, or last read, and whether we got to its end.
+    priv reading: str = ""
+    priv done: bool = false
+    priv newest: i64 = 0
+    /// Lines up to here came over an earlier stream.
+    priv had: i64 = 0
+    /// Streams in a row that brought nothing, and when to try the next.
+    priv tries: u64 = 0
+    priv failed: bool = false
+    priv retry_at: u64 = 0
+    /// The last thing said about it, so that it is said once.
+    priv said: str = ""
+    /// It was not there when we started, so its whole log is news.
+    priv late: bool = false
+    /// What the pod says about it now.
+    priv state: Container
+    priv gone: bool = false
+}
+
+priv struct KnownPod { number: u64, version: str }
+
+pub struct Follow {
+    pub namespace_name: str
+    /// The workload whose selector picks the pods; empty when `picks` is known from the start.
+    priv owner: str
+    priv picks: str
+    /// The one container to read; empty for the pod's favourite, or all when it names none.
+    priv only: str
+    pub all: bool = false
+    pub previous: bool = false
+    pub since: Since = .Tail
+    pub sources: Vec<LogSource> = []
+    /// Lines nobody has taken yet, in the order they came.
+    pub fresh: Vec<LogLine> = []
+    /// Why there is nothing to read, as a whole.
+    pub problem: str = ""
+    /// Containers there was no room for.
+    pub left_out: u64 = 0
+    priv lookup: Fetch = Fetch {}
+    /// None or one.
+    priv pods: Vec<Feed> = []
+    priv known: Map<str, KnownPod> = Map.new()
+    /// From pod and container to its place in `sources`.
+    priv places: Map<str, u64> = Map.new()
+    priv seen: u64 = 0
+    priv generation: u64 = 0
+    priv newest: i64 = 0
+    /// The first look at the pods is done.
+    priv settled: bool = false
+}
+
+/// The logs of one pod. Without a `container` that is the pod's favourite, or all of them.
+pub fn Follow.pod(namespace_name: str, name: str, container: str, previous: bool) -> Follow {
+    Follow { namespace_name: namespace_name.clone(), owner: "", picks: only_named(name), only: container.clone(), previous }
+}
+
+/// The logs of every pod a workload or service picks. `object` is its path on the server.
+pub fn Follow.pods_of(object: str, namespace_name: str, previous: bool) -> Follow {
+    Follow { namespace_name: namespace_name.clone(), owner: object.clone(), picks: "", only: "", all: true, previous }
+}
+
+priv fn note(mut f: Follow, i: u64, what: str) {
+    if f.sources[i].said == what { return }
+    f.sources[i].said = what.clone()
+    f.fresh.push(LogLine { at: f.newest, source: i, note: true, body: what.clone() })
+}
+
+priv fn silence(mut f: Follow, mut l: Link) {
+    for s in mut f.sources {
+        l.cancel(s.stream)
+        s.stream = 0
+        s.part.clear()
+    }
+}
+
+/// Drops every stream, for when nobody looks. The next `keep_up` carries on after the last line of
+/// each.
+pub fn Follow.pause(mut f: Follow, mut l: Link) {
+    silence(mut f, mut l)
+    l.cancel(f.lookup.stream)
+    f.lookup = Fetch {}
+    if !f.pods.is_empty() { f.pods[0].stop(mut l); f.pods.clear() }
+    f.known = Map.new()
+}
+
+/// Reads everything again, as `since`, `all` and `previous` now say.
+pub fn Follow.restart(mut f: Follow, mut l: Link) {
+    silence(mut f, mut l)
+    f.sources.clear()
+    f.fresh.clear()
+    f.known = Map.new()
+    f.places = Map.new()
+    f.newest = 0
+    f.seen = 0
+    f.settled = false
+}
+
+/// Whether the pods have containers that are not being shown.
+pub fn Follow.has_more(f: Follow) -> bool {
+    if f.pods.is_empty() || f.pods[0].rows.is_empty() { return false }
+    read_pod(f.pods[0].rows[0].raw).containers.len() > 1
+}
+
+/// The containers of this pod we are asked to read.
+priv fn is_wanted(f: Follow, p: Pod, c: Container) -> bool {
+    if f.all { return true }
+    let one: view str = if f.only.is_empty() { p.favourite } else { f.only }
+    one.is_empty() || c.name == one
+}
+
+/// Matches the sources to the pods as they are now.
+priv fn look_at_pods(mut f: Follow) {
+    let here: Set<str> = Set.new()
+    for k in 0..f.pods[0].rows.len() {
+        let uid = f.pods[0].rows[k].uid.clone()
+        let version = f.pods[0].rows[k].version.clone()
+        here.insert(uid.clone())
+        let number = f.known.len()
+        if f.known.get_view(uid) is .Some(before) {
+            if before.version == version { continue }
+            number = before.number
+        }
+        f.known.insert(uid.clone(), KnownPod { number, version })
+        let p = read_pod(f.pods[0].rows[k].raw)
+        for c in p.containers {
+            if !is_wanted(f, p, c) { continue }
+            let key = "$uid/${c.name}"
+            if f.places.get_cloned(key) is .Some(at) {
+                f.sources[at].state = c.clone()
+                f.sources[at].gone = false
+            } else {
+                f.places.insert(key, f.sources.len())
+                f.sources.push(LogSource { pod: p.meta.name.clone(), container: c.name.clone(), pod_number: number, uid: uid.clone(), late: f.settled, state: c.clone() })
+            }
+        }
+    }
+    // Until the whole list is in, a missing pod may only be late.
+    if !(f.pods[0].state is .Live) { f.problem = f.pods[0].problem.clone(); return }
+    f.settled = true
+    let earlier = false
+    for s in mut f.sources {
+        s.gone = !here.contains(s.uid)
+        if !s.state.run_before.is_empty() { earlier = true }
+    }
+    f.problem = if f.sources.is_empty() { "no pods" } else if f.previous && !earlier { "no container ran before" } else { "" }
+}
+
+priv fn log_path(f: Follow, s: LogSource, tail: u64) -> str {
+    let path = "/api/v1/namespaces/${f.namespace_name}/pods/${s.pod}/log?container=${s.container}&timestamps=true"
+    if f.previous { path.push("&previous=true") }
+    if f.since is .Head && !s.late { path.push("&limitBytes=$HEAD_BYTES"); return path }
+    if !f.previous { path.push("&follow=true") }
+    if s.newest > 0 {
+        // The server counts in whole seconds; `had` drops what comes twice.
+        let second = std.time.Timestamp { ns: s.newest - s.newest % 1_000_000_000 }
+        path.push("&tailLines=$LOG_CAP&sinceTime=${std.time.format_rfc3339(second)}")
+    }
+    else if s.late { path.push("&tailLines=$LOG_CAP") }
+    else if f.since is .Seconds { n } { path.push("&tailLines=$LOG_CAP&sinceSeconds=$n") }
+    else { path.push("&tailLines=$tail") }
+    path
+}
+
+/// What to do about a source without a stream.
+@derive(Eq, Show)
+priv enum Step { Leave, Say { what: str }, Read { run: str } }
+
+priv fn next_step(f: Follow, s: LogSource, now: u64) -> Step {
+    let run: view str = if f.previous { s.state.run_before } else { s.state.run }
+    // A pod that is gone took its log with it.
+    if s.gone { return .Say { what: "the pod is gone" } }
+    if run.is_empty() { return if f.previous { .Leave } else { .Say { what: "nothing to read yet: ${s.state.state}" } } }
+    if run == s.reading {
+        if s.done {
+            if f.previous || f.since is .Head { return .Leave }
+            if !s.state.running { return .Say { what: "ended: ${s.state.state}" } }
+        }
+        if s.retry_at > now { return .Leave }
+    }
+    .Read { run: run.to_owned() }
+}
+
+/// Asks for whatever is missing. Runs before every wait.
+pub fn Follow.keep_up(mut f: Follow, mut l: Link, now: u64) {
+    if l.generation == 0 { return }
+    if f.generation != l.generation {
+        f.generation = l.generation
+        f.lookup = Fetch {}
+        for s in mut f.sources { s.stream = 0; s.part.clear(); s.retry_at = 0 }
+    }
+    if f.picks.is_empty() {
+        if f.lookup.stream == 0 && f.problem.is_empty() { f.lookup = Fetch.start(mut l, ekg.net.Request { path: f.owner.clone(), gzip: true }) }
+        return
+    }
+    if f.pods.is_empty() {
+        f.pods.push(Feed.whole(Kind { plural: "pods", verbs: ["list", "watch"] }, f.namespace_name, f.picks))
+        f.seen = 0
+    }
+    f.pods[0].keep_up(mut l)
+    if f.pods[0].revision != f.seen {
+        f.seen = f.pods[0].revision
+        look_at_pods(mut f)
+    }
+    let open: u64 = 0
+    for s in f.sources { if s.stream != 0 { open += 1 } }
+    let tail = if f.sources.len() > 4 { std.num.max<u64>(4 * TAIL / f.sources.len(), 50) } else { TAIL }
+    f.left_out = 0
+    // The running ones come first when there is no room for all.
+    for running in [true, false] {
+        for i in 0..f.sources.len() {
+            if f.sources[i].stream != 0 || f.sources[i].state.running != running { continue }
+            if f.sources[i].failed {
+                f.sources[i].failed = false
+                f.sources[i].tries += 1
+                f.sources[i].retry_at = now + pause(f.sources[i].tries + 2)
+            }
+            match next_step(f, f.sources[i], now) {
+                .Leave => {}
+                .Say { what } => note(mut f, i, what)
+                .Read { run } => {
+                    if open >= MOST_STREAMS { f.left_out += 1; continue }
+                    let stream = l.send(ekg.net.Request { path: log_path(f, f.sources[i], tail), accept: "*/*" })
+                    if stream == 0 { continue }
+                    open += 1
+                    if !f.sources[i].reading.is_empty() && f.sources[i].reading != run { note(mut f, i, "started again") }
+                    f.sources[i].stream = stream
+                    f.sources[i].reading = run.clone()
+                    f.sources[i].status = 0
+                    f.sources[i].done = false
+                    f.sources[i].had = f.sources[i].newest
+                }
+            }
+        }
+    }
+}
+
+/// `2026-12-24T17:56:14.178417536Z the line`, as the kubelet writes it.
+priv fn take_line(mut f: Follow, i: u64, line: [u8]) {
+    let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
+    let at = (std.time.parse_rfc3339(std.text.from_utf8_lossy(line[0..gap])) ?? std.time.Timestamp { ns: 0 }).ns
+    if at == 0 {
+        // The kubelet's own words, such as about a log file it lost.
+        if line.len() > 0 { note(mut f, i, std.text.from_utf8_lossy(line)) }
+        return
+    }
+    if at <= f.sources[i].had { return }
+    f.sources[i].tries = 0
+    if at > f.sources[i].newest { f.sources[i].newest = at }
+    if at > f.newest { f.newest = at }
+    let from = if gap < line.len() { gap + 1 } else { gap }
+    f.fresh.push(LogLine { at, source: i, body: std.text.from_utf8_lossy(line[from..line.len()]) })
+}
+
+priv fn take_bytes(mut f: Follow, i: u64, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if end == bytes.len() { break }
+        if f.sources[i].part.is_empty() { take_line(mut f, i, bytes[at..end]) } else {
+            let whole = std.mem.take(mut f.sources[i].part)
+            whole.push_bytes(bytes[at..end])
+            take_line(mut f, i, whole)
+        }
+        at = end + 1
+    }
+    f.sources[i].part.push_bytes(bytes[at..bytes.len()])
+}
+
+/// The message in a refusal, or its number when it has none.
+priv fn refusal(status: u16, body: [u8]) -> str {
+    let said = std.json.Cursor.new(body).str_or("message", "") catch { _ => "" }
+    if said.is_empty() { "the server answered $status" } else { said }
+}
+
+priv fn ended(mut f: Follow, i: u64, broken: bool) {
+    let rest = std.mem.take(mut f.sources[i].part)
+    let status = f.sources[i].status
+    f.sources[i].stream = 0
+    f.sources[i].failed = true
+    if status == 200 {
+        // A log cut off at `limitBytes` ends in half a line.
+        if !rest.is_empty() && !broken && !(f.since is .Head) { take_line(mut f, i, rest) }
+        f.sources[i].done = !broken
+    } else if status != 0 { note(mut f, i, refusal(status, rest)) }
+}
+
+priv fn take_lookup(mut f: Follow) {
+    let status = f.lookup.status
+    if f.lookup.is_ok() {
+        let body = f.lookup.take_body()
+        let labels = read_selector(std.json.Cursor.new(body)) catch { _ => "" }
+        if labels.is_empty() { f.problem = "it picks no pods" } else { f.picks = by_labels(labels) }
+    } else { f.problem = if status == 404 { "it no longer exists" } else { "cannot read it: the server answered $status" } }
+    f.lookup = Fetch {}
+}
+
+/// Takes an event if it belongs to one of these logs.
+pub fn Follow.on_event(mut f: Follow, mut l: Link, e: ekg.net.Event) -> bool {
+    let id = match e { .Head { stream, .. } => stream, .Data { stream, .. } => stream, .End { stream } => stream, .Reset { stream } => stream }
+    for i in 0..f.sources.len() {
+        if f.sources[i].stream != id { continue }
+        match e {
+            .Head { status, .. } => f.sources[i].status = status
+            .Data { bytes, .. } => { if f.sources[i].status == 200 { take_bytes(mut f, i, bytes) } else { f.sources[i].part.push_bytes(bytes) } }
+            .End { .. } => ended(mut f, i, false)
+            .Reset { .. } => ended(mut f, i, true)
+        }
+        return true
+    }
+    if f.lookup.on_event(e) {
+        if f.lookup.ended { take_lookup(mut f) }
+        return true
+    }
+    !f.pods.is_empty() && f.pods[0].on_event(mut l, e)
+}
+
+priv fn sample_follow() -> Follow {
+    let f = Follow.pod("web", "a", "", false)
+    let state = Container { name: "talk", running: true, run: "run1", state: "Running" }
+    f.sources.push(LogSource { pod: "a", container: "talk", pod_number: 0, uid: "u", stream: 5, status: 200, reading: "run1", state })
+    f
+}
+
+test "lines split between packets come out whole and once" {
+    let f = sample_follow()
+    take_bytes(mut f, 0, b"2026-12-24T10:00:01.5Z one\n2026-12-24T10:0")
+    take_bytes(mut f, 0, b"0:02Z t")
+    take_bytes(mut f, 0, b"wo\n2026-12-24T10:00:03Z \n")
+    assert f.fresh.len() == 3 && f.fresh[0].body == "one" && f.fresh[1].body == "two" && f.fresh[2].body == ""
+    // Carrying on from the last whole second brings some lines again.
+    f.sources[0].had = f.fresh[1].at
+    take_bytes(mut f, 0, b"2026-12-24T10:00:02Z two\n2026-12-24T10:00:02.1Z three\n")
+    assert f.fresh.len() == 4 && f.fresh[3].body == "three"
+}
+
+test "a log is picked up again only when there is more to come" {
+    let f = sample_follow()
+    ended(mut f, 0, false)
+    assert next_step(f, f.sources[0], 0) == .Read { run: "run1" }
+    f.sources[0].state.running = false
+    f.sources[0].state.state = "Completed"
+    assert next_step(f, f.sources[0], 0) == .Say { what: "ended: Completed" }
+    // The next run is worth reading at once, whatever we were waiting for.
+    f.sources[0].state.run = "run2"
+    f.sources[0].retry_at = 100
+    assert next_step(f, f.sources[0], 0) == .Read { run: "run2" }
+    f.sources[0].gone = true
+    assert next_step(f, f.sources[0], 0) == .Say { what: "the pod is gone" }
+}
+
+test "a connection lost halfway reads on from the last line" {
+    let f = sample_follow()
+    take_bytes(mut f, 0, b"2026-12-24T10:00:01.5Z one\n")
+    f.sources[0].state.running = false
+    assert next_step(f, f.sources[0], 0) == .Read { run: "run1" }
+    assert log_path(f, f.sources[0], 10).ends_with("&follow=true&tailLines=20000&sinceTime=2026-12-24T10:00:01Z")
+}

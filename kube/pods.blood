@@ -14,6 +14,8 @@ pub struct Row {
     pub created: i64 = 0
     pub cells: Vec<str> = []
     pub health: Health = .Good
+    /// The object's whole message, in feeds that keep it.
+    pub raw: Vec<u8> = []
 }
 
 pub struct Meta {
@@ -141,7 +143,7 @@ pub fn pod_row(src: [u8]) -> Row {
             || shown == "SchedulingGated" || !init_reason.is_empty() && init_reason.contains("/") { .Busy }
         else { .Bad }
     Row {
-        namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone(), created: meta.created
+        namespace_name: meta.namespace_name.clone(), name: meta.name.clone(), uid: meta.uid.clone(), version: meta.version.clone(), created: meta.created
         cells: ["${main.ready}/${main.total}", shown, "${main.restarts}", ip, node], health
     }
 }
