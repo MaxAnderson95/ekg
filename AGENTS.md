@@ -42,4 +42,6 @@ shared: make your own namespace for anything you change or delete.
 - Siblings need full paths: `ekg.kube.Row` inside `ekg.view`.
 - A task can capture a bare `Channel`, not a struct holding one.
 - `gzip.Decoder.push_bounded` may leave input unread; feed the rest back.
+- Never write `x = y ?? x`, or reassign a `str` from a borrow of itself: the borrow checker can run for
+  minutes. A check that takes over a minute has hit this; bisect by stubbing function bodies.
 - The API server pretty-prints for curl; pass `-A ekg` to see what ekg gets.

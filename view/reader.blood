@@ -1,0 +1,72 @@
+/// The page on top of the tables: an object's YAML or description, or logs. The app hands it keys
+/// and network events and need not know which it is.
+namespace ekg.view
+
+pub struct Reader {
+    /// Exactly one of the two has exactly one.
+    priv docs: Vec<Doc> = []
+    priv logs: Vec<Logs> = []
+    priv running: bool = false
+}
+
+pub fn Reader.of_doc(move d: Doc) -> Reader { Reader { docs: [move d] } }
+pub fn Reader.of_logs(move v: Logs) -> Reader { Reader { logs: [move v] } }
+
+/// Takes on the skin's colours.
+pub fn Reader.wear(mut r: Reader, c: ekg.settings.Colors) {
+    for d in mut r.docs { d.text.colors = c }
+    for v in mut r.logs { v.text.colors = c }
+}
+
+priv fn Reader.text(r: Reader) -> view Text { if r.logs.is_empty() { r.docs[0].text } else { r.logs[0].text } }
+
+/// Whether a key press belongs to a line being typed, and whether Escape has a search to end.
+pub fn Reader.is_typing(r: Reader) -> bool { r.text().is_typing() }
+pub fn Reader.is_searching(r: Reader) -> bool { r.text().is_searching() }
+
+/// Asks for what is missing. Runs before every wait while the page is on top.
+pub fn Reader.tend(mut r: Reader, mut l: ekg.kube.Link, now: u64) {
+    r.running = true
+    for d in mut r.docs { d.tend(mut l) }
+    for v in mut r.logs { v.tend(mut l, now) }
+}
+
+/// Stops asking, for when the page is covered or closed. `tend` picks up again.
+pub fn Reader.pause(mut r: Reader, mut l: ekg.kube.Link) {
+    if !r.running { return }
+    r.running = false
+    for d in mut r.docs { d.pause(mut l) }
+    for v in mut r.logs { v.follow.pause(mut l) }
+}
+
+/// Takes an event if it belongs to this page.
+pub fn Reader.take(mut r: Reader, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
+    for d in mut r.docs { if d.on_event(mut l, e) { return true } }
+    for v in mut r.logs { if v.follow.on_event(mut l, e) { return true } }
+    false
+}
+
+pub fn Reader.on_event(mut r: Reader, e: terminal.Event) -> Act {
+    for v in mut r.logs { return v.on_event(e) }
+    if e is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE && mods & terminal.MOD_CTRL == 0 && !r.is_typing() {
+        let done = r.docs[0].on_key(code)
+        if done != .Nothing { return done }
+    }
+    r.docs[0].text.on_event(e)
+}
+
+/// All there is to read, for copying and saving, and a file name for it.
+pub fn Reader.whole(r: Reader) -> str { r.text().whole() }
+
+pub fn Reader.file_name(r: Reader) -> str {
+    let ending = if !r.logs.is_empty() { ".log" } else if r.text().dress is .Yaml { ".yaml" } else { ".txt" }
+    "${r.text().title.replace(" ", "-").replace("/", "-").replace(":", "-")}$ending"
+}
+
+/// The pod and container whose log this is, when it is one container's.
+pub fn Reader.container(r: Reader) -> Option<(str, str)> { if r.logs.is_empty() { .None } else { r.logs[0].follow.single() } }
+
+pub fn Reader.paint(mut r: Reader, mut g: terminal.Grid, f: Frame) {
+    for d in mut r.docs { d.paint(mut g, f.clone()) }
+    for v in mut r.logs { v.paint(mut g, f.clone()) }
+}

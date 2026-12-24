@@ -2,7 +2,7 @@
 namespace ekg.kube
 
 /// Escapes everything a query value may not hold.
-priv fn escape(s: str) -> str {
+pub fn escape(s: str) -> str {
     let raw: [u8] = s
     let hex: [u8] = "0123456789ABCDEF"
     let out: Vec<u8> = []
@@ -25,8 +25,56 @@ pub fn narrowed(selector: str, labels: str) -> str {
     else { "$selector&${by_labels(labels)}" }
 }
 
+/// `fieldSelector=metadata.name%3Dweb`: the one object with that name.
+pub fn only_named(name: str) -> str { by_field("metadata.name", name) }
+
+/// Whether objects of this kind say which pods are theirs.
+pub fn picks_pods(k: Kind) -> bool {
+    for w in ["services", "deployments", "statefulsets", "daemonsets", "replicasets", "replicationcontrollers", "jobs"] { if w == k.plural { return true } }
+    false
+}
+
+priv fn read_labels(labels: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    let fields = labels
+    while fields.next_field()? is .Some(f) { out.push("${std.text.from_utf8_lossy(f.key_raw)}=${f.value.as_str()?}") }
+}
+
+/// The label selector in an object's JSON, as text: `app=web,tier in (a,b)`. Empty when it has
+/// none, which for a service means that it picks no pods itself.
+pub fn read_selector(object: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(spec) = object.opt_field("spec")? else { return "" }
+    let .Some(selector) = spec.opt_field("selector")? else { return "" }
+    if !(selector.kind()? is .Object) { return "" }
+    let out: Vec<str> = []
+    let labels = selector.opt_field("matchLabels")?
+    let rules = selector.opt_field("matchExpressions")?
+    // Services and replication controllers write the labels straight into the selector.
+    if labels is .None && rules is .None { read_labels(selector, mut out)? }
+    if labels is .Some(l) { read_labels(l, mut out)? }
+    if rules is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(rule) {
+            let key = rule.str_or("key", "")?
+            let values: Vec<str> = []
+            if rule.opt_field("values")? is .Some(v) { let each = v; while each.next_elem()? is .Some(one) { values.push(one.as_str()?) } }
+            let listed = std.text.join(values, ",")
+            out.push(match rule.str_or("operator", "")? { "In" => "$key in ($listed)", "NotIn" => "$key notin ($listed)", "DoesNotExist" => "!$key", _ => key })
+        }
+    }
+    std.text.join(out, ",")
+}
+
 test "selectors survive the trip in an address" {
     assert by_labels("app in (a, b),!x") == "labelSelector=app%20in%20%28a%2C%20b%29%2C%21x"
     assert narrowed("", "a=b") == "labelSelector=a%3Db" && narrowed("labelSelector=x", "a=b") == "labelSelector=x%2Ca%3Db"
     assert narrowed(by_field("spec.nodeName", "n1"), "a=b") == "fieldSelector=spec.nodeName%3Dn1&labelSelector=a%3Db"
+}
+
+test "reads both ways of writing a selector" {
+    let raw: [u8] = b"{\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"web\"},\"matchExpressions\":[{\"key\":\"tier\",\"operator\":\"In\",\"values\":[\"a\",\"b\"]},{\"key\":\"old\",\"operator\":\"DoesNotExist\"}]}}}"
+    let service: [u8] = b"{\"spec\":{\"selector\":{\"app\":\"web\",\"x/y\":\"1\"}}}"
+    let bare: [u8] = b"{\"spec\":{\"clusterIP\":\"None\"}}"
+    assert read_selector(std.json.Cursor.new(raw))? == "app=web,tier in (a,b),!old"
+    assert read_selector(std.json.Cursor.new(service))? == "app=web,x/y=1"
+    assert read_selector(std.json.Cursor.new(bare))? == ""
 }

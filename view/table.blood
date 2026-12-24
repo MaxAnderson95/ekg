@@ -37,6 +37,9 @@ pub struct Table {
     /// user moves, so a list that is still loading keeps the cursor on top.
     priv held: str = ""
     priv page: u64 = 20
+    /// Objects picked for the next action, by `row_id`, and the last one picked by hand.
+    priv marks: Set<str> = Set.new()
+    priv marked_last: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -48,11 +51,12 @@ priv struct Palette {
     good: terminal.Color, busy: terminal.Color, bad: terminal.Color
 }
 
-priv fn palette() -> Palette {
+priv fn shade(c: i32) -> terminal.Color { if c < 0 { .Default } else { terminal.hex_color(c.to_u32()) } }
+
+priv fn palette(c: ekg.settings.Colors) -> Palette {
     Palette {
-        text: terminal.hex_color(0xD1D5DB), strong: terminal.hex_color(0xF9FAFB), muted: terminal.hex_color(0x7C8594)
-        accent: terminal.hex_color(0x7DB4FF), select: terminal.hex_color(0x26324A)
-        good: terminal.hex_color(0x6EE7A8), busy: terminal.hex_color(0xFBCB5C), bad: terminal.hex_color(0xFB8585)
+        text: shade(c.text), strong: shade(c.strong), muted: shade(c.muted), accent: shade(c.accent), select: shade(c.select)
+        good: shade(c.good), busy: shade(c.busy), bad: shade(c.bad)
     }
 }
 
@@ -142,8 +146,55 @@ priv fn Table.has(t: Table, r: ekg.kube.Row) -> bool {
     }
 }
 
+/// What tells an object from any other, even one with the same name that replaced it.
+priv fn row_id(r: ekg.kube.Row) -> str { if r.uid.is_empty() { "${r.namespace_name}/${r.name}" } else { r.uid.clone() } }
+
+/// Forgets the marks on objects that are gone.
+priv fn prune_marks(mut t: Table, rows: Vec<ekg.kube.Row>) {
+    if t.marks.is_empty() { return }
+    let kept: Set<str> = Set.new()
+    for r in rows { let id = row_id(r); if t.marks.contains(id) { let _ = kept.insert(move id) } }
+    t.marks = move kept
+}
+
+priv fn toggle_mark(mut t: Table, rows: Vec<ekg.kube.Row>) {
+    let .Some(i) = t.selected(rows) else { return }
+    let id = row_id(rows[i])
+    t.marked_last = id.clone()
+    if !t.marks.remove(id) { let _ = t.marks.insert(move id) }
+}
+
+/// Marks everything shown from the last mark to the cursor.
+priv fn mark_range(mut t: Table, rows: Vec<ekg.kube.Row>) {
+    let from = t.cursor
+    if t.marks.contains(t.marked_last) {
+        for k in 0..t.order.len() { if row_id(rows[t.order[k]]) == t.marked_last { from = k; break } }
+    }
+    let (low, high) = if from < t.cursor { (from, t.cursor) } else { (t.cursor, from) }
+    for k in low..high + 1 { if k < t.order.len() { let _ = t.marks.insert(row_id(rows[t.order[k]])) } }
+    if t.cursor < t.order.len() { t.marked_last = row_id(rows[t.order[t.cursor]]) }
+}
+
+/// The rows an action is about, in display order, and how many of them the filter hides: every
+/// marked one, else the one under the cursor.
+pub fn Table.targets(t: Table, rows: Vec<ekg.kube.Row>) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    if t.marks.is_empty() {
+        if t.selected(rows) is .Some(i) { out.push(i) }
+        return (out, 0)
+    }
+    for i in t.order { if t.marks.contains(row_id(rows[i])) { out.push(i) } }
+    let shown = out.len()
+    if shown < t.marks.len() {
+        for i in 0..rows.len() { if t.marks.contains(row_id(rows[i])) && !out.contains(i) { out.push(i) } }
+    }
+    let hidden = out.len() - shown
+    (out, hidden)
+}
+
 /// Works out the order again after rows or the filter changed.
 pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
+    prune_marks(mut t, rows)
     t.sieve.read(t.filter)
     t.order.clear()
     t.total = 0
@@ -223,6 +274,8 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
     if ctrl && code == 'z' { t.troubled = !t.troubled; t.arrange(rows); return .Repaint }
     if t.wide && code == terminal.KEY_RIGHT && t.cut_off { t.skip += 1; return .Repaint }
     if t.wide && code == terminal.KEY_LEFT && t.skip > 0 { t.skip -= 1; return .Repaint }
+    if ctrl && code == ' ' { mark_range(mut t, rows); return .Repaint }
+    if ctrl && code == '\\' { t.marks.clear(); return .Repaint }
     match code {
         'N' => { sort_on(mut t, 2); t.arrange(rows) }
         'P' => { sort_on(mut t, 1); t.arrange(rows) }
@@ -232,6 +285,7 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
         'g' => move_to(mut t, rows, 0)
         'G' => move_to(mut t, rows, t.order.len().to_i64())
         '/' => t.typing = true
+        ' ' => toggle_mark(mut t, rows)
         _ => {
             if code == terminal.KEY_HOME { move_to(mut t, rows, 0) }
             else if code == terminal.KEY_END { move_to(mut t, rows, t.order.len().to_i64()) }
@@ -279,6 +333,7 @@ pub struct Frame {
     pub state: ekg.kube.FeedState
     pub problem: str
     pub now: i64
+    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
 }
 
 priv const GAP: u64 = 2
@@ -343,7 +398,7 @@ priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f
 }
 
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
-    let p = palette()
+    let p = palette(f.colors)
     let none: terminal.Color = .Default
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)
@@ -398,6 +453,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     }
 
     let tally = if t.filter.is_empty() && !t.troubled { "${t.total}" } else { "${t.order.len()} of ${t.total}${if t.troubled { " with problems" } else { "" }}" }
+    if !t.marks.is_empty() { tally.push(", ${t.marks.len()} marked") }
     paint_header(mut g, p, t.title, tally, f)
 
     let col: u64 = 1
@@ -415,9 +471,11 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         let y = i + 2
         let r: view ekg.kube.Row = rows[t.order[t.scroll + i]]
         let on = t.scroll + i == t.cursor
+        let marked = !t.marks.is_empty() && t.marks.contains(row_id(r))
         let ground = if on { p.select } else { none }
         if on { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
         let tone = match r.health { .Good => p.good, .Busy => p.busy, .Bad => p.bad, .Done => p.muted }
+        if marked { let _ = terminal.put_str(mut g, 0, y, "▌", terminal.style_fg_bg(p.accent, ground)) }
         let spans: Vec<(u64, u64)> = []
         if !t.sieve.is_open() { let head = write_line(mut line, mut starts, r); spans = t.sieve.spans(line, head) }
         let at: u64 = 1
@@ -425,7 +483,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
             let w = widths[k]
             if w == 0 || at >= g.cols { continue }
             let s = cells[i][k].clone()
-            let ink = if k == 1 { p.strong } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
+            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.sense(k), s, p) }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
             let shown = ui.tokens.fit(s, w - shift, .Middle)
@@ -478,4 +536,29 @@ test "the cursor stays on its object while rows arrive and leave" {
     t.filter = "c.*run"
     t.arrange(rows)
     assert t.order.len() == 1
+}
+
+priv fn tap(mut t: Table, rows: Vec<ekg.kube.Row>, code: u32, mods: u8) { let _ = t.on_event(rows, .Key { code, mods, kind: terminal.KEY_PRESS }) }
+
+test "marks pick rows one by one or as a range, outlive a filter, and leave with their object" {
+    let t = Table.new("pods")
+    let rows: Vec<ekg.kube.Row> = [sample("a"), sample("b"), sample("c"), sample("d")]
+    t.arrange(rows)
+    assert t.targets(rows).0 == [0]
+    tap(mut t, rows, 'j', 0)
+    tap(mut t, rows, ' ', 0)
+    assert t.targets(rows).0 == [1]
+    tap(mut t, rows, 'G', 0)
+    assert t.targets(rows).0 == [1]
+    tap(mut t, rows, ' ', terminal.MOD_CTRL)
+    assert t.targets(rows).0 == [1, 2, 3]
+    t.filter = "c"
+    t.arrange(rows)
+    assert t.targets(rows) == ([2, 1, 3], 2)
+    let _ = try rows.remove(2)
+    t.filter = ""
+    t.arrange(rows)
+    assert t.targets(rows).0 == [1, 2]
+    tap(mut t, rows, '\\', terminal.MOD_CTRL)
+    assert t.targets(rows).0.len() == 1
 }

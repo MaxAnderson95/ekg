@@ -49,11 +49,11 @@ pub fn Fetch.on_event(mut f: Fetch, e: ekg.net.Event) -> bool {
 /// The whole body, unpacked. Leaves the fetch empty.
 pub fn Fetch.take_body(mut f: Fetch) -> Vec<u8> {
     let raw = std.mem.take(mut f.raw)
-    if f.gzip { inflate(raw) ?? [] } else { move raw }
+    if f.gzip { gunzip(raw) ?? [] } else { move raw }
 }
 
 /// `None` when the data is damaged or stops early.
-priv fn inflate(raw: Vec<u8>) -> Option<Vec<u8>> {
+pub fn gunzip(raw: Vec<u8>) -> Option<Vec<u8>> {
     let d = std.compress.gzip.Decoder.new()
     let out: Vec<u8> = []
     let at: u64 = 0
@@ -73,8 +73,8 @@ test "unpacks a body whose last block the decoder leaves for a second call" {
     for i in 0..131_398 { plain.push((i * 7 % 251).to_u8()) }
     let packed: Vec<u8> = []
     let _ = std.compress.gzip.compress_level_into(plain, 1, mut packed)
-    let whole = inflate(packed)
+    let whole = gunzip(packed)
     assert whole is .Some(got) && got.len() == plain.len()
     packed.truncate(packed.len() - 20)
-    assert inflate(packed) is .None
+    assert gunzip(packed) is .None
 }

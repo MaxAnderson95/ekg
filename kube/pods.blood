@@ -38,6 +38,8 @@ pub struct Row {
     /// The volume claims a pod uses.
     pub claims: Vec<str> = []
     pub budget: Budget = Budget {}
+    /// The object's whole message, in feeds that keep it.
+    pub raw: Vec<u8> = []
 }
 
 pub struct Meta {

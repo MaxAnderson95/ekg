@@ -1,0 +1,815 @@
+/// Lays an object out for people to read: what it is, how it is doing, and what happened to it.
+/// Kinds people look at daily have their own order; any other kind shows all it has.
+namespace ekg.view
+
+/// Things a description shows that the object itself does not hold.
+pub struct Related {
+    priv title: str = ""
+    priv head: Vec<str> = []
+    priv rows: Vec<Vec<str>> = []
+    /// Resource, requests and limits, in thousandths.
+    priv sums: Vec<(str, i64, i64)> = []
+}
+
+priv struct Pair { depth: u64, key: str, words: str, color: terminal.Color }
+
+/// The page being written. Pairs wait until their block ends, so that their values line up.
+priv struct Sheet {
+    lines: Vec<Styled> = []
+    pairs: Vec<Pair> = []
+    now: i64 = 0
+    p: Palette
+}
+
+priv const LONGEST_KEY: u64 = 36
+
+priv fn indent(depth: u64) -> str { " ".repeat(2 * depth) }
+
+priv fn Sheet.flush(mut s: Sheet) {
+    let pairs = std.mem.take(mut s.pairs)
+    let widest: u64 = 0
+    for p in pairs { widest = std.num.max<u64>(widest, std.num.min<u64>(2 * p.depth + p.key.str_width(), LONGEST_KEY)) }
+    for p in pairs {
+        let used = 2 * p.depth + p.key.str_width()
+        let first = true
+        for part in p.words.split("\n") {
+            let line = Styled {}
+            if first {
+                line.push_ink("${indent(p.depth)}${p.key}", s.p.muted, false)
+                line.text.push(" ".repeat(if used < widest { widest - used + 2 } else { 2 }))
+            } else { line.text.push(" ".repeat(widest + 2)) }
+            first = false
+            if p.color == .Default { line.push_foreign(part) } else { line.push_ink(part, p.color, false) }
+            s.lines.push(move line)
+        }
+    }
+}
+
+priv fn Sheet.heading(mut s: Sheet, depth: u64, words: str) {
+    s.flush()
+    if depth == 0 { s.lines.push(Styled {}) }
+    let line = Styled {}
+    line.push_ink("${indent(depth)}$words", if depth == 0 { s.p.accent } else { s.p.strong }, true)
+    s.lines.push(move line)
+}
+
+/// Leaves out what has no value.
+priv fn Sheet.pair(mut s: Sheet, depth: u64, key: str, words: str) { s.toned(depth, key, words, .Default) }
+
+priv fn Sheet.toned(mut s: Sheet, depth: u64, key: str, words: str, color: terminal.Color) {
+    if !words.is_empty() { s.pairs.push(Pair { depth, key: key.clone(), words: words.clone(), color }) }
+}
+
+/// Columns as wide as they need, the last one free; a word that means trouble shows it.
+priv fn Sheet.table(mut s: Sheet, depth: u64, head: Vec<str>, rows: Vec<Vec<str>>) {
+    s.flush()
+    let used: Vec<u64> = []
+    for k in 0..head.len() {
+        let w = head[k].str_width()
+        for r in rows { if k < r.len() { w = std.num.max<u64>(w, r[k].str_width()) } }
+        // A column nobody filled is left out.
+        let any = for r in rows { if k < r.len() && !r[k].is_empty() { break true } } else { false }
+        used.push(if any { w } else { 0 })
+    }
+    for i in 0..rows.len() + 1 {
+        let line = Styled { text: indent(depth) }
+        for k in 0..head.len() {
+            if used[k] == 0 { continue }
+            let cell: view str = if i == 0 { head[k] } else if k < rows[i - 1].len() { rows[i - 1][k] } else { "" }
+            let color = if i == 0 { s.p.muted } else { word_color(s.p, cell.to_owned()) }
+            if color == .Default { line.push_foreign(cell.to_owned()) } else { line.push_ink(cell.to_owned(), color, false) }
+            if k + 1 < head.len() { line.text.push(" ".repeat(used[k] + 2 - std.num.min<u64>(cell.str_width(), used[k]))) }
+        }
+        s.lines.push(move line)
+    }
+}
+
+/// The colour of a state's name; default for any other word.
+priv fn word_color(p: Palette, word: str) -> terminal.Color {
+    match word {
+        "Running" | "Ready" | "Bound" | "Active" | "Available" | "Succeeded" | "Complete" => p.good
+        "Pending" | "Waiting" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Warning" | "Unknown" | "Released" => p.busy
+        "Failed" | "Lost" | "Error" | "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "OOMKilled" | "CreateContainerConfigError" | "NotReady" => p.bad
+        _ => .Default
+    }
+}
+
+/// The value at a path such as `spec.template`.
+priv fn look(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let here: view std.json.Value = v
+    for part in path.split(".") {
+        let .Some(next) = here.get_view(part) else { return .None }
+        here = next
+    }
+    .Some(here)
+}
+
+priv fn is_simple(v: std.json.Value) -> bool { !v.is_object() && !v.is_array() }
+
+/// A value on one line: `a, b` for lists, `k=v, k=v` for objects.
+priv fn brief(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(s) { return s.to_owned() }
+    if v.is_null() { return "" }
+    if is_simple(v) { return v.encode() }
+    let out: Vec<str> = []
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(if item.is_object() { "(${brief(item)})" } else { brief(item) }) } }
+        return std.text.join(out, ", ")
+    }
+    for key in keys(v) {
+        let .Some(item) = v.get_view(key) else { continue }
+        out.push(if is_simple(item) { "$key=${brief(item)}" } else { "$key=(${brief(item)})" })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..v.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+priv fn say(v: std.json.Value, path: str) -> str { if look(v, path) is .Some(found) { brief(found) } else { "" } }
+
+priv fn count(v: std.json.Value, path: str) -> str { let n = say(v, path); if n.is_empty() { "0" } else { n } }
+
+priv fn len_of(v: std.json.Value, path: str) -> u64 { if look(v, path) is .Some(found) && found.is_array() { found.len() } else { 0 } }
+
+/// A map as one `key=value` per line.
+priv fn listed(v: std.json.Value, path: str, between: str, without: str) -> str {
+    let .Some(found) = look(v, path) else { return "" }
+    let out: Vec<str> = []
+    for key in keys(found) { if key != without && found.get_view(key) is .Some(item) { out.push("$key$between${brief(item)}") } }
+    std.text.join(out, "\n")
+}
+
+priv fn time_of(time: str) -> i64 {
+    if time.len() < 20 || !time.ends_with("Z") { return 0 }
+    (std.time.parse_rfc3339(time) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+}
+
+/// `2026-12-24 17:15:37Z, 52m ago`; anything that is no time as it is.
+priv fn Sheet.moment(s: Sheet, time: str) -> str {
+    let at = time_of(time)
+    if at == 0 { return time.clone() }
+    if at > s.now { "${time.replace("T", " ")}, in ${age_text(at - s.now)}" } else { "${time.replace("T", " ")}, ${age_text(s.now - at)} ago" }
+}
+
+priv fn Sheet.ago(s: Sheet, time: str) -> str { let at = time_of(time); if at == 0 { "" } else { age_text(s.now - at) } }
+
+/// `serviceAccountName` as `Service account name`.
+priv fn spelled(key: str) -> str {
+    let raw: [u8] = key
+    for b in raw { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return key.clone() } }
+    let words: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..raw.len() {
+        let up = raw[i] >= 'A' && raw[i] <= 'Z'
+        let after_low = raw[i - 1] >= 'a'
+        // The last capital of `HTTPGet` starts a word, but `IPs` is one.
+        let starts = i + 1 < raw.len() && raw[i + 1] >= 'a' && !(raw[i + 1] == 's' && (i + 2 == raw.len() || raw[i + 2] < 'a'))
+        if up && (after_low || starts) { words.push(key[from..i].clone()); from = i }
+    }
+    words.push(key[from..key.len()].clone())
+    let out = ""
+    for w in words {
+        let shout: [u8] = w
+        let is_name = shout.len() > 1 && shout[1] < 'a'
+        if out.is_empty() { out.push(std.text.ascii_upper_str(w[0..1].clone())); out.push(w[1..w.len()]) }
+        else { out.push(" "); out.push(if is_name { w.clone() } else { std.text.ascii_lower_str(w) }) }
+    }
+    out
+}
+
+/// Whether the members of this field are the user's own names rather than fields.
+priv fn holds_names(key: str) -> bool {
+    match key { "labels" | "annotations" | "matchLabels" | "selector" | "nodeSelector" | "data" | "parameters" | "limits" | "requests" | "capacity" | "allocatable" | "hard" | "used" => true, _ => false }
+}
+
+/// Lists worth a table: small objects without anything nested in them.
+priv fn table_keys(v: std.json.Value) -> Vec<str> {
+    let head: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        if !item.is_object() { return [] }
+        for key in keys(item) {
+            if item.get_view(key) is .Some(cell) && (cell.is_object() || cell.is_array() && cell.at_view(0) is .Some(inner) && !is_simple(inner) || brief(cell).len() > 60 || brief(cell).contains("\n")) { return [] }
+            if !head.contains(key) { head.push(key.clone()) }
+        }
+    }
+    if head.len() > 7 { return [] }
+    move head
+}
+
+/// Any value under its name, however deep it goes.
+priv fn Sheet.nest(mut s: Sheet, depth: u64, key: str, name: str, v: std.json.Value) {
+    if is_simple(v) {
+        let words = brief(v)
+        if words.contains("\n") {
+            s.heading(depth, name)
+            s.block(depth + 1, words)
+        } else { s.pair(depth, name, s.moment(words)) }
+        return
+    }
+    if v.len() == 0 { return }
+    if v.is_object() {
+        s.heading(depth, name)
+        s.members(depth + 1, v, holds_names(key))
+        s.flush()
+        return
+    }
+    if v.at_view(0) is .Some(first) && is_simple(first) {
+        let words = brief(v)
+        s.pair(depth, name, if words.len() > 100 { words.replace(", ", "\n") } else { words })
+        return
+    }
+    s.heading(depth, name)
+    if key == "conditions" { s.conditions(depth + 1, v); return }
+    let head = table_keys(v)
+    if !head.is_empty() {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..v.len() {
+            let row: Vec<str> = []
+            for k in head { row.push(if v.at_view(i) is .Some(item) { say(item, k) } else { "" }) }
+            rows.push(move row)
+        }
+        let titles: Vec<str> = []
+        for k in head { titles.push(std.text.ascii_upper_str(spelled(k))) }
+        s.table(depth + 1, titles, rows)
+        return
+    }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let own = say(item, "name")
+        s.heading(depth + 1, if own.is_empty() { "${i + 1}" } else { own })
+        if item.is_object() { s.members(depth + 2, item, false) } else { s.pair(depth + 2, "", brief(item)) }
+        s.flush()
+    }
+}
+
+/// Plain members first, so that they aren't lost between the nested ones.
+priv fn Sheet.members(mut s: Sheet, depth: u64, v: std.json.Value, raw_names: bool) {
+    for nested in [false, true] {
+        for key in keys(v) {
+            let .Some(item) = v.get_view(key) else { continue }
+            let deep = item.is_object() || item.is_array() && item.at_view(0) is .Some(first) && !is_simple(first) || item.as_str_view() is .Some(t) && t.contains("\n")
+            if deep == nested { s.nest(depth, key, if raw_names { key.clone() } else { spelled(key) }, item) }
+        }
+    }
+}
+
+priv fn Sheet.block(mut s: Sheet, depth: u64, words: str) {
+    s.flush()
+    let body = if words.ends_with("\n") { words[0..words.len() - 1].clone() } else { words.clone() }
+    for part in body.split("\n") {
+        let line = Styled { text: indent(depth) }
+        line.push_foreign(part)
+        s.lines.push(move line)
+    }
+}
+
+/// Whether a condition is good news.
+priv fn condition_color(p: Palette, kind: str, status: str) -> terminal.Color {
+    if status == "Unknown" { return p.busy }
+    let bad_when_true = kind.ends_with("Pressure") || kind.ends_with("Unavailable") || kind == "Failed" || kind == "ReplicaFailure" || kind == "Stalled" || kind == "DisruptionTarget" || kind == "NonStructuralSchema" || kind == "Terminating"
+    if (status == "True") != bad_when_true { return if bad_when_true { .Default } else { p.good } }
+    if bad_when_true { p.bad } else { p.busy }
+}
+
+priv fn Sheet.conditions(mut s: Sheet, depth: u64, v: std.json.Value) {
+    let width: u64 = 0
+    for i in 0..v.len() { if v.at_view(i) is .Some(c) { width = std.num.max<u64>(width, say(c, "type").len()) } }
+    s.flush()
+    for i in 0..v.len() {
+        let .Some(c) = v.at_view(i) else { continue }
+        let kind = say(c, "type")
+        let status = say(c, "status")
+        let line = Styled { text: "${indent(depth)}$kind${" ".repeat(width + 2 - kind.len())}" }
+        line.push_ink(status, condition_color(s.p, kind, status), false)
+        line.text.push(" ".repeat(if status.len() < 9 { 9 - status.len() } else { 1 }))
+        let since = s.ago(say(c, "lastTransitionTime"))
+        line.push_ink("$since${" ".repeat(if since.len() < 8 { 8 - since.len() } else { 1 })}", s.p.muted, false)
+        let words: Vec<str> = []
+        for part in [say(c, "reason"), say(c, "message")] { if !part.is_empty() { words.push(part.replace("\n", " ")) } }
+        line.push_foreign(std.text.join(words, ": "))
+        s.lines.push(move line)
+    }
+}
+
+priv fn Sheet.section(mut s: Sheet, name: str, v: std.json.Value, path: str) {
+    if look(v, path) is .Some(found) && !is_simple(found) && found.len() > 0 {
+        let key = path[(path.rfind(".") ?? 0) + 1..path.len()].clone()
+        s.nest(0, key, name, found)
+    }
+}
+
+priv fn about(mut s: Sheet, o: std.json.Value) {
+    s.toned(0, "Name", say(o, "metadata.name"), s.p.strong)
+    s.pair(0, "Namespace", say(o, "metadata.namespace"))
+    s.pair(0, "Kind", "${say(o, "kind")} (${say(o, "apiVersion")})")
+    s.pair(0, "Created", s.moment(say(o, "metadata.creationTimestamp")))
+    let leaving = say(o, "metadata.deletionTimestamp")
+    if !leaving.is_empty() { s.toned(0, "Deleting", "asked ${s.moment(leaving)}", s.p.busy) }
+    s.pair(0, "Finalizers", say(o, "metadata.finalizers"))
+    if look(o, "metadata.ownerReferences") is .Some(owners) {
+        for i in 0..owners.len() { if owners.at_view(i) is .Some(w) { s.pair(0, if say(w, "controller") == "true" { "Controlled by" } else { "Owned by" }, "${say(w, "kind")}/${say(w, "name")}") } }
+    }
+    s.pair(0, "Labels", listed(o, "metadata.labels", "=", ""))
+    s.pair(0, "Annotations", listed(o, "metadata.annotations", ": ", "kubectl.kubernetes.io/last-applied-configuration"))
+}
+
+priv fn probe_text(p: std.json.Value) -> str {
+    let what = if look(p, "httpGet") is .Some(h) { "${if say(h, "scheme") == "HTTPS" { "https" } else { "http" }}://${say(h, "host")}:${say(h, "port")}${say(h, "path")}" }
+        else if look(p, "tcpSocket") is .Some(t) { "tcp ${say(t, "host")}:${say(t, "port")}" }
+        else if look(p, "grpc") is .Some(g) { "grpc :${say(g, "port")} ${say(g, "service")}" }
+        else { "runs ${if look(p, "exec.command") is .Some(c) { command_text(c) } else { "nothing" }}" }
+    "$what, every ${count(p, "periodSeconds")}s after ${count(p, "initialDelaySeconds")}s, ${count(p, "timeoutSeconds")}s to answer, ${count(p, "failureThreshold")} failures allowed"
+}
+
+/// A command the way a shell takes it.
+priv fn command_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let word = if v.at_view(i) is .Some(w) { brief(w) } else { "" }
+        out.push(if word.is_empty() || word.contains(" ") || word.contains("\n") || word.contains("\"") || word.contains("$") { "'$word'" } else { word })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn Sheet.container_state(mut s: Sheet, key: str, v: std.json.Value) {
+    for kind in keys(v) {
+        let .Some(at) = v.get_view(kind) else { continue }
+        let reason = say(at, "reason")
+        let words = if kind == "running" { "Running since ${s.moment(say(at, "startedAt"))}" } else if kind == "waiting" { if reason.is_empty() { "Waiting" } else { reason.clone() } } else {
+            "${if reason.is_empty() { "Ended" } else { reason.clone() }}, exit code ${count(at, "exitCode")}, ran ${age_text(time_of(say(at, "finishedAt")) - time_of(say(at, "startedAt")))}, ended ${s.moment(say(at, "finishedAt"))}"
+        }
+        let more = say(at, "message")
+        if !more.is_empty() { words.push("\n$more") }
+        let color: terminal.Color = if kind == "running" { s.p.good } else if kind == "terminated" { if count(at, "exitCode") == "0" { .Default } else { s.p.bad } } else if reason == "ContainerCreating" || reason == "PodInitializing" || reason.is_empty() { s.p.busy } else { s.p.bad }
+        s.toned(2, key, words, color)
+    }
+}
+
+priv fn env_text(c: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if look(c, "envFrom") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(e) = all.at_view(i) else { continue }
+            let map = say(e, "configMapRef.name")
+            out.push("${say(e, "prefix")}* from ${if map.is_empty() { "secret ${say(e, "secretRef.name")}" } else { "config map $map" }}")
+        }
+    }
+    if look(c, "env") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(e) = all.at_view(i) else { continue }
+            let name = say(e, "name")
+            if look(e, "valueFrom") is .Some(from) {
+                let what = if look(from, "secretKeyRef") is .Some(r) { "secret ${say(r, "name")}, key ${say(r, "key")}" }
+                    else if look(from, "configMapKeyRef") is .Some(r) { "config map ${say(r, "name")}, key ${say(r, "key")}" }
+                    else if look(from, "fieldRef") is .Some(r) { say(r, "fieldPath") }
+                    else if look(from, "resourceFieldRef") is .Some(r) { say(r, "resource") }
+                    else { brief(from) }
+                out.push("$name from $what")
+            } else { out.push("$name=${say(e, "value")}") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn Sheet.container(mut s: Sheet, c: std.json.Value, status: Option<view std.json.Value>) {
+    s.heading(1, say(c, "name"))
+    s.pair(2, "Image", say(c, "image"))
+    if status is .Some(at) {
+        if look(at, "state") is .Some(state) { s.container_state("State", state) }
+        if look(at, "lastState") is .Some(state) { s.container_state("Last state", state) }
+        s.pair(2, "Ready", if say(at, "ready") == "true" { "yes" } else { "no" })
+        s.pair(2, "Restarts", say(at, "restartCount"))
+    }
+    if look(c, "command") is .Some(words) { s.pair(2, "Command", command_text(words)) }
+    if look(c, "args") is .Some(words) { s.pair(2, "Arguments", command_text(words)) }
+    if look(c, "ports") is .Some(ports) {
+        let out: Vec<str> = []
+        for i in 0..ports.len() {
+            let .Some(p) = ports.at_view(i) else { continue }
+            let host = say(p, "hostPort")
+            let name = say(p, "name")
+            out.push("${say(p, "containerPort")}/${say(p, "protocol")}${if name.is_empty() { "" } else { " $name" }}${if host.is_empty() { "" } else { " on the host's $host" }}")
+        }
+        s.pair(2, "Ports", std.text.join(out, ", "))
+    }
+    s.pair(2, "Requests", say(c, "resources.requests"))
+    s.pair(2, "Limits", say(c, "resources.limits"))
+    for probe in [("Liveness", "livenessProbe"), ("Readiness", "readinessProbe"), ("Startup", "startupProbe")] {
+        if look(c, probe.1) is .Some(p) { s.pair(2, probe.0, probe_text(p)) }
+    }
+    s.pair(2, "Environment", env_text(c))
+    if look(c, "volumeMounts") is .Some(mounts) {
+        let out: Vec<str> = []
+        for i in 0..mounts.len() {
+            let .Some(m) = mounts.at_view(i) else { continue }
+            let inner = say(m, "subPath")
+            out.push("${say(m, "mountPath")} from ${say(m, "name")}${if inner.is_empty() { "" } else { "/$inner" }}${if say(m, "readOnly") == "true" { ", read only" } else { "" }}")
+        }
+        s.pair(2, "Mounts", std.text.join(out, "\n"))
+    }
+    s.pair(2, "Security", say(c, "securityContext"))
+    s.flush()
+}
+
+/// The containers of a pod or of a pod template, `status` being null for the latter.
+priv fn Sheet.containers(mut s: Sheet, spec: std.json.Value, o: std.json.Value) {
+    for part in [("Init containers", "initContainers", "status.initContainerStatuses"), ("Containers", "containers", "status.containerStatuses"), ("Debug containers", "ephemeralContainers", "status.ephemeralContainerStatuses")] {
+        let .Some(all) = look(spec, part.1) else { continue }
+        if all.len() == 0 { continue }
+        s.heading(0, part.0)
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let mine: Option<view std.json.Value> = .None
+            if look(o, part.2) is .Some(statuses) {
+                for k in 0..statuses.len() { if statuses.at_view(k) is .Some(one) && say(one, "name") == say(c, "name") { mine = .Some(one) } }
+            }
+            s.container(c, mine)
+        }
+    }
+}
+
+/// `of service account token, config map kube-root-ca.crt`.
+priv fn projected_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if look(v, "sources") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(source) = all.at_view(i) else { continue }
+            for key in keys(source) { out.push("${std.text.ascii_lower_str(spelled(key))} ${say(source, "$key.name")}".trim().clone()) }
+        }
+    }
+    "of ${std.text.join(out, ", ")}"
+}
+
+priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
+    if look(spec, "volumes") is .Some(all) && all.len() > 0 {
+        s.heading(0, "Volumes")
+        for i in 0..all.len() {
+            let .Some(v) = all.at_view(i) else { continue }
+            for key in keys(v) {
+                let .Some(source) = v.get_view(key) else { continue }
+                if key == "name" { continue }
+                let what = say(v, "$key.${match key { "secret" => "secretName", "persistentVolumeClaim" => "claimName", "hostPath" => "path", "nfs" => "path", _ => "name" }}")
+                s.pair(1, say(v, "name"), "${spelled(key)} ${if key == "projected" { projected_text(source) } else if what.is_empty() { brief(source) } else { what }}")
+            }
+        }
+        s.flush()
+    }
+    let tolerations: Vec<str> = []
+    if look(spec, "tolerations") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(t) = all.at_view(i) else { continue }
+            let value = say(t, "value")
+            let limit = say(t, "tolerationSeconds")
+            let key = say(t, "key")
+            let effect = say(t, "effect")
+            tolerations.push("${if key.is_empty() { "anything" } else { key }}${if value.is_empty() { "" } else { "=$value" }}${if effect.is_empty() { "" } else { ":$effect" }}${if limit.is_empty() { "" } else { " for ${limit}s" }}")
+        }
+    }
+    let selector = listed(spec, "nodeSelector", "=", "")
+    let affinity = look(spec, "affinity")
+    if !(selector.is_empty() && tolerations.is_empty() && affinity is .None) {
+        s.heading(0, "Placement")
+        s.pair(1, "Node selector", selector)
+        s.pair(1, "Tolerates", std.text.join(tolerations, "\n"))
+        if affinity is .Some(rules) { s.nest(1, "affinity", "Affinity", rules) }
+        s.flush()
+    }
+}
+
+priv fn pod(mut s: Sheet, o: std.json.Value) {
+    let phase = say(o, "status.phase")
+    let reason = say(o, "status.reason")
+    s.toned(0, "Status", if reason.is_empty() { phase.clone() } else { "$phase, $reason" }, word_color(s.p, phase))
+    s.pair(0, "Message", say(o, "status.message"))
+    s.pair(0, "Node", say(o, "spec.nodeName"))
+    let ips: Vec<str> = []
+    if look(o, "status.podIPs") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(a) { ips.push(say(a, "ip")) } } }
+    s.pair(0, "IP", std.text.join(ips, ", "))
+    s.pair(0, "Started", s.moment(say(o, "status.startTime")))
+    s.pair(0, "Service account", say(o, "spec.serviceAccountName"))
+    s.pair(0, "Priority", "${count(o, "spec.priority")} ${say(o, "spec.priorityClassName")}")
+    s.pair(0, "Quality of service", say(o, "status.qosClass"))
+    s.pair(0, "Restart policy", say(o, "spec.restartPolicy"))
+    s.section("Conditions", o, "status.conditions")
+    if look(o, "spec") is .Some(spec) { s.containers(spec, o); s.placement(spec) }
+}
+
+priv fn workload(mut s: Sheet, o: std.json.Value) {
+    let labels = say(o, "spec.selector.matchLabels")
+    s.pair(0, "Selector", if labels.is_empty() { say(o, "spec.selector") } else { labels })
+    let kind = say(o, "kind")
+    if kind == "DaemonSet" {
+        s.pair(0, "Pods", "${count(o, "status.desiredNumberScheduled")} wanted, ${count(o, "status.currentNumberScheduled")} placed, ${count(o, "status.updatedNumberScheduled")} up to date, ${count(o, "status.numberReady")} ready, ${count(o, "status.numberAvailable")} available, ${count(o, "status.numberMisscheduled")} misplaced")
+    } else if kind == "Job" {
+        s.pair(0, "Pods", "${count(o, "status.active")} active, ${count(o, "status.succeeded")} succeeded, ${count(o, "status.failed")} failed")
+        s.pair(0, "Completions", say(o, "spec.completions"))
+        s.pair(0, "Parallelism", say(o, "spec.parallelism"))
+        s.pair(0, "Failures allowed", say(o, "spec.backoffLimit"))
+        s.pair(0, "Started", s.moment(say(o, "status.startTime")))
+        s.pair(0, "Completed", s.moment(say(o, "status.completionTime")))
+        s.pair(0, "Suspended", say(o, "spec.suspend"))
+    } else if kind == "CronJob" {
+        s.pair(0, "Schedule", "${say(o, "spec.schedule")} ${say(o, "spec.timeZone")}")
+        s.pair(0, "Suspended", say(o, "spec.suspend"))
+        s.pair(0, "Overlapping runs", say(o, "spec.concurrencyPolicy"))
+        s.pair(0, "Last run", s.moment(say(o, "status.lastScheduleTime")))
+        s.pair(0, "Last success", s.moment(say(o, "status.lastSuccessfulTime")))
+        s.pair(0, "Runs kept", "${count(o, "spec.successfulJobsHistoryLimit")} good, ${count(o, "spec.failedJobsHistoryLimit")} failed")
+        let names: Vec<str> = []
+        if look(o, "status.active") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(a) { names.push(say(a, "name")) } } }
+        s.pair(0, "Active", std.text.join(names, ", "))
+    } else {
+        let ready = count(o, "status.readyReplicas")
+        let wanted = count(o, "spec.replicas")
+        let updated = if kind == "ReplicaSet" { "" } else { ", ${count(o, "status.updatedReplicas")} up to date" }
+        s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, $ready ready, ${count(o, "status.availableReplicas")} available", if ready == wanted { .Default } else { s.p.busy })
+    }
+    for part in ["strategy", "updateStrategy"] { s.pair(0, "Strategy", say(o, "spec.$part").replace("rollingUpdate=", "")) }
+    s.pair(0, "Service", say(o, "spec.serviceName"))
+    s.pair(0, "Paused", say(o, "spec.paused"))
+    s.section("Conditions", o, "status.conditions")
+    let template = if kind == "CronJob" { "spec.jobTemplate.spec.template" } else { "spec.template" }
+    if look(o, "$template.spec") is .Some(spec) {
+        s.pair(0, "Service account", say(spec, "serviceAccountName"))
+        s.containers(spec, spec)
+        s.placement(spec)
+    }
+    s.section("Volume claims", o, "spec.volumeClaimTemplates")
+}
+
+priv fn service(mut s: Sheet, o: std.json.Value) {
+    s.pair(0, "Type", say(o, "spec.type"))
+    s.pair(0, "Selector", say(o, "spec.selector"))
+    s.pair(0, "Cluster IP", say(o, "spec.clusterIPs"))
+    s.pair(0, "External IP", say(o, "spec.externalIPs"))
+    s.pair(0, "External name", say(o, "spec.externalName"))
+    s.pair(0, "Load balancer", say(o, "status.loadBalancer.ingress"))
+    s.pair(0, "Session affinity", say(o, "spec.sessionAffinity"))
+    s.pair(0, "Outside traffic", say(o, "spec.externalTrafficPolicy"))
+    s.section("Ports", o, "spec.ports")
+}
+
+priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
+    let roles: Vec<str> = []
+    if look(o, "metadata.labels") is .Some(labels) { for key in keys(labels) { if key.starts_with("node-role.kubernetes.io/") { roles.push(key[24..key.len()].clone()) } } }
+    s.pair(0, "Roles", std.text.join(roles, ", "))
+    if say(o, "spec.unschedulable") == "true" { s.toned(0, "Scheduling", "off: cordoned", s.p.busy) }
+    let taints: Vec<str> = []
+    if look(o, "spec.taints") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(t) { taints.push("${say(t, "key")}${if say(t, "value").is_empty() { "" } else { "=${say(t, "value")}" }}:${say(t, "effect")}") } } }
+    s.pair(0, "Taints", std.text.join(taints, "\n"))
+    if look(o, "status.addresses") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(a) { s.pair(0, spelled(say(a, "type")), say(a, "address")) } } }
+    s.pair(0, "Pod range", say(o, "spec.podCIDRs"))
+    s.pair(0, "Provider", say(o, "spec.providerID"))
+    s.section("Conditions", o, "status.conditions")
+    s.heading(0, "Resources")
+    let rows: Vec<Vec<str>> = []
+    if look(o, "status.capacity") is .Some(all) {
+        for key in keys(all) {
+            let row: Vec<str> = [key.clone(), say(all, key), if look(o, "status.allocatable") is .Some(a) { say(a, key) } else { "" }]
+            let most = ekg.kube.milli.parse(row[2])
+            for sum in r.sums {
+                if sum.0 != key { continue }
+                for n in [sum.1, sum.2] {
+                    let words = if key == "cpu" { ekg.kube.milli.cpu_text(n) } else if key == "pods" { "${n / 1000}" } else { ekg.kube.milli.memory_text(n) }
+                    row.push(if most > 0 { "$words (${n / (most / 100 + 1)}%)" } else { words })
+                }
+            }
+            rows.push(move row)
+        }
+    }
+    s.table(1, ["RESOURCE", "CAPACITY", "ALLOCATABLE", "REQUESTED", "LIMITS"], rows)
+    s.section("System", o, "status.nodeInfo")
+}
+
+priv fn claim(mut s: Sheet, o: std.json.Value) {
+    let phase = say(o, "status.phase")
+    s.toned(0, "Status", phase, word_color(s.p, phase))
+    s.pair(0, "Volume", say(o, "spec.volumeName"))
+    s.pair(0, "Storage class", say(o, "spec.storageClassName"))
+    s.pair(0, "Asked for", say(o, "spec.resources.requests.storage"))
+    s.pair(0, "Capacity", say(o, "status.capacity.storage"))
+    s.pair(0, "Access modes", say(o, "spec.accessModes"))
+    s.pair(0, "Volume mode", say(o, "spec.volumeMode"))
+    s.pair(0, "Data source", say(o, "spec.dataSource"))
+    s.section("Conditions", o, "status.conditions")
+}
+
+priv fn plain_bytes(coded: str) -> Vec<u8> { std.enc.base64_decode_vec(coded, std.enc.Base64.Standard) ?? [] }
+
+priv fn bytes_text(n: u64) -> str { if n == 1 { "1 byte" } else { "$n bytes" } }
+
+priv fn secret(mut s: Sheet, o: std.json.Value, decoded: bool) {
+    s.pair(0, "Type", say(o, "type"))
+    let .Some(data) = look(o, "data") else { return }
+    s.heading(0, "Data")
+    for key in keys(data) {
+        let bytes = plain_bytes(say(data, key))
+        let words: Option<str> = try { .Some(bytes.to_str()?) } catch { _ => .None }
+        if !decoded || words is .None { s.pair(1, key, bytes_text(bytes.len())); continue }
+        let shown = words ?? ""
+        if shown.contains("\n") { s.heading(1, key); s.block(2, shown) } else { s.pair(1, key, if shown.is_empty() { "(empty)" } else { shown }) }
+    }
+    s.flush()
+}
+
+priv fn config_map(mut s: Sheet, o: std.json.Value) {
+    if look(o, "data") is .Some(data) {
+        s.heading(0, "Data")
+        for key in keys(data) { s.heading(1, key); s.block(2, say(data, key)) }
+    }
+    if look(o, "binaryData") is .Some(data) {
+        s.heading(0, "Binary data")
+        for key in keys(data) { s.pair(1, key, bytes_text(plain_bytes(say(data, key)).len())) }
+        s.flush()
+    }
+}
+
+priv fn ingress(mut s: Sheet, o: std.json.Value) {
+    s.pair(0, "Class", say(o, "spec.ingressClassName"))
+    s.pair(0, "Address", say(o, "status.loadBalancer.ingress"))
+    let rows: Vec<Vec<str>> = []
+    if look(o, "spec.rules") is .Some(rules) {
+        for i in 0..rules.len() {
+            let .Some(rule) = rules.at_view(i) else { continue }
+            let host = say(rule, "host")
+            if host.is_empty() { host = "*" }
+            let .Some(paths) = look(rule, "http.paths") else { continue }
+            for k in 0..paths.len() {
+                let .Some(p) = paths.at_view(k) else { continue }
+                rows.push([host.clone(), say(p, "path"), say(p, "pathType"), backend_text(p, "backend")])
+            }
+        }
+    }
+    if look(o, "spec.defaultBackend") is .Some(_) { rows.push(["*", "", "", backend_text(o, "spec.defaultBackend")]) }
+    s.heading(0, "Rules")
+    s.table(1, ["HOST", "PATH", "TYPE", "BACKEND"], rows)
+    s.section("TLS", o, "spec.tls")
+}
+
+priv fn backend_text(v: std.json.Value, path: str) -> str {
+    let name = say(v, "$path.service.name")
+    if name.is_empty() { return say(v, "$path.resource") }
+    "$name:${say(v, "$path.service.port.number")}${say(v, "$path.service.port.name")}"
+}
+
+priv fn anything(mut s: Sheet, o: std.json.Value) {
+    let waiting: Vec<str> = []
+    for key in keys(o) {
+        if key == "apiVersion" || key == "kind" || key == "metadata" { continue }
+        let .Some(item) = o.get_view(key) else { continue }
+        // How it is doing comes before the details.
+        if is_simple(item) || key == "status" { s.nest(0, key, spelled(key), item) } else { waiting.push(key.clone()) }
+    }
+    for key in waiting { if o.get_view(key) is .Some(item) { s.nest(0, key, spelled(key), item) } }
+}
+
+priv struct Happened { at: i64, cells: Vec<str>, bad: bool }
+
+/// Reads an event message, both the old way of writing them and the new.
+priv fn happened(raw: [u8]) -> Happened {
+    let first = ekg.kube.wire.number(ekg.kube.wire.first(raw, 6), 1)
+    let at = ekg.kube.wire.number(ekg.kube.wire.first(raw, 7), 1)
+    let series = ekg.kube.wire.first(raw, 11)
+    let times = std.num.max<i64>(ekg.kube.wire.number(raw, 8), ekg.kube.wire.number(series, 1))
+    if series.len() > 0 { at = ekg.kube.wire.number(ekg.kube.wire.first(series, 2), 1) }
+    if at == 0 { at = ekg.kube.wire.number(ekg.kube.wire.first(raw, 10), 1) }
+    let from = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 5), 1))
+    if from.is_empty() { from = ekg.kube.wire.text(ekg.kube.wire.first(raw, 14)) }
+    let kind = ekg.kube.wire.text(ekg.kube.wire.first(raw, 9))
+    let part = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 2), 7))
+    // `spec.containers{web}` says which container it was about.
+    let open = part.find("{") ?? part.len()
+    let words = ekg.kube.wire.text(ekg.kube.wire.first(raw, 4)).replace("\n", " ")
+    if open + 1 < part.len() { words = "${part[open + 1..part.len() - 1]}: $words" }
+    Happened { at, bad: kind != "Normal", cells: ["", if times > 1 { "$times" } else { "" }, kind, ekg.kube.wire.text(ekg.kube.wire.first(raw, 3)), from, words] }
+}
+
+priv fn Sheet.events(mut s: Sheet, events: Vec<ekg.kube.Row>, known: bool) {
+    s.heading(0, "Events")
+    if events.is_empty() { s.block(1, if known { "none lately" } else { "asking" }); return }
+    let all: Vec<Happened> = []
+    for e in events { all.push(happened(e.raw)) }
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    let rows: Vec<Vec<str>> = []
+    for h in all {
+        let row = h.cells.clone()
+        row[0] = if h.at == 0 { "" } else { age_text(s.now - h.at) }
+        rows.push(move row)
+    }
+    s.table(1, ["AGE", "TIMES", "TYPE", "REASON", "FROM", "MESSAGE"], rows)
+}
+
+/// The list to keep beside an object, when its description needs one.
+pub fn related_list(o: std.json.Value) -> Option<ekg.kube.Feed> {
+    let place = say(o, "metadata.namespace")
+    let name = say(o, "metadata.name")
+    let verbs: Vec<str> = ["list", "watch"]
+    match say(o, "kind") {
+        "Node" => .Some(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "pods", verbs }, "", "${ekg.kube.by_field("spec.nodeName", name)}"))
+        "PersistentVolumeClaim" => .Some(ekg.kube.Feed.whole(ekg.kube.Kind { plural: "pods", verbs }, place, ""))
+        "Service" => .Some(ekg.kube.Feed.new(ekg.kube.Kind { group: "discovery.k8s.io", version: "v1", plural: "endpointslices", verbs }, place, ekg.kube.by_labels("kubernetes.io/service-name=$name")))
+        "Deployment" => {
+            let labels = listed(o, "spec.selector.matchLabels", "=", "").replace("\n", ",")
+            if labels.is_empty() { .None } else { .Some(ekg.kube.Feed.new(ekg.kube.Kind { group: "apps", version: "v1", plural: "replicasets", verbs }, place, ekg.kube.by_labels(labels))) }
+        }
+        "Namespace" => .Some(ekg.kube.Feed.new(ekg.kube.Kind { plural: "resourcequotas", verbs }, name, ""))
+        _ => .None
+    }
+}
+
+/// What the rows of `related_list` say about the object. Costs a walk over all of them.
+pub fn read_related(o: std.json.Value, rows: Vec<ekg.kube.Row>) -> Related {
+    let kind = say(o, "kind")
+    let name = say(o, "metadata.name")
+    let r = Related {}
+    if kind == "Node" {
+        r.title = "Pods"
+        r.head = ["NAMESPACE", "NAME", "CPU REQUEST", "CPU LIMIT", "MEMORY REQUEST", "MEMORY LIMIT"]
+        let asked: Vec<str> = ["cpu", "memory", "ephemeral-storage"]
+        for a in asked { r.sums.push((a.clone(), 0, 0)) }
+        let pods: i64 = 0
+        for row in rows {
+            let p = ekg.kube.read_pod(row.raw)
+            if p.phase == "Succeeded" || p.phase == "Failed" { continue }
+            pods += 1000
+            let cells: Vec<str> = [row.namespace_name.clone(), row.name.clone()]
+            for k in 0..asked.len() {
+                let request = p.total(asked[k], false)
+                let limit = p.total(asked[k], true)
+                r.sums[k].1 += request
+                r.sums[k].2 += limit
+                if k == 2 { continue }
+                for n in [request, limit] { cells.push(if n == 0 { "-" } else if k == 0 { ekg.kube.milli.cpu_text(n) } else { ekg.kube.milli.memory_text(n) }) }
+            }
+            r.rows.push(move cells)
+        }
+        r.sums.push(("pods", pods, 0))
+    } else if kind == "PersistentVolumeClaim" {
+        r.title = "Used by"
+        r.head = ["POD"]
+        for row in rows { if ekg.kube.read_pod(row.raw).claims.contains(name) { r.rows.push([row.name.clone()]) } }
+    } else {
+        r.title = match kind { "Service" => "Endpoints", "Deployment" => "Replica sets", _ => "Quotas" }
+        r.head = match kind { "Service" => ["NAME", "TYPE", "PORTS", "ADDRESSES"], "Deployment" => ["NAME", "WANTED", "THERE", "READY"], _ => ["NAME", "REQUESTS", "LIMITS"] }
+        for row in rows {
+            let cells: Vec<str> = [row.name.clone()]
+            for c in row.cells { if cells.len() < r.head.len() { cells.push(c.clone()) } }
+            r.rows.push(move cells)
+        }
+    }
+    r
+}
+
+/// The whole page about an object. `known` says that `events` is complete.
+pub fn describe(o: std.json.Value, events: Vec<ekg.kube.Row>, known: bool, related: Related, now: i64, decoded: bool, colors: ekg.settings.Colors) -> Vec<Styled> {
+    let s = Sheet { now, p: palette(colors) }
+    about(mut s, o)
+    match say(o, "kind") {
+        "Pod" => pod(mut s, o)
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "ReplicationController" | "Job" | "CronJob" => workload(mut s, o)
+        "Service" => service(mut s, o)
+        "Node" => node(mut s, o, related)
+        "PersistentVolumeClaim" => claim(mut s, o)
+        "Secret" => secret(mut s, o, decoded)
+        "ConfigMap" => config_map(mut s, o)
+        "Ingress" => ingress(mut s, o)
+        _ => anything(mut s, o)
+    }
+    if !related.title.is_empty() {
+        s.heading(0, "${related.title} (${related.rows.len()})")
+        if !related.rows.is_empty() { s.table(1, related.head, related.rows) }
+    }
+    s.events(events, known)
+    s.flush()
+    std.mem.take(mut s.lines)
+}
+
+test "field names read as words" {
+    assert spelled("serviceAccountName") == "Service account name" && spelled("podIP") == "Pod IP"
+    assert spelled("clusterIPs") == "Cluster IPs" && spelled("httpGet") == "Http get" && spelled("app.kubernetes.io/name") == "app.kubernetes.io/name"
+    assert spelled("InternalIP") == "Internal IP" && spelled("osImage") == "Os image" && spelled("bootID") == "Boot ID"
+}
+
+priv fn told(json: str, decoded: bool) -> str fails { std.json.Bad } {
+    let t = Text {}
+    t.set_lines(describe(std.json.Value.parse(json)?, [], true, Related {}, 1000, decoded, ekg.settings.Colors {}))
+    t.whole()
+}
+
+test "a secret's description gives sizes until asked for more" {
+    let json = "{\"kind\":\"Secret\",\"metadata\":{\"name\":\"s\"},\"type\":\"Opaque\",\"data\":{\"key\":\"aGVsbG8=\"}}"
+    let closed = told(json, false)?
+    assert closed.contains("5 bytes") && !closed.contains("hello") && !closed.contains("aGVsbG8")
+    assert told(json, true)?.contains("hello")
+}
+
+test "a kind we do not know shows all it has" {
+    let json = "{\"kind\":\"Odd\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"deep\":{\"er\":{\"down\":7}},\"rows\":[{\"a\":1},{\"a\":2,\"b\":\"q\"}],\"list\":[\"m\",\"n\"]},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"Why\"}]}}"
+    let got = told(json, false)?
+    for want in ["Down", "7", "A  B", "m, n", "Ready  False", "Why"] { assert got.contains(want) }
+}

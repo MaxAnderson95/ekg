@@ -1,0 +1,38 @@
+/// Takes text out of the program: to the clipboard, or to a file.
+namespace ekg.keep
+
+/// Asks the terminal to put the text on the clipboard, which works over SSH too. Answers what to
+/// tell the user.
+pub fn copy(mut host: terminal.Host, text: str) -> str needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let bytes = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
+    if bytes.len() == 0 { return "too much to copy: save it with Ctrl-S" }
+    let _ = host.write(bytes)
+    let lines = text.count("\n")
+    if lines > 1 { "copied $lines lines" } else { "copied" }
+}
+
+/// `name-20261224-181500.yaml`.
+priv fn stamped(name: str, now: std.time.Timestamp) -> str {
+    let stamp = std.time.format_civil(std.time.utc(now), "%Y%m%d-%H%M%S")
+    let dot = name.rfind(".") ?? name.len()
+    "${name[0..dot]}-$stamp${name[dot..name.len()]}"
+}
+
+/// Writes the text to a new file only the user can read, since it may hold secrets. Answers what to
+/// tell the user.
+pub fn save(context: str, name: str, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state.is_empty() { state = "${std.sys.Env.var("HOME") ?? "."}/.local/state" }
+    let folder = "$state/ekg/${context.replace("/", "-").replace(":", "-")}"
+    let path = "$folder/${stamped(name, std.time.Timestamp { ns: std.time.wall_ns() })}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let raw: [u8] = text
+        std.sys.Fs.write_atomic(path, std.slice.to_vec(raw))?
+        "saved to $path"
+    } catch { e => "cannot save to $path: $e" }
+}
+
+test "the stamp goes before the ending" {
+    assert stamped("pod-web.yaml", std.time.Timestamp { ns: 0 }) == "pod-web-19700101-000000.yaml"
+}

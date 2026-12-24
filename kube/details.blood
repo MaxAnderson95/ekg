@@ -1,0 +1,186 @@
+/// What has to be known about an object before it can be changed or entered: its containers, their
+/// ports, how many replicas, which revisions. Read from the object's JSON when it is needed.
+namespace ekg.kube
+
+pub struct ImageOf { pub name: str, pub image: str, pub init: bool }
+
+pub struct Port { pub container: str, pub name: str, pub number: u64 }
+
+pub struct Details {
+    pub containers: Vec<ImageOf> = []
+    /// Containers that can be entered now, sidecars and debug containers included.
+    pub running: Vec<str> = []
+    /// The one `kubectl.kubernetes.io/default-container` prefers.
+    pub favourite: str = ""
+    pub ports: Vec<Port> = []
+    /// K9s's own annotation for which ports to offer.
+    pub wanted_ports: str = ""
+    pub replicas: u64 = 0
+    pub paused: bool = false
+    pub suspended: bool = false
+}
+
+priv fn read_running(status: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    for list in ["containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"] {
+        let .Some(found) = status.opt_field(list)? else { continue }
+        let each = found
+        while each.next_elem()? is .Some(c) {
+            let .Some(state) = c.opt_field("state")? else { continue }
+            if state.opt_field("running")? is .Some(_) { out.push(c.str_or("name", "")?) }
+        }
+    }
+}
+
+priv fn read_containers(spec: std.json.Cursor, mut d: Details) fails { std.json.Bad } {
+    for init in [false, true] {
+        let .Some(found) = spec.opt_field(if init { "initContainers" } else { "containers" })? else { continue }
+        let each = found
+        while each.next_elem()? is .Some(c) {
+            let name = c.str_or("name", "")?
+            d.containers.push(ImageOf { name: name.clone(), image: c.str_or("image", "")?, init })
+            let .Some(ports) = c.opt_field("ports")? else { continue }
+            let port = ports
+            while port.next_elem()? is .Some(p) {
+                if p.str_or("protocol", "TCP")? == "TCP" { d.ports.push(Port { container: name.clone(), name: p.str_or("name", "")?, number: p.u64_or("containerPort", 0)? }) }
+            }
+        }
+    }
+}
+
+/// Reads a pod, a service, a `scale`, or anything with a pod template in it.
+pub fn read_details(body: [u8]) -> Details fails { std.json.Bad } {
+    let d = Details {}
+    let root = std.json.Cursor.new(body)
+    if root.field("metadata")?.opt_field("annotations")? is .Some(notes) {
+        d.favourite = notes.str_or("kubectl.kubernetes.io/default-container", "")?
+        d.wanted_ports = notes.str_or("k9scli.io/port-forwards", "")?
+    }
+    let .Some(spec) = root.opt_field("spec")? else { return d }
+    d.replicas = spec.u64_or("replicas", 0)?
+    d.paused = spec.bool_or("paused", false)?
+    d.suspended = spec.bool_or("suspend", false)?
+    if spec.opt_field("template")? is .Some(template) { read_containers(template.field("spec")?, mut d)? } else { read_containers(spec, mut d)? }
+    if spec.opt_field("ports")? is .Some(found) {
+        let each = found
+        while each.next_elem()? is .Some(p) {
+            if p.str_or("protocol", "TCP")? == "TCP" { d.ports.push(Port { container: "", name: p.str_or("name", "")?, number: p.u64_or("port", 0)? }) }
+        }
+    }
+    if root.opt_field("status")? is .Some(status) { read_running(status, mut d.running)? }
+    d
+}
+
+/// One earlier (or the current) state of a deployment, kept by the server as a replicaset.
+pub struct Revision {
+    pub number: u64
+    pub uid: str
+    pub namespace_name: str
+    /// The deployment it belongs to.
+    pub owner: str
+    pub owner_uid: str
+    pub images: Vec<str>
+    pub created: i64
+    /// The pod template, as the server wrote it.
+    pub template: str
+}
+
+/// Every revision in a list of replicasets, newest first.
+pub fn read_revisions(body: [u8]) -> Vec<Revision> fails { std.json.Bad } {
+    let out: Vec<Revision> = []
+    let each = std.json.Cursor.new(body).field("items")?
+    while each.next_elem()? is .Some(r) {
+        let meta = r.field("metadata")?
+        let .Some(notes) = meta.opt_field("annotations")? else { continue }
+        let .Some(owners) = meta.opt_field("ownerReferences")? else { continue }
+        let number = std.num.parse_u64(notes.str_or("deployment.kubernetes.io/revision", "")?) ?? 0
+        if number == 0 { continue }
+        let owner = owners.index(0)?
+        if owner.str_or("kind", "")? != "Deployment" { continue }
+        let template = r.field("spec")?.field("template")?
+        let d = Details {}
+        read_containers(template.field("spec")?, mut d)?
+        let images: Vec<str> = []
+        for c in d.containers { if !c.init { images.push(c.image.clone()) } }
+        out.push(Revision {
+            number, uid: meta.str_or("uid", "")?, namespace_name: meta.str_or("namespace", "")?, owner: owner.str_or("name", "")?, owner_uid: owner.str_or("uid", "")?
+            images: move images, created: (std.time.parse_rfc3339(meta.str_or("creationTimestamp", "")?) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+            template: std.text.from_utf8_lossy(template.raw()?)
+        })
+    }
+    out.sort_by { a, b => b.number.cmp(a.number) }
+    out
+}
+
+/// A local port anyone may open that still resembles the one it stands for: 80 becomes 8080.
+priv fn local_for(port: str) -> str {
+    let n = std.num.parse_u64(port) ?? 0
+    if n > 0 && n < 1024 { "${8000 + n}" } else { port.clone() }
+}
+
+/// What to offer in a port-forward: the remote ports and the local ones, comma-separated.
+pub fn Details.offer(d: Details) -> (str, str) {
+    let remote: Vec<str> = []
+    let local: Vec<str> = []
+    // `[container::][local:]port`, comma-separated.
+    for want in d.wanted_ports.split(",") {
+        let spec = want.trim()
+        if spec.is_empty() { continue }
+        let halves = spec.split("::")
+        let parts = halves[halves.len() - 1].split(":")
+        let port = parts[parts.len() - 1].clone()
+        for p in d.ports { if p.name == port { port = "${p.number}" } }
+        local.push(if parts.len() > 1 { parts[0].clone() } else { local_for(port) })
+        remote.push(port)
+    }
+    if remote.is_empty() && !d.ports.is_empty() {
+        let n = "${d.ports[0].number}"
+        local.push(local_for(n))
+        remote.push(n)
+    }
+    (std.text.join(remote, ","), std.text.join(local, ","))
+}
+
+/// Pairs local ports with remote ones the way kubectl takes them. A local port left out means any
+/// free one.
+pub fn pair_ports(remote: str, local: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let locals: Vec<str> = if local.is_empty() { [] } else { local.split(",") }
+    let i: u64 = 0
+    for part in remote.split(",") {
+        let r = part.trim()
+        if r.is_empty() { fail Error { detail: "Which port?" } }
+        let n = std.num.parse_u64(r) ?? 0
+        let raw: [u8] = r
+        if raw[0] >= '0' && raw[0] <= '9' && (n == 0 || n > 65535) { fail Error { detail: "$r is not a port" } }
+        let l = if i < locals.len() { locals[i].trim() } else { "" }
+        if !l.is_empty() {
+            let m = std.num.parse_u64(l) ?? 0
+            if m == 0 || m > 65535 { fail Error { detail: "$l is not a local port" } }
+        }
+        out.push("$l:$r")
+        i += 1
+    }
+    if locals.len() > out.len() { fail Error { detail: "more local ports than ports" } }
+    out
+}
+
+test "reads containers, ports and who is running" {
+    let raw: [u8] = b"{\"metadata\":{\"annotations\":{\"k9scli.io/port-forwards\":\"web::9000:http, 53\"}},\"spec\":{\"initContainers\":[{\"name\":\"prep\",\"image\":\"i:1\"}],\"containers\":[{\"name\":\"web\",\"image\":\"w:1\",\"ports\":[{\"name\":\"http\",\"containerPort\":80},{\"containerPort\":53,\"protocol\":\"UDP\"}]},{\"name\":\"side\",\"image\":\"s:1\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"web\",\"state\":{\"running\":{\"startedAt\":\"x\"}}},{\"name\":\"side\",\"state\":{\"waiting\":{}}}]}}"
+    let d = read_details(raw) catch { _ => Details {} }
+    assert d.containers.len() == 3 && d.containers[2].init && d.running == ["web"] && d.ports.len() == 1
+    assert d.offer() == ("80,53", "9000,8053")
+    d.wanted_ports = ""
+    assert d.offer() == ("80", "8080")
+}
+
+test "pairs ports and refuses what cannot be one" {
+    assert (pair_ports("80, http", "8080") catch { _ => [] }) == ["8080:80", ":http"]
+    let wrong: Vec<(str, str)> = [("", ""), ("70000", ""), ("80", "x"), ("80", "1,2")]
+    for bad in wrong { assert (pair_ports(bad.0, bad.1) catch { _ => [] }).is_empty() }
+}
+
+test "revisions come newest first and only from deployments" {
+    let raw: [u8] = b"{\"items\":[{\"metadata\":{\"uid\":\"a\",\"annotations\":{\"deployment.kubernetes.io/revision\":\"9\"},\"ownerReferences\":[{\"kind\":\"Deployment\",\"name\":\"web\",\"uid\":\"d\"}]},\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"x:1\"}]}}}},{\"metadata\":{\"uid\":\"b\",\"annotations\":{\"deployment.kubernetes.io/revision\":\"10\"},\"ownerReferences\":[{\"kind\":\"Deployment\",\"name\":\"web\",\"uid\":\"d\"}]},\"spec\":{\"template\":{\"spec\":{\"containers\":[]}}}},{\"metadata\":{\"uid\":\"c\"},\"spec\":{\"template\":{\"spec\":{}}}}]}"
+    let got = read_revisions(raw) catch { _ => [] }
+    assert got.len() == 2 && got[0].number == 10 && got[1].images == ["x:1"] && got[1].owner == "web"
+}

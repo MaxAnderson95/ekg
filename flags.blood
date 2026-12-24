@@ -1,0 +1,34 @@
+/// The command line, with K9s's names so that habits and scripts carry over.
+namespace ekg
+
+@derive(cli.Command)
+pub struct Flags {
+    @cli.Command(short: "A", help: "Start in all namespaces")
+    all_namespaces: bool,
+    @cli.Command(short: "n", value_name: "NAME", help: "Start in this namespace")
+    r#namespace: Option<str>,
+    @cli.Command(short: "c", value_name: "COMMAND", help: "Start on this view, such as `deploy` or `ctx`")
+    command: Option<str>,
+    @cli.Command(value_name: "NAME", help: "The kubeconfig context to use")
+    context: Option<str>,
+    @cli.Command(value_name: "NAME", help: "The kubeconfig cluster to use")
+    cluster: Option<str>,
+    @cli.Command(value_name: "NAME", help: "The kubeconfig user to use")
+    user: Option<str>,
+    @cli.Command(value_name: "FILE", help: "The kubeconfig file to use")
+    kubeconfig: Option<str>,
+    @cli.Command(value_name: "TOKEN", help: "Bearer token for the API server")
+    token: Option<str>,
+    @cli.Command(value_name: "USER", help: "Act as this user")
+    r#as: Option<str>,
+    @cli.Command(value_name: "GROUP", help: "Act as a member of this group; can be repeated")
+    as_group: Vec<str>,
+    @cli.Command(help: "Do not check the server's certificate")
+    insecure_skip_tls_verify: bool,
+    @cli.Command(help: "Refuse every change to the cluster")
+    readonly: bool,
+    @cli.Command(help: "Allow changes even when the config says read-only")
+    write: bool,
+    @cli.Command(positional: true, value_name: "info|version", help: "Print where the settings come from, or the version")
+    what: Option<str>,
+}
