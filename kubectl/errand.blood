@@ -1,0 +1,129 @@
+/// What the app asks of kubectl: the few things that need the user's own terminal or a tunnel of
+/// their own. The app only describes them; `Children` runs them.
+namespace ekg.kubectl
+
+@derive(Copy, Eq, Show)
+pub enum Visit { Shell, Attach, Edit }
+
+/// bash where there is one, else sh.
+priv const SHELL: str = "command -v bash >/dev/null && exec bash || exec sh"
+
+/// A kubectl that gets the whole terminal until it ends.
+pub struct Session {
+    pub visit: Visit
+    pub args: Vec<str>
+    /// What the user reads above it.
+    pub banner: str
+    /// The object it is about, for the message afterwards.
+    pub about: str
+}
+
+/// How a session ended.
+pub struct Ending {
+    pub visit: Visit
+    pub about: str
+    /// -1 when kubectl never ran.
+    pub code: i32
+    pub seconds: u64
+    /// Everything kubectl wrote to stderr.
+    pub said: str
+}
+
+pub struct Tunnel {
+    pub namespace_name: str
+    /// `pods/api-0`
+    pub object: str
+    /// `8080:80`, one for each port; an empty local side takes any free port.
+    pub pairs: Vec<str>
+    pub address: str
+}
+
+pub enum Errand {
+    Nothing
+    Hand { session: Session }
+    Open { tunnel: Tunnel }
+    /// Ends tunnels, by the `uid` of their rows.
+    Close { ids: Vec<str> }
+}
+
+pub fn shell_session(pod: ekg.kube.Target, container: str) -> Session {
+    Session {
+        visit: .Shell, about: "${pod.label()} $container", banner: "Shell in ${pod.label()}, container $container. Leave it to come back."
+        args: ["exec", "-it", "-n", pod.namespace_name.clone(), pod.name.clone(), "-c", container.clone(), "--", "sh", "-c", SHELL]
+    }
+}
+
+pub fn attach_session(pod: ekg.kube.Target, container: str) -> Session {
+    Session {
+        visit: .Attach, about: "${pod.label()} $container", banner: "Attached to ${pod.label()}, container $container. Ctrl-P Ctrl-Q leaves it running; without a terminal of its own, Ctrl-C does."
+        args: ["attach", "-it", "-n", pod.namespace_name.clone(), pod.name.clone(), "-c", container.clone()]
+    }
+}
+
+pub fn edit_session(t: ekg.kube.Target) -> Session {
+    let args: Vec<str> = ["edit", t.for_kubectl()]
+    if !t.namespace_name.is_empty() { args.push("-n"); args.push(t.namespace_name.clone()) }
+    Session { visit: .Edit, about: "${t.kind.word()} ${t.label()}", banner: "", args: move args }
+}
+
+/// The editor to use, as `$KUBE_EDITOR`. kubectl runs it, and we listen to kubectl's stderr, so
+/// the editor's own goes straight to the terminal. The quotes make kubectl use a shell for that.
+pub fn editor_of(env: Vec<str>) -> str {
+    for name in ["K9S_EDITOR=", "KUBE_EDITOR=", "EDITOR="] {
+        for e in env { if e.starts_with(name) && e.len() > name.len() { return "${e[name.len()..e.len()]} 2>\"/dev/tty\"" } }
+    }
+    "vi 2>\"/dev/tty\""
+}
+
+/// Lines of kubectl's that say nothing about what went wrong.
+priv fn is_noise(line: str) -> bool {
+    line.is_empty() || line.starts_with("command terminated with exit code") || line.starts_with("Defaulted container")
+        || line.starts_with("If you don't see a command prompt") || line.starts_with("All commands and output from this session")
+}
+
+pub fn useful_lines(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in said.split("\n") { let l = line.trim(); if !is_noise(l) { out.push(l) } }
+    out
+}
+
+/// What the user has to be told: a title and lines for bad news, or an empty title and one line,
+/// or nothing.
+pub fn Ending.verdict(e: Ending) -> (str, Vec<str>) {
+    let lines = useful_lines(e.said)
+    if e.code < 0 { return ("kubectl did not run", lines) }
+    match e.visit {
+        .Edit => {
+            if e.said.contains("stored to") { return ("Not applied: ${e.about}", lines) }
+            if e.said.contains("cancelled") || e.said.contains("no changes") { return ("", ["nothing changed in ${e.about}"]) }
+            if e.code != 0 { ("Could not edit ${e.about}", lines) } else { ("", ["edited ${e.about}"]) }
+        }
+        .Shell | .Attach => {
+            // A shell ends with its last command's code, which is nobody's failure.
+            if e.code == 0 { return ("", []) }
+            if !lines.is_empty() { return ("${e.about}", lines) }
+            if e.visit is .Shell && (e.code == 126 || e.code == 127) && e.seconds < 3 { return ("${e.about}", ["This container has no shell to run."]) }
+            ("", [])
+        }
+    }
+}
+
+test "only real failures are reported after a session" {
+    let e = Ending { visit: .Shell, about: "a", code: 1, seconds: 60, said: "command terminated with exit code 1\n" }
+    assert e.verdict() == ("", [])
+    e.code = 127
+    assert e.verdict().1.is_empty()
+    e.seconds = 0
+    assert e.verdict().1.len() == 1
+    e.said = "error: unable to upgrade connection: container not found\n"
+    assert e.verdict().1 == ["error: unable to upgrade connection: container not found"]
+    let edit = Ending { visit: .Edit, about: "pod a", code: 1, seconds: 9, said: "error: pods \"a\" is invalid\nA copy of your changes has been stored to \"/tmp/x.yaml\"\n" }
+    assert edit.verdict().0 == "Not applied: pod a" && edit.verdict().1.len() == 2
+    edit.said = "Edit cancelled, no changes made.\n"
+    assert edit.verdict().0.is_empty()
+}
+
+test "the editor is found in K9s's order" {
+    assert editor_of(["EDITOR=nano", "KUBE_EDITOR=code --wait"]) == "code --wait 2>\"/dev/tty\""
+    assert editor_of(["EDITOR="]).starts_with("vi ")
+}

@@ -1,0 +1,617 @@
+/// Everything that changes the cluster or runs against it: which key does what to which kind,
+/// what is asked first, and what came of it. `App` hands over keys, events and rows; nothing here
+/// waits, and nothing happens without a question unless it can do no harm.
+namespace ekg.view
+
+@derive(Copy, Eq, Show)
+priv enum Plan { Delete, Kill, Scale, Restart, Image, Rollback, Cordon, Uncordon, Drain, Trigger, Suspend, Resume, Shell, Attach, NodeShell, Forward, CloseForward, Edit }
+
+/// A container of the chosen objects whose image can be set. The same name in several objects is
+/// one field.
+priv struct Slot { container: str, init: bool, image: str, mixed: bool = false }
+
+/// Changes on their way to the server.
+priv struct Work { plan: Plan, past: str, targets: Vec<ekg.kube.Target>, batch: ekg.kube.Batch }
+
+/// A pod made for a shell on a node, from asking for it until it is deleted again.
+priv struct Visit {
+    node: str
+    make: ekg.kube.Batch
+    pod: Option<ekg.kube.Target> = .None
+    live: Vec<ekg.kube.Feed> = []
+    entered: bool = false
+    /// The user gave up before the server had even told us its name.
+    dropped: bool = false
+    give_up_at: u64 = 0
+}
+
+pub struct Actions {
+    /// Turns every change down, and entering containers with it.
+    pub read_only: bool = false
+    /// The time of the last frame, in Unix seconds.
+    pub now: i64 = 0
+    priv plan: Plan = .Delete
+    priv targets: Vec<ekg.kube.Target> = []
+    /// How many of them the filter hides.
+    priv hidden: u64 = 0
+    /// What has to be known before the question can be asked. None or one, like the rest: a
+    /// list's element can be changed in place.
+    priv reading: Vec<ekg.kube.Batch> = []
+    priv dialog: Vec<Dialog> = []
+    priv details: Vec<ekg.kube.Details> = []
+    priv bodies: Vec<Vec<u8>> = []
+    priv slots: Vec<Slot> = []
+    priv revisions: Vec<ekg.kube.Revision> = []
+    priv works: Vec<Work> = []
+    priv drains: Vec<ekg.kube.Drain> = []
+    /// The node whose drain is on screen, and whether to stop it.
+    priv panel: str = ""
+    priv halt: bool = false
+    priv visits: Vec<Visit> = []
+    priv errands: Vec<ekg.kubectl.Errand> = []
+    priv said: str = ""
+    priv good: bool = true
+}
+
+priv const START_LIMIT: u64 = 60_000_000_000
+
+priv fn is_apps(k: ekg.kube.Kind) -> bool { k.group == "apps" }
+priv fn rolls(k: ekg.kube.Kind) -> bool { is_apps(k) && (k.plural == "deployments" || k.plural == "statefulsets" || k.plural == "daemonsets") }
+priv fn has_ports(k: ekg.kube.Kind) -> bool {
+    k.group.is_empty() && (k.plural == "pods" || k.plural == "services") || rolls(k) || is_apps(k) && k.plural == "replicasets" || k.group == "batch" && k.plural == "jobs"
+}
+
+/// What a key means on a kind. The same key does different things to different kinds, as in K9s.
+priv fn plan_for(k: ekg.kube.Kind, code: u32, ctrl: bool) -> Option<Plan> {
+    if k.plural == "portforwards" && k.verbs.is_empty() { return if ctrl && code == 'd' { .Some(.CloseForward) } else { .None } }
+    if k.verbs.is_empty() { return .None }
+    let pods = k.plural == "pods" && k.group.is_empty()
+    let nodes = k.plural == "nodes" && k.group.is_empty()
+    let crons = k.plural == "cronjobs" && k.group == "batch"
+    if ctrl {
+        if code == 'd' && k.can("delete") { return .Some(.Delete) }
+        if code == 'k' && pods { return .Some(.Kill) }
+        if code == 'l' && is_apps(k) && (k.plural == "replicasets" || k.plural == "deployments") { return .Some(.Rollback) }
+        return .None
+    }
+    match code {
+        'e' => if k.can("patch") { .Some(.Edit) } else { .None }
+        's' => if pods { .Some(.Shell) } else if nodes { .Some(.NodeShell) } else if crons { .Some(.Suspend) } else if k.scales { .Some(.Scale) } else { .None }
+        'a' => if pods { .Some(.Attach) } else { .None }
+        'r' => if nodes { .Some(.Drain) } else if rolls(k) { .Some(.Restart) } else { .None }
+        'i' => if pods || rolls(k) { .Some(.Image) } else { .None }
+        't' => if crons { .Some(.Trigger) } else { .None }
+        'c' => if nodes { .Some(.Cordon) } else { .None }
+        'u' => if nodes { .Some(.Uncordon) } else { .None }
+        'F' => if has_ports(k) { .Some(.Forward) } else { .None }
+        _ => .None
+    }
+}
+
+/// Plans that make sense for one object at a time, so they go by the cursor and not the marks.
+priv fn is_single(p: Plan) -> bool { p is .Rollback | .Shell | .Attach | .NodeShell | .Forward | .Edit }
+
+/// `pod web/api-0`, or `3 pods`.
+priv fn subject(targets: Vec<ekg.kube.Target>) -> str {
+    if targets.len() == 1 { "${targets[0].kind.word()} ${targets[0].label()}" } else if targets.is_empty() { "nothing" } else { "${targets.len()} ${targets[0].kind.plural}" }
+}
+
+/// Names what a question is about; a long list is cut to fit by the dialog.
+priv fn Actions.names(s: Actions) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.hidden > 0 { out.push("${s.hidden} of these are marked but hidden by the filter.") }
+    if s.targets.len() > 1 { for t in s.targets { out.push(t.label()) } }
+    out
+}
+
+priv fn capital(word: str) -> str {
+    if word.is_empty() { return "" }
+    let first = word[0..1].clone()
+    let out = std.text.ascii_upper_str(first)
+    out.push(word[1..word.len()])
+    out
+}
+
+/// Whether this key starts something on this kind.
+pub fn Actions.wants(s: Actions, k: ekg.kube.Kind, code: u32, ctrl: bool) -> bool { plan_for(k, code, ctrl) is .Some(_) }
+
+/// Whether keys belong to a question on screen.
+pub fn Actions.is_open(s: Actions) -> bool { !s.dialog.is_empty() || !s.reading.is_empty() || !s.panel.is_empty() }
+
+/// Whether typed text is wanted.
+pub fn Actions.is_typing(s: Actions) -> bool { !s.dialog.is_empty() && s.dialog[0].is_typing() }
+
+priv fn Actions.say(mut s: Actions, line: str, good: bool) { s.said = line.clone(); s.good = good }
+
+priv fn Actions.tell(mut s: Actions, title: str, move lines: Vec<str>) {
+    // A question being answered is not taken away; the news then goes to the last line.
+    if s.is_open() { s.say(if lines.is_empty() { title.clone() } else { "$title: ${lines[0]}" }, false); return }
+    s.dialog = [Dialog.tell(title, move lines)]
+}
+
+pub fn Actions.forget_news(mut s: Actions) { s.said = "" }
+
+/// Starts what a key means. `marked` is every object it may apply to and `at` the one under the
+/// cursor.
+pub fn Actions.begin(mut s: Actions, k: ekg.kube.Kind, marked: Vec<ekg.kube.Row>, hidden: u64, at: ekg.kube.Row, code: u32, ctrl: bool) {
+    let .Some(plan) = plan_for(k, code, ctrl) else { return }
+    if s.read_only && !(plan is .Forward | .CloseForward) { s.say("read-only: nothing here can be changed", false); return }
+    s.plan = plan
+    s.targets = []
+    s.hidden = if is_single(plan) { 0 } else { hidden }
+    if is_single(plan) { s.targets.push(target_of(k, at)) } else { for r in marked { s.targets.push(target_of(k, r)) } }
+    s.details = []
+    s.bodies = []
+    match plan {
+        .Edit => s.errands.push(.Hand(ekg.kubectl.edit_session(s.targets[0])))
+        .Scale => s.read { t => ekg.kube.read_scale(t) }
+        .Image | .Trigger | .Suspend | .Shell | .Attach | .Forward => s.read { t => ekg.kube.read_object_of(t) }
+        .Rollback => s.read { t => ekg.net.Request { path: ekg.kube.Kind { group: "apps", plural: "replicasets" }.path(t.namespace_name), gzip: true } }
+        .Drain => { if s.drain_of(s.targets[0].name) is .Some(_) { s.panel = s.targets[0].name.clone() } else { s.ask() } }
+        _ => s.ask()
+    }
+}
+
+priv fn target_of(k: ekg.kube.Kind, r: ekg.kube.Row) -> ekg.kube.Target {
+    ekg.kube.Target { kind: k.clone(), namespace_name: r.namespace_name.clone(), name: r.name.clone(), uid: r.uid.clone() }
+}
+
+priv fn Actions.read(mut s: Actions, one: ekg.kube.Target -> ekg.net.Request) {
+    let asks: Vec<ekg.net.Request> = []
+    for t in s.targets { asks.push(one(t)) }
+    s.reading = [ekg.kube.Batch.new(move asks)]
+}
+
+priv fn Actions.drain_of(s: Actions, node: str) -> Option<u64> {
+    for i in 0..s.drains.len() { if s.drains[i].node.name == node { return .Some(i) } }
+    .None
+}
+
+/// Puts the question on screen, now that everything it needs is known.
+priv fn Actions.ask(mut s: Actions) {
+    let what = subject(s.targets)
+    let names = s.names()
+    let many = s.targets.len() > 1
+    let d: Dialog = match s.plan {
+        .Delete => {
+            let d = Dialog.warn("Delete $what?", move names, "Delete")
+            d.add_choice("What it owns", ["Delete in the background", "Delete first", "Leave behind", "Up to the server"], 0)
+            d.add_check("Force: skip the grace period", false)
+            d
+        }
+        .Kill => {
+            names.push(if many { "They get no time to shut down." } else { "It gets no time to shut down." })
+            Dialog.warn("Kill $what?", move names, "Kill")
+        }
+        .Restart => { names.push("Every pod is replaced, a few at a time."); Dialog.warn("Restart $what?", move names, "Restart") }
+        .Cordon => { names.push("No new pods will be placed there."); Dialog.warn("Cordon $what?", move names, "Cordon") }
+        .Uncordon => { names.push("New pods may be placed there again."); Dialog.ask("Uncordon $what?", move names, "Uncordon") }
+        .Trigger => { names.push("A job starts now from its template."); Dialog.ask("Trigger $what?", move names, "Trigger") }
+        .Suspend => { names.push("No more jobs start until it is resumed."); Dialog.warn("Suspend $what?", move names, "Suspend") }
+        .Resume => { names.push("Jobs start on schedule again."); Dialog.ask("Resume $what?", move names, "Resume") }
+        .Scale => {
+            let same = true
+            for x in s.details { if x.replicas != s.details[0].replicas { same = false } }
+            if !same { names = []; for i in 0..s.targets.len() { names.push("${s.targets[i].label()} has ${s.details[i].replicas}") } }
+            let d = Dialog.ask("Scale $what", move names, "Scale")
+            d.add_number("Replicas", if same { "${s.details[0].replicas}" } else { "" })
+            d
+        }
+        .Image => {
+            let d = Dialog.ask("Set image of $what", move names, "Set")
+            for x in s.slots {
+                let label = if x.init { "${x.container} (init)" } else { x.container.clone() }
+                d.add_text(if x.mixed { "$label (differs)" } else { label }, x.image)
+            }
+            d
+        }
+        .Rollback => {
+            let d = Dialog.warn("Roll back deployment ${s.revisions[0].namespace_name}/${s.revisions[0].owner}?", ["Its pods are replaced with those of the revision."], "Roll back")
+            let options: Vec<str> = []
+            for r in s.revisions { options.push("revision ${r.number}: ${std.text.join(r.images, ", ")}") }
+            d.add_choice("Back to", move options, 0)
+            d
+        }
+        .Drain => {
+            names.push("Cordons it and moves its pods away. Pods of DaemonSets stay unless you say otherwise, and then the drain stops.")
+            let d = Dialog.warn("Drain $what?", move names, "Drain")
+            d.add_number("Grace seconds, empty for each pod's own", "")
+            d.add_number("Give up after seconds, 0 for never", "0")
+            d.add_check("Leave DaemonSet pods where they are", true)
+            d.add_check("Lose the data in emptyDir volumes", false)
+            d.add_check("Also remove pods that nothing recreates", false)
+            d.add_check("Delete instead of evicting, past disruption budgets", false)
+            d
+        }
+        .Shell | .Attach => {
+            let d = Dialog.ask(if s.plan is .Shell { "Shell in $what" } else { "Attach to $what" }, [], if s.plan is .Shell { "Open" } else { "Attach" })
+            let pick: u64 = 0
+            for i in 0..s.details[0].running.len() { if s.details[0].running[i] == s.details[0].favourite { pick = i } }
+            d.add_choice("Container", s.details[0].running.clone(), pick)
+            d
+        }
+        .NodeShell => {
+            let d = Dialog.ask("Shell on $what", ["Runs a privileged pod there, with the machine's disk under /host, and deletes it when you leave."], "Open")
+            d.add_text("Image", "busybox:1.36")
+            d.add_text("Namespace", "default")
+            d
+        }
+        .Forward => {
+            let ports: Vec<str> = []
+            for x in s.details[0].ports { ports.push(std.text.join([x.container.clone(), x.name.clone(), "${x.number}"], " ").trim()) }
+            let line = if ports.is_empty() { "It declares no ports; any may be tried." } else { "Declared: ${std.text.join(ports, ", ")}." }
+            let (remote, local) = s.details[0].offer()
+            let d = Dialog.ask("Port-forward to $what", [line, "Several ports go with commas. An empty local port takes any free one."], "Forward")
+            d.add_text("Port", remote)
+            d.add_text("Local port", local)
+            d.add_text("Address", "localhost")
+            d
+        }
+        .CloseForward => Dialog.warn("Stop ${if many { what } else { "forwarding to ${s.targets[0].name}" }}?", move names, "Stop")
+        .Edit => return
+    }
+    s.dialog = [move d]
+}
+
+/// The answers to `reading` are all in: works out what to ask, or says why there is no point.
+priv fn Actions.learned(mut s: Actions) {
+    if s.reading.is_empty() { return }
+    let got = std.mem.replace(mut s.reading[0], ekg.kube.Batch.new([]))
+    s.reading = []
+    for i in 0..got.replies.len() {
+        if got.replies[i].ok { continue }
+        s.tell("Cannot read ${s.targets[i].label()}", [got.replies[i].problem.clone()])
+        return
+    }
+    if s.plan is .Rollback {
+        s.revisions = ekg.kube.read_revisions(got.replies[0].body) catch { _ => [] }
+        s.narrow_revisions()
+        return
+    }
+    for r in got.replies { s.details.push(ekg.kube.read_details(r.body) catch { _ => ekg.kube.Details {} }) }
+    match s.plan {
+        .Trigger => for r in got.replies { s.bodies.push(r.body.clone()) }
+        .Suspend => {
+            // Several at once go the way that changes most: if any still runs, suspend them all.
+            let awake = for d in s.details { if !d.suspended { break true } } else { false }
+            if !awake { s.plan = .Resume }
+        }
+        .Image => s.slots = slots_of(s.details)
+        .Shell | .Attach => {
+            if s.details[0].running.is_empty() { s.tell("Cannot enter ${s.targets[0].label()}", ["None of its containers is running."]); return }
+            if s.details[0].running.len() == 1 { let only = s.details[0].running[0].clone(); s.enter(s.targets[0].clone(), only, s.plan is .Attach); return }
+        }
+        _ => {}
+    }
+    s.ask()
+}
+
+/// Leaves only what the deployment in question can go back to.
+priv fn Actions.narrow_revisions(mut s: Actions) {
+    let t = s.targets[0].clone()
+    let owner = if t.kind.plural == "deployments" { t.uid.clone() } else { for r in s.revisions { if r.uid == t.uid { break r.owner_uid.clone() } } else { "" } }
+    if owner.is_empty() { s.tell("Cannot roll back to ${t.label()}", ["It is not a revision of a deployment."]); return }
+    s.revisions.retain { r => r.owner_uid == owner }
+    let newest: u64 = if s.revisions.is_empty() { 0 } else { s.revisions[0].number }
+    let whole = t.kind.plural == "deployments"
+    s.revisions.retain { r => r.number != newest && (whole || r.uid == t.uid) }
+    if s.revisions.is_empty() { s.tell("Cannot roll back", [if whole { "${t.label()} has no earlier revision." } else { "${t.label()} is the current revision." }]); return }
+    s.ask()
+}
+
+priv fn slots_of(all: Vec<ekg.kube.Details>) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for d in all {
+        for c in d.containers {
+            let seen = false
+            for i in 0..out.len() {
+                if out[i].container != c.name || out[i].init != c.init { continue }
+                seen = true
+                if out[i].image != c.image { out[i].mixed = true; out[i].image = "" }
+            }
+            if !seen { out.push(Slot { container: c.name.clone(), init: c.init, image: c.image.clone() }) }
+        }
+    }
+    out
+}
+
+/// Opens a shell in a container, or attaches to it.
+pub fn Actions.enter(mut s: Actions, pod: ekg.kube.Target, container: str, attach: bool) {
+    s.errands.push(.Hand(if attach { ekg.kubectl.attach_session(pod, container) } else { ekg.kubectl.shell_session(pod, container) }))
+}
+
+/// A key while a question, or the reading before it, is open.
+pub fn Actions.on_event(mut s: Actions, e: terminal.Event) -> Act {
+    let .Key { code, mods, kind, .. } = e else { return .Nothing }
+    if kind == terminal.KEY_RELEASE { return .Nothing }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return .Quit }
+    if !s.reading.is_empty() {
+        // Whatever is typed before the question is there must not go to the page.
+        if code == terminal.KEY_ESCAPE { s.reading = [] }
+        return .Repaint
+    }
+    if !s.panel.is_empty() {
+        if code == 'x' { s.halt = true } else if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 'q' { s.panel = "" } else { return .Nothing }
+        return .Repaint
+    }
+    match s.dialog[0].on_event(e) {
+        .Nothing => return .Nothing
+        .Repaint => {}
+        .Cancel => { s.dialog = []; s.leave_visit() }
+        .Accept => s.accept()
+    }
+    .Repaint
+}
+
+/// Does what was agreed to, or keeps the question open when an answer makes no sense.
+priv fn Actions.accept(mut s: Actions) {
+    if s.dialog.is_empty() { return }
+    let d = std.mem.replace(mut s.dialog[0], Dialog.tell("", []))
+    s.dialog = []
+    let asks: Vec<ekg.net.Request> = []
+    let past = ""
+    match s.plan {
+        .Delete => {
+            let how: str = match d.picked(0) { 0 => "Background", 1 => "Foreground", 2 => "Orphan", _ => "" }
+            for t in s.targets { asks.push(ekg.kube.delete_request(t, how, if d.is_checked(1) { .Some(0) } else { .None })) }
+            past = "deleted"
+        }
+        .Kill => { for t in s.targets { asks.push(ekg.kube.delete_request(t, "", .Some(0))) }; past = "killed" }
+        .Scale => {
+            let .Some(n) = d.number(0) else { d.reject(0, "How many?"); s.dialog = [move d]; return }
+            for t in s.targets { asks.push(ekg.kube.scale_request(t, n)) }
+            past = "scaled to $n:"
+        }
+        .Restart => { for t in s.targets { asks.push(ekg.kube.restart_request(t, std.time.format_rfc3339(std.time.Timestamp { ns: s.now * 1_000_000_000 }))) }; past = "restarted" }
+        .Cordon | .Uncordon => { let on = s.plan is .Cordon; for t in s.targets { asks.push(ekg.kube.cordon_request(t, on)) }; past = if on { "cordoned" } else { "uncordoned" } }
+        .Suspend | .Resume => { let on = s.plan is .Suspend; for t in s.targets { asks.push(ekg.kube.suspend_request(t, on)) }; past = if on { "suspended" } else { "resumed" } }
+        .Image => {
+            let changed: Vec<ekg.kube.Target> = []
+            for i in 0..s.targets.len() {
+                let images: Vec<ekg.kube.NewImage> = []
+                for c in s.details[i].containers {
+                    for k in 0..s.slots.len() {
+                        let want = d.text(k)
+                        if s.slots[k].container == c.name && s.slots[k].init == c.init && !want.is_empty() && want != c.image { images.push(ekg.kube.NewImage { container: c.name.clone(), init: c.init, image: want }) }
+                    }
+                }
+                if images.is_empty() { continue }
+                changed.push(s.targets[i].clone())
+                asks.push(ekg.kube.image_request(s.targets[i], images))
+            }
+            if asks.is_empty() { d.reject(0, "Nothing would change."); s.dialog = [move d]; return }
+            s.targets = move changed
+            past = "set the image of"
+        }
+        .Rollback => { let r: view ekg.kube.Revision = s.revisions[d.picked(0)]; asks.push(ekg.kube.rollback_request(r)); past = "went back to revision ${r.number} with" }
+        .Trigger => {
+            for i in 0..s.targets.len() {
+                let made: Result<ekg.net.Request, std.json.Bad> = try ekg.kube.trigger_request(s.targets[i], s.bodies[i])
+                if made is .Ok(r) { asks.push(r.clone()) }
+            }
+            if asks.len() != s.targets.len() { s.tell("Cannot trigger ${subject(s.targets)}", ["It has no job template to read."]); return }
+            past = "triggered"
+        }
+        .Drain => {
+            for t in s.targets {
+                let o = ekg.kube.DrainOptions { grace: d.number(0), timeout: d.number(1) ?? 0, skip_daemonsets: d.is_checked(2), delete_empty_dirs: d.is_checked(3), force: d.is_checked(4), no_eviction: d.is_checked(5) }
+                if s.drain_of(t.name) is .None { s.drains.push(ekg.kube.Drain.start(t, move o)) }
+            }
+            if s.targets.len() == 1 { s.panel = s.targets[0].name.clone() }
+            return
+        }
+        .Shell | .Attach => { let name = s.details[0].running[d.picked(0)].clone(); s.enter(s.targets[0].clone(), name, s.plan is .Attach); return }
+        .NodeShell => { s.start_visit(d.text(0), d.text(1)); return }
+        .Forward => {
+            match try ekg.kube.pair_ports(d.text(0), d.text(1)) {
+                .Ok(pairs) => {
+                    let t: view ekg.kube.Target = s.targets[0]
+                    let address = if d.text(2).is_empty() { "localhost" } else { d.text(2) }
+                    s.errands.push(.Open(ekg.kubectl.Tunnel { namespace_name: t.namespace_name.clone(), object: t.for_kubectl(), pairs: pairs.clone(), address }))
+                    s.say("forwarding to ${t.name}; f lists every port-forward", true)
+                }
+                .Err(e) => { d.reject(0, e.detail); s.dialog = [move d] }
+            }
+            return
+        }
+        .CloseForward => {
+            let ids: Vec<str> = []
+            for t in s.targets { ids.push(t.uid.clone()) }
+            s.errands.push(.Close(move ids))
+            return
+        }
+        .Edit => return
+    }
+    s.works.push(Work { plan: s.plan, past, targets: s.targets.clone(), batch: ekg.kube.Batch.new(move asks) })
+}
+
+priv fn Actions.start_visit(mut s: Actions, image: str, namespace_name: str) {
+    let node = s.targets[0].name.clone()
+    s.visits.push(Visit { node: node.clone(), make: ekg.kube.Batch.new([ekg.kube.node_shell_request(node, namespace_name, image)]) })
+    s.dialog = [Dialog.tell("Starting a shell on $node", ["Waiting for its pod to run. Closing this gives up."])]
+}
+
+/// Deletes the pod behind a node shell that is over or no longer wanted.
+priv fn Actions.leave_visit(mut s: Actions) {
+    if s.visits.is_empty() { return }
+    if s.visits[0].pod is .Some(pod) {
+        s.works.push(Work { plan: .NodeShell, past: "", targets: [pod.clone()], batch: ekg.kube.Batch.new([ekg.kube.delete_request(pod, "", .Some(0))]) })
+        s.visits = []
+    } else { s.visits[0].dropped = true }
+}
+
+priv fn Actions.fail_visit(mut s: Actions, why: str) {
+    let node = s.visits[0].node.clone()
+    s.leave_visit()
+    s.visits = []
+    s.dialog = [Dialog.tell("No shell on $node", [why.clone()])]
+}
+
+priv fn Actions.keep_visit(mut s: Actions, mut l: ekg.kube.Link, now: u64) {
+    if s.visits.is_empty() { return }
+    s.visits[0].make.keep_up(mut l)
+    if s.visits[0].give_up_at == 0 { s.visits[0].give_up_at = now + START_LIMIT }
+    if s.visits[0].pod is .None && s.visits[0].make.is_done() {
+        if s.visits[0].make.failures() > 0 {
+            let why = s.visits[0].make.replies[0].problem.clone()
+            if s.visits[0].dropped { s.visits = [] } else { s.fail_visit(why) }
+            return
+        }
+        let made = made_name(s.visits[0].make.replies[0].body)
+        let kind = ekg.kube.Kind { plural: "pods", verbs: ["list", "watch", "delete"] }
+        s.visits[0].live = [ekg.kube.Feed.new(kind, made.0, "fieldSelector=metadata.name%3D${made.1}")]
+        s.visits[0].pod = .Some(ekg.kube.Target { kind, namespace_name: made.0, name: made.1, uid: made.2 })
+        if s.visits[0].dropped { s.leave_visit(); return }
+    }
+    if s.visits[0].entered { return }
+    if s.visits[0].live.len() > 0 { s.visits[0].live[0].keep_up(mut l) }
+    if now > s.visits[0].give_up_at { s.fail_visit("Its pod did not start within a minute.") }
+}
+
+/// Namespace, name and uid of what a request created.
+priv fn made_name(body: [u8]) -> (str, str, str) {
+    try {
+        let meta = std.json.Cursor.new(body).field("metadata")?
+        (meta.str_or("namespace", "")?, meta.str_or("name", "")?, meta.str_or("uid", "")?)
+    } catch { _ => ("", "", "") }
+}
+
+/// Lets the user in once the pod runs.
+priv fn Actions.check_visit(mut s: Actions) {
+    if s.visits[0].entered || s.visits[0].live[0].rows.is_empty() { return }
+    let row = s.visits[0].live[0].rows[0].clone()
+    if row.cells[1] == "Running" {
+        let .Some(pod) = s.visits[0].pod else { return }
+        s.visits[0].entered = true
+        s.dialog = []
+        let session = ekg.kubectl.shell_session(pod, "shell")
+        session.banner = "Shell on node ${s.visits[0].node}, whose disk is under /host. Leave it to come back."
+        s.errands.push(.Hand(move session))
+    } else if row.health is .Bad { s.fail_visit("Its pod did not start: ${row.cells[1]}.") }
+}
+
+/// Sends whatever is due. Runs before every wait.
+pub fn Actions.keep_up(mut s: Actions, mut l: ekg.kube.Link) {
+    let now = std.perf.now_ns()
+    if !s.reading.is_empty() {
+        s.reading[0].keep_up(mut l)
+        if s.reading[0].is_done() { s.learned() }
+    }
+    for i in 0..s.works.len() { s.works[i].batch.keep_up(mut l) }
+    s.finish_works()
+    if s.halt {
+        if s.drain_of(s.panel) is .Some(i) { s.drains[i].stop(mut l) }
+        s.halt = false
+    }
+    for i in 0..s.drains.len() { s.drains[i].keep_up(mut l, now) }
+    s.finish_drains()
+    s.keep_visit(mut l, now)
+}
+
+/// Takes what belongs to something of ours.
+pub fn Actions.on_network(mut s: Actions, mut l: ekg.kube.Link, e: ekg.net.Event) -> bool {
+    if !s.reading.is_empty() && s.reading[0].on_event(e) {
+        if s.reading[0].is_done() { s.learned() }
+        return true
+    }
+    for i in 0..s.works.len() { if s.works[i].batch.on_event(e) { s.finish_works(); return true } }
+    for i in 0..s.drains.len() { if s.drains[i].on_event(mut l, e, std.perf.now_ns()) { s.finish_drains(); return true } }
+    if s.visits.is_empty() { return false }
+    if s.visits[0].make.on_event(e) { return true }
+    if s.visits[0].live.len() > 0 && s.visits[0].live[0].on_event(mut l, e) { s.check_visit(); return true }
+    false
+}
+
+priv fn Actions.finish_works(mut s: Actions) {
+    let i: u64 = 0
+    while i < s.works.len() {
+        if !s.works[i].batch.is_done() { i += 1; continue }
+        let left: Result<Work, std.NotFound> = try s.works.remove(i)
+        if left is .Ok(w) { s.report(w) }
+    }
+}
+
+/// Whether the server's answer to a change says that its rollout is on hold.
+priv fn is_paused(body: [u8]) -> bool { (ekg.kube.read_details(body) catch { _ => ekg.kube.Details {} }).paused }
+
+priv fn Actions.report(mut s: Actions, w: Work) {
+    let bad = w.batch.failures()
+    if w.plan is .NodeShell {
+        if bad > 0 { s.tell("The shell's pod ${w.targets[0].label()} is still there", [w.batch.replies[0].problem.clone()]) }
+        return
+    }
+    if bad > 0 {
+        let lines: Vec<str> = []
+        for i in 0..w.targets.len() { if !w.batch.replies[i].ok { lines.push(if w.targets.len() == 1 { w.batch.replies[i].problem.clone() } else { "${w.targets[i].label()}: ${w.batch.replies[i].problem}" }) } }
+        s.tell(if w.targets.len() == 1 { "Refused: ${subject(w.targets)}" } else { "$bad of ${w.targets.len()} refused" }, move lines)
+        return
+    }
+    let line = "${w.past} ${subject(w.targets)}"
+    if w.plan is .Trigger && w.targets.len() == 1 { line = "started job ${made_name(w.batch.replies[0].body).1}" }
+    if w.plan is .Restart | .Image | .Rollback {
+        for r in w.batch.replies { if is_paused(r.body) { line.push("; its rollouts are paused, so no pod changes until they resume"); break } }
+    }
+    s.say(line, true)
+}
+
+priv fn Actions.finish_drains(mut s: Actions) {
+    let i: u64 = 0
+    while i < s.drains.len() {
+        if !s.drains[i].is_over() { i += 1; continue }
+        let left: Result<ekg.kube.Drain, std.NotFound> = try s.drains.remove(i)
+        let .Ok(d) = left else { return }
+        if s.panel == d.node.name { s.panel = "" }
+        if d.problem.is_empty() { s.say(d.progress(), true) } else {
+            let lines: Vec<str> = [d.problem.clone()]
+            for line in d.report() { lines.push(line.clone()) }
+            s.tell("Drain of ${d.node.name} ended early", move lines)
+        }
+    }
+}
+
+/// The next thing kubectl has to do for us.
+pub fn Actions.errand(mut s: Actions) -> ekg.kubectl.Errand { s.errands.remove(0) catch { _ => .Nothing } }
+
+/// A session that had the terminal is over.
+pub fn Actions.returned(mut s: Actions, e: ekg.kubectl.Ending) {
+    if !s.visits.is_empty() && s.visits[0].entered { s.leave_visit() }
+    let (title, lines) = e.verdict()
+    if !title.is_empty() { s.tell(title, lines.clone()) } else if !lines.is_empty() { s.say(lines[0], true) }
+}
+
+/// A port-forward died by itself.
+pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
+
+/// Forgets questions and answers about a cluster we have left.
+pub fn Actions.entered_context(mut s: Actions) { s = Actions { read_only: s.read_only, now: s.now } }
+
+/// Paints the question, or on the last line how things are going.
+pub fn Actions.paint(s: Actions, mut g: terminal.Grid) {
+    if g.rows < 5 || g.cols < 30 { return }
+    if !s.panel.is_empty() && s.drain_of(s.panel) is .Some(i) {
+        let lines = s.drains[i].report()
+        lines.push("")
+        lines.push("x stops it. Esc hides this while it carries on; r on the node brings it back.")
+        Dialog.tell(capital(s.drains[i].progress()), move lines).paint(mut g)
+        return
+    }
+    if !s.dialog.is_empty() { s.dialog[0].paint(mut g); return }
+    let p = palette()
+    let (line, tone) = s.news(p)
+    if line.is_empty() { return }
+    let foot = g.rows - 1
+    let w = line.str_width()
+    if w > g.cols - 2 { w = g.cols - 2 }
+    let x = g.cols - 1 - w
+    terminal.clear_rect(mut g, terminal.rect(x - 1, foot, w + 2, 1), terminal.style_fg(p.text))
+    let _ = terminal.put_str_clipped(mut g, x, foot, w, line, terminal.style_fg(tone))
+}
+
+priv fn Actions.news(s: Actions, p: Palette) -> (str, terminal.Color) {
+    if !s.said.is_empty() { return (s.said.clone(), if s.good { p.good } else { p.bad }) }
+    if !s.reading.is_empty() { return ("reading ${subject(s.targets)}", p.busy) }
+    for w in s.works { if !(w.plan is .NodeShell) { return ("${w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural} done", p.busy) } }
+    if !s.drains.is_empty() { return (s.drains[0].progress(), p.busy) }
+    if s.read_only { return ("read-only", p.muted) }
+    ("", p.muted)
+}
