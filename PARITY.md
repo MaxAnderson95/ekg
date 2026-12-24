@@ -28,7 +28,7 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [ ] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds
 - [ ] Sort: shift-n/a/p/s/o and per-kind keys, shift-left/right column select
 - [ ] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
-- [ ] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark
+- [x] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark
 - [ ] Wide (ctrl-w), faults only (ctrl-z), header (ctrl-e), crumbs (ctrl-g), save (ctrl-s), refresh (ctrl-r)
 - [ ] Copy name `c`, copy namespace `n`, owner `shift-j`, used by `u`
 
@@ -43,13 +43,14 @@ vulnerability scans, the charts view, and the browser for saved screens.
       mark `m`, clear, filter, copy, save, workload-wide logs
 
 ## Actions
-- [ ] Delete ctrl-d with propagation and force, kill ctrl-k
-- [ ] Edit `e`, scale `s`, restart `r`, set image `i`, rollback ctrl-l
-- [ ] Shell `s`, attach `a`, node shell, file transfer `t`
-- [ ] Port-forward shift-f with annotations, list `f`, stop
-- [ ] Cordon and uncordon, drain with options
-- [ ] CronJob trigger and suspend
-- [ ] Read-only mode disables every change
+- [x] Delete ctrl-d with propagation and force, kill ctrl-k
+- [x] Edit `e`, scale `s`, restart `r`, set image `i`, rollback ctrl-l
+- [x] Shell `s`, attach `a`, node shell
+- [ ] File transfer `t`
+- [x] Port-forward shift-f with annotations, list `f`, stop
+- [x] Cordon and uncordon, drain with options
+- [x] CronJob trigger and suspend
+- [x] Read-only mode disables every change
 
 ## Views
 - [ ] Workload, RBAC policy (`can u: g: s:`), users, groups, references

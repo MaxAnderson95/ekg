@@ -12,6 +12,8 @@ the guide and its internals are not.
 - `kube/feed.blood`: `Feed`, a list kept live by a watch. Pods come as protobuf (`pods.blood`), everything else as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
 - `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
+- `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice.
+- `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal) and port-forwards.
 - `view/app.blood`: pages, the command line, and who gets which key.
 - `main.blood`: the event loop.
 
