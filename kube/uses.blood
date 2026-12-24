@@ -24,6 +24,8 @@ priv fn mentions(v: std.json.Value, plural: str, name: str) -> bool {
         return false
     }
     if !v.is_object() { return false }
+    // A pod that names no service account runs as `default`.
+    if plural == "serviceaccounts" && name == "default" && v.get_view("containers") is .Some(_) && v.get_view("serviceAccountName") is .None { return true }
     for key in ekg.doc.keys(v) {
         let .Some(item) = v.get_view(key) else { continue }
         let hit = match plural {

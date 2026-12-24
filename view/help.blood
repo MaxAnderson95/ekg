@@ -28,7 +28,7 @@ priv fn Help.keys(mut h: Help, pairs: Vec<(str, str)>, wide: bool) {
         for k in i..std.num.min<u64>(i + step, pairs.len()) {
             let key: view str = pairs[k].0
             let what: view str = pairs[k].1
-            let room: u64 = if wide { 26 } else { 14 }
+            let room: u64 = if wide { 26 } else { 16 }
             s.push_ink("  $key${" ".repeat(if key.str_width() + 2 < room { room - key.str_width() } else { 2 })}", h.p.strong, false)
             s.push_ink("$what${if k + 1 < pairs.len() && !wide { " ".repeat(if what.str_width() < 34 { 34 - what.str_width() } else { 2 }) } else { "" }}", h.p.text, false)
         }

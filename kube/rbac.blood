@@ -43,9 +43,9 @@ priv fn read_rules(role: std.json.Cursor, namespace_name: str, through: str) -> 
                 for name in only { things.push(("$resource/$name", group.clone())) }
             }
         }
-        for url in strings(rule, "nonResourceURLs")? { things.push((url.clone(), "")) }
+        for url in strings(rule, "nonResourceURLs")? { things.push((url.clone(), "URL path")) }
         for t in things {
-            let cells: Vec<str> = [if t.1.is_empty() { if t.0.starts_with("/") { "" } else { "core" } } else { t.1.clone() }]
+            let cells: Vec<str> = [if t.1.is_empty() { "core" } else { t.1.clone() }]
             if !through.is_empty() { cells.push(through.clone()) }
             for m in marks { cells.push(m.clone()) }
             let uid = "$namespace_name $through ${t.1} ${t.0} ${out.len()}"

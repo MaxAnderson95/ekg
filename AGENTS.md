@@ -12,6 +12,8 @@ the guide and its internals are not.
 - `kube/feed.blood`: `Feed`, a list kept live by a watch. Pods come as protobuf (`pods.blood`), everything else as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
 - `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
+- `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
+- `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
 - `view/app.blood`: pages, the command line, and who gets which key.
 - `main.blood`: the event loop.
 

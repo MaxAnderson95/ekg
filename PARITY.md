@@ -37,9 +37,9 @@ vulnerability scans, the charts view, and the browser for saved screens.
       crd to its objects, role to rules, context to pods; replicasets `z`, node `o`
 
 ## Text views
-- [ ] YAML `y` with managed fields `m`, secret decode `x`, search n/N, copy, save, fullscreen, live refresh `r`
-- [ ] Describe `d`
-- [ ] Logs `l`, previous `p`, all containers `a`, since 0-6, autoscroll `s`, wrap `w`, timestamps `t`,
+- [x] YAML `y` with managed fields `m`, secret decode `x`, search n/N, copy, save, fullscreen, live refresh `r`
+- [x] Describe `d`
+- [x] Logs `l`, previous `p`, all containers `a`, since 0-6, autoscroll `s`, wrap `w`, timestamps `t`,
       mark `m`, clear, filter, copy, save, workload-wide logs
 
 ## Actions

@@ -123,8 +123,31 @@ pub fn Styled.push_ink(mut s: Styled, words: str, color: terminal.Color, bold: b
     s.inks.push(Ink { from, to: s.text.len(), color, bold })
 }
 
-/// Replaces everything, keeping the place, so a refresh doesn't lose the reader.
+/// How far a refresh may move a line before we stop looking for it.
+priv const DRIFT: u64 = 200
+
+/// Where the line at the top of the screen, and those after it, are in `lines`: the nearest place
+/// that reads the same, or the old one.
+priv fn Text.find_again(t: Text, lines: Vec<Styled>) -> u64 {
+    if t.top == 0 || t.top >= t.lines.len() { return t.top }
+    for away in 0..DRIFT {
+        for up in [true, false] {
+            if up && away > t.top { continue }
+            let at = if up { t.top - away } else { t.top + away }
+            let same = at < lines.len()
+            for k in 0..3 {
+                if same && t.top + k < t.lines.len() { same = at + k < lines.len() && lines[at + k].text == t.lines[t.top + k].text }
+            }
+            if same { return at }
+        }
+    }
+    t.top
+}
+
+/// Replaces everything, keeping the lines on screen where they are when they are still there, so
+/// a refresh doesn't lose the reader.
 pub fn Text.set_lines(mut t: Text, move lines: Vec<Styled>) {
+    t.top = t.find_again(lines)
     t.lines = move lines
     t.search()
 }
@@ -466,6 +489,18 @@ test "the end of wrapped text is reachable, and following lets go and takes hold
     press(mut t, 'j')
     press(mut t, 'j')
     assert t.follow && t.top == 1 && t.above == 1
+}
+
+test "a refresh follows the lines being read" {
+    let t = Text { page: 2 }
+    t.set("a\nb\nc\nd\ne\nf\n")
+    t.go_to(3)
+    t.set("new\na\nb\nc\nd\ne\nf\n")
+    assert t.top == 4
+    t.set("b\nc\nd\ne\nf\n")
+    assert t.top == 2
+    t.set("nothing\nof\nit\nis\nleft\n")
+    assert t.top == 2
 }
 
 test "lines leaving at the front keep the reader's place" {
