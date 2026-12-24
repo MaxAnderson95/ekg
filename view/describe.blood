@@ -131,6 +131,9 @@ priv fn keys(v: std.json.Value) -> Vec<str> {
 
 priv fn say(v: std.json.Value, path: str) -> str { if look(v, path) is .Some(found) { brief(found) } else { "" } }
 
+/// The member called `key`, which may have dots in it, unlike a path's.
+priv fn member(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { brief(found) } else { "" } }
+
 priv fn count(v: std.json.Value, path: str) -> str { let n = say(v, path); if n.is_empty() { "0" } else { n } }
 
 priv fn len_of(v: std.json.Value, path: str) -> u64 { if look(v, path) is .Some(found) && found.is_array() { found.len() } else { 0 } }
@@ -163,6 +166,8 @@ priv fn spelled(key: str) -> str {
     for b in raw { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return key.clone() } }
     let words: Vec<str> = []
     let from: u64 = 0
+    // Short for something, however the field writes it.
+    let short: [str; 10] = ["os", "ip", "id", "uid", "cpu", "api", "dns", "tls", "url", "http"]
     for i in 1..raw.len() {
         let up = raw[i] >= 'A' && raw[i] <= 'Z'
         let after_low = raw[i - 1] >= 'a'
@@ -175,7 +180,9 @@ priv fn spelled(key: str) -> str {
     for w in words {
         let shout: [u8] = w
         let is_name = shout.len() > 1 && shout[1] < 'a'
-        if out.is_empty() { out.push(std.text.ascii_upper_str(w[0..1].clone())); out.push(w[1..w.len()]) }
+        let is_short = for one in short { if one == std.text.ascii_lower_str(w) { break true } } else { false }
+        if is_short { out.push(if out.is_empty() { "" } else { " " }); out.push(std.text.ascii_upper_str(w)) }
+        else if out.is_empty() { out.push(std.text.ascii_upper_str(w[0..1].clone())); out.push(w[1..w.len()]) }
         else { out.push(" "); out.push(if is_name { w.clone() } else { std.text.ascii_lower_str(w) }) }
     }
     out
@@ -203,6 +210,8 @@ priv fn table_keys(v: std.json.Value) -> Vec<str> {
 
 /// Any value under its name, however deep it goes.
 priv fn Sheet.nest(mut s: Sheet, depth: u64, key: str, name: str, v: std.json.Value) {
+    // Pages of it, and the YAML has it.
+    if key == "openAPIV3Schema" { return }
     if is_simple(v) {
         let words = brief(v)
         if words.contains("\n") {
@@ -230,7 +239,7 @@ priv fn Sheet.nest(mut s: Sheet, depth: u64, key: str, name: str, v: std.json.Va
         let rows: Vec<Vec<str>> = []
         for i in 0..v.len() {
             let row: Vec<str> = []
-            for k in head { row.push(if v.at_view(i) is .Some(item) { say(item, k) } else { "" }) }
+            for k in head { row.push(if v.at_view(i) is .Some(item) { member(item, k) } else { "" }) }
             rows.push(move row)
         }
         let titles: Vec<str> = []
@@ -272,7 +281,7 @@ priv fn Sheet.block(mut s: Sheet, depth: u64, words: str) {
 priv fn condition_color(kind: str, status: str) -> terminal.Color {
     let p = palette()
     if status == "Unknown" { return p.busy }
-    let bad_when_true = kind.ends_with("Pressure") || kind.ends_with("Unavailable") || kind == "Failed" || kind == "ReplicaFailure" || kind == "Stalled" || kind == "DisruptionTarget" || kind == "NonStructuralSchema" || kind == "Terminating"
+    let bad_when_true = kind.ends_with("Pressure") || kind.ends_with("Unavailable") || kind == "Failed" || kind == "FailureTarget" || kind == "ReplicaFailure" || kind == "Stalled" || kind == "DisruptionTarget" || kind == "NonStructuralSchema" || kind == "Terminating"
     if (status == "True") != bad_when_true { return if bad_when_true { .Default } else { p.good } }
     if bad_when_true { p.bad } else { p.busy }
 }
@@ -530,7 +539,10 @@ priv fn workload(mut s: Sheet, o: std.json.Value) {
         let updated = if kind == "ReplicaSet" { "" } else { ", ${count(o, "status.updatedReplicas")} up to date" }
         s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, $ready ready, ${count(o, "status.availableReplicas")} available", if ready == wanted { .Default } else { palette().busy })
     }
-    for part in ["strategy", "updateStrategy"] { s.pair(0, "Strategy", say(o, "spec.$part").replace("rollingUpdate=", "")) }
+    for part in ["strategy", "updateStrategy"] {
+        let how = say(o, "spec.$part.rollingUpdate")
+        s.pair(0, "Strategy", "${say(o, "spec.$part.type")}${if how.is_empty() { "" } else { ", $how" }}")
+    }
     s.pair(0, "Service", say(o, "spec.serviceName"))
     s.pair(0, "Paused", say(o, "spec.paused"))
     s.section("Conditions", o, "status.conditions")
@@ -540,7 +552,12 @@ priv fn workload(mut s: Sheet, o: std.json.Value) {
         s.containers(spec, spec)
         s.placement(spec)
     }
-    s.section("Volume claims", o, "spec.volumeClaimTemplates")
+    if look(o, "spec.volumeClaimTemplates") is .Some(all) && all.len() > 0 {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..all.len() { if all.at_view(i) is .Some(c) { rows.push([say(c, "metadata.name"), say(c, "spec.resources.requests.storage"), say(c, "spec.storageClassName"), say(c, "spec.accessModes")]) } }
+        s.heading(0, "Volume claims")
+        s.table(1, ["NAME", "SIZE", "STORAGE CLASS", "ACCESS MODES"], rows)
+    }
 }
 
 priv fn service(mut s: Sheet, o: std.json.Value) {
@@ -571,7 +588,7 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     let rows: Vec<Vec<str>> = []
     if look(o, "status.capacity") is .Some(all) {
         for key in keys(all) {
-            let row: Vec<str> = [key.clone(), say(all, key), if look(o, "status.allocatable") is .Some(a) { say(a, key) } else { "" }]
+            let row: Vec<str> = [key.clone(), member(all, key), if look(o, "status.allocatable") is .Some(a) { member(a, key) } else { "" }]
             let most = ekg.kube.quantity.parse(row[2])
             for sum in r.sums {
                 if sum.0 != key { continue }
@@ -609,7 +626,7 @@ priv fn secret(mut s: Sheet, o: std.json.Value, decoded: bool) {
     let .Some(data) = look(o, "data") else { return }
     s.heading(0, "Data")
     for key in keys(data) {
-        let bytes = plain_bytes(say(data, key))
+        let bytes = plain_bytes(member(data, key))
         let words: Option<str> = try { .Some(bytes.to_str()?) } catch { _ => .None }
         if !decoded || words is .None { s.pair(1, key, bytes_text(bytes.len())); continue }
         let shown = words ?? ""
@@ -621,11 +638,11 @@ priv fn secret(mut s: Sheet, o: std.json.Value, decoded: bool) {
 priv fn config_map(mut s: Sheet, o: std.json.Value) {
     if look(o, "data") is .Some(data) {
         s.heading(0, "Data")
-        for key in keys(data) { s.heading(1, key); s.block(2, say(data, key)) }
+        for key in keys(data) { s.heading(1, key); s.block(2, member(data, key)) }
     }
     if look(o, "binaryData") is .Some(data) {
         s.heading(0, "Binary data")
-        for key in keys(data) { s.pair(1, key, bytes_text(plain_bytes(say(data, key)).len())) }
+        for key in keys(data) { s.pair(1, key, bytes_text(plain_bytes(member(data, key)).len())) }
         s.flush()
     }
 }
@@ -681,6 +698,8 @@ priv fn happened(raw: [u8]) -> Happened {
     if at == 0 { at = ekg.kube.wire.number(ekg.kube.wire.first(raw, 10), 1) }
     let from = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 5), 1))
     if from.is_empty() { from = ekg.kube.wire.text(ekg.kube.wire.first(raw, 14)) }
+    // Some controllers add their pod's name and an ID.
+    from = from[0..from.find("_") ?? from.len()].clone()
     let kind = ekg.kube.wire.text(ekg.kube.wire.first(raw, 9))
     let part = ekg.kube.wire.text(ekg.kube.wire.first(ekg.kube.wire.first(raw, 2), 7))
     // `spec.containers{web}` says which container it was about.
@@ -792,8 +811,8 @@ pub fn describe(o: std.json.Value, events: Vec<ekg.kube.Row>, known: bool, relat
 
 test "field names read as words" {
     assert spelled("serviceAccountName") == "Service account name" && spelled("podIP") == "Pod IP"
-    assert spelled("clusterIPs") == "Cluster IPs" && spelled("httpGet") == "Http get" && spelled("app.kubernetes.io/name") == "app.kubernetes.io/name"
-    assert spelled("InternalIP") == "Internal IP" && spelled("osImage") == "Os image" && spelled("bootID") == "Boot ID"
+    assert spelled("clusterIPs") == "Cluster IPs" && spelled("httpGet") == "HTTP get" && spelled("app.kubernetes.io/name") == "app.kubernetes.io/name"
+    assert spelled("InternalIP") == "Internal IP" && spelled("osImage") == "OS image" && spelled("bootID") == "Boot ID"
 }
 
 priv fn told(json: str, decoded: bool) -> str fails { std.json.Bad } {
@@ -803,7 +822,7 @@ priv fn told(json: str, decoded: bool) -> str fails { std.json.Bad } {
 }
 
 test "a secret's description gives sizes until asked for more" {
-    let json = "{\"kind\":\"Secret\",\"metadata\":{\"name\":\"s\"},\"type\":\"Opaque\",\"data\":{\"key\":\"aGVsbG8=\"}}"
+    let json = "{\"kind\":\"Secret\",\"metadata\":{\"name\":\"s\"},\"type\":\"Opaque\",\"data\":{\"a.key\":\"aGVsbG8=\"}}"
     let closed = told(json, false)?
     assert closed.contains("5 bytes") && !closed.contains("hello") && !closed.contains("aGVsbG8")
     assert told(json, true)?.contains("hello")

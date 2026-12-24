@@ -209,7 +209,7 @@ priv const STALE: i64 = 10
 pub fn Doc.paint(mut d: Doc, mut g: terminal.Grid, move f: Frame) {
     if !d.events.is_empty() && d.events[0].revision != d.events_seen { d.events_seen = d.events[0].revision; d.behind = true }
     // Those can be thousands of rows that change all the time; once a second is often enough.
-    if !d.beside.is_empty() && d.beside[0].state is .Live && d.beside[0].revision != d.beside_seen && f.now != d.dressed_at { d.behind = true }
+    if !d.beside.is_empty() && d.beside[0].state is .Live && d.beside[0].revision != d.beside_seen && (d.beside_seen == 0 || f.now != d.dressed_at) { d.behind = true }
     if d.behind || d.style is .Described && f.now >= d.dressed_at + STALE { d.dress(f.now) }
     if f.problem.is_empty() { f.problem = d.problem.clone() }
     if d.body.is_empty() && f.problem.is_empty() { f.state = .Loading }
