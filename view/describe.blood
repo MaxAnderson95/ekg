@@ -683,7 +683,6 @@ priv struct Happened { at: i64, cells: Vec<str>, bad: bool }
 
 /// Reads an event message, both the old way of writing them and the new.
 priv fn happened(raw: [u8]) -> Happened {
-    let first = ekg.kube.wire.number(ekg.kube.wire.first(raw, 6), 1)
     let at = ekg.kube.wire.number(ekg.kube.wire.first(raw, 7), 1)
     let series = ekg.kube.wire.first(raw, 11)
     let times = std.num.max<i64>(ekg.kube.wire.number(raw, 8), ekg.kube.wire.number(series, 1))
