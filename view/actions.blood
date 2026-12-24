@@ -658,6 +658,5 @@ priv fn Actions.news(s: Actions, p: Palette) -> (str, terminal.Color) {
     if !s.reading.is_empty() { return ("reading ${subject(s.targets)}", p.busy) }
     for w in s.works { if !(w.plan is .NodeShell) { return ("${w.batch.done} of ${w.batch.len()} ${w.targets[0].kind.plural} done", p.busy) } }
     if !s.drains.is_empty() { return (s.drains[0].progress(), p.busy) }
-    if s.read_only { return ("read-only", p.muted) }
     ("", p.muted)
 }

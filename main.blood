@@ -9,6 +9,8 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
     let usual_place = pick(config.namespace_of(context), place.namespace_name)
     let usual_view = pick(place.view, settings.default_view)
     let namespace_name = if !starting { usual_place.clone() } else if flags.all_namespaces { "" } else { pick(flags.r#namespace ?? "", usual_place) }
+    // A namespace asked for on the command line beats the one K9s kept with the view.
+    if starting && (flags.all_namespaces || !(flags.r#namespace ?? "").is_empty()) { let words = usual_view.split(" "); usual_view = words[0].clone() }
     let first = if starting { pick(flags.command ?? "", usual_view) } else { pick(line, usual_view) }
     let skin = pick(std.sys.Env.var("K9S_SKIN") ?? "", pick(place.skin, settings.skin))
     let mine = settings.clone()
