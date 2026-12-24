@@ -87,13 +87,14 @@ pub fn folders() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Every version of a file across the folders, parsed.
+/// A file from the first folder that has it, parsed; nothing when none has or it is broken.
 priv fn documents(mut s: Settings, name: str) -> Vec<yaml.Doc> needs { std.sys.Fs } {
     let out: Vec<yaml.Doc> = []
     let problems: Vec<str> = []
     for dir in s.dirs {
         let body = std.sys.Fs.read_text("$dir/$name") catch { _ => continue }
-        out.push(yaml.parse(body) catch { yaml.Error { line, msg, .. } => { problems.push("$dir/$name line $line: $msg"); continue } })
+        out.push(yaml.parse(body) catch { yaml.Error { line, msg, .. } => { problems.push("$dir/$name line $line: $msg"); break } })
+        break
     }
     for p in problems { s.problems.push(p.clone()) }
     out
@@ -240,7 +241,8 @@ test "reads K9s's own files, anchors included" {
         put("/k/aliases.yaml", "aliases:\n  dp: deployments\n  sec: v1/secrets\n")?
         put("/k/skins/v.yaml", "bg: &bg \"#102030\"\nk9s:\n  body: {bgColor: *bg, fgColor: white}\n")?
         put("/k/clusters/c/x-y/config.yaml", "k9s:\n  namespace:\n    active: web\n    favorites: [web, default]\n  view: {active: v1/pods}\n")?
-        let s = load(["/k", "/none"])
+        put("/usual/config.yaml", "k9s:\n  readOnly: false\n  ui: {skin: other}\n")?
+        let s = load(["/none", "/k", "/usual"])
         assert s.problems.is_empty()
         assert s.read_only
         assert s.skin == "v"
