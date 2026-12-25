@@ -168,7 +168,7 @@ priv fn open_permissions(mut a: App, kind: str, place: str, name: str) {
 
 /// Whether `u` can say who uses objects of this kind.
 priv fn has_users(k: ekg.kube.Kind) -> bool {
-    for w in ["configmaps", "secrets", "serviceaccounts", "persistentvolumeclaims", "priorityclasses"] { if k.plural == w { return true } }
+    for w in ["configmaps", "secrets", "serviceaccounts", "persistentvolumeclaims", "priorityclasses"] { if k.native() == w { return true } }
     false
 }
 
@@ -200,7 +200,7 @@ priv fn enter_own(mut a: App, kind: ekg.kube.Kind, row: ekg.kube.Row, at_role: s
         }
         return .Some(.Repaint)
     }
-    match kind.plural {
+    match kind.native() {
         "clusterroles" => open_own(mut a, "rules", "rule", false, "", row.name, "rules of cluster role ${row.name}", "")
         "roles" => open_own(mut a, "rules", "rule", true, row.namespace_name, row.name, "rules of role ${row.namespace_name}/${row.name}", "")
         "clusterrolebindings" | "rolebindings" => {

@@ -33,7 +33,7 @@ priv fn name_in(selector: str) -> str { let parts = selector.split("%3D"); parts
 
 /// Whether objects of this kind say which pods are theirs.
 pub fn picks_pods(k: Kind) -> bool {
-    for w in ["services", "deployments", "statefulsets", "daemonsets", "replicasets", "replicationcontrollers", "jobs"] { if w == k.plural { return true } }
+    for w in ["services", "deployments", "statefulsets", "daemonsets", "replicasets", "replicationcontrollers", "jobs"] { if w == k.native() { return true } }
     false
 }
 

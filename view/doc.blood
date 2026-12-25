@@ -107,7 +107,7 @@ priv fn version_in(style: Style, body: str) -> str {
 }
 
 /// Whether the page can show a secret's own values.
-priv fn Doc.is_secret(d: Doc) -> bool { d.subject.kind.plural == "secrets" && (d.style is .Yaml | .Described) }
+priv fn Doc.is_secret(d: Doc) -> bool { d.subject.kind.native() == "secrets" && (d.style is .Yaml | .Described) }
 
 priv fn release_text(secret: std.json.Value, style: Style) -> str {
     let .Some(data) = secret.get_view("data") else { return "# this secret holds no release" }

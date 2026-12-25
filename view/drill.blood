@@ -10,6 +10,16 @@ priv fn under_cursor(a: App) -> Option<(u64, u64)> {
     .Some((i, r))
 }
 
+/// The same with the row's kind, when the row is an object of the server's. On most pages of our own
+/// it is not, and a pod's containers are none either.
+priv fn object_under_cursor(a: App) -> Option<(u64, u64, ekg.kube.Kind)> {
+    let page: view Page = a.pages[a.pages.len() - 1]
+    if !page.pod.is_empty() || !has_objects(page) { return .None }
+    let .Some((i, r)) = under_cursor(a) else { return .None }
+    let kind = kind_of(a, i, r)
+    if kind.verbs.is_empty() { .None } else { .Some((i, r, kind)) }
+}
+
 /// Shows `word` narrowed to what belongs with something, which the title names.
 priv fn open_related(mut a: App, word: str, place: str, selector: str, move within: Within, about: str) -> Wish {
     let .Some(kind) = a.catalog.find(word) else { a.note = "the server has no $word"; return .Repaint }
@@ -26,28 +36,29 @@ priv fn open_inside(mut a: App) -> Wish {
     let kind = kind_of(a, i, r)
     let row = a.feeds[i].rows[r].clone()
     let about = "of ${kind.singular} ${row.name}"
-    if kind.plural == "cronjobs" { return open_related(mut a, "jobs", row.namespace_name, "", .OwnedBy { uid: row.uid.clone() }, about) }
-    if kind.plural == "persistentvolumeclaims" { return open_related(mut a, "pods", row.namespace_name, "", .Using { claim: row.name.clone() }, "using ${row.name}") }
+    let native = kind.native()
+    if native == "cronjobs" { return open_related(mut a, "jobs", row.namespace_name, "", .OwnedBy { uid: row.uid.clone() }, about) }
+    if native == "persistentvolumeclaims" { return open_related(mut a, "pods", row.namespace_name, "", .Using { claim: row.name.clone() }, "using ${row.name}") }
     // An empty selector in a policy means every pod, where a service's means none.
-    if kind.plural == "networkpolicies" && row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, "", .Every, about) }
+    if native == "networkpolicies" && row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, "", .Every, about) }
     if !row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, ekg.kube.by_labels(row.pods), .Every, about) }
-    if kind.plural != "services" { return .Nothing }
+    if native != "services" { return .Nothing }
     a.note = "${row.name} selects no pods"
     .Repaint
 }
 
 /// `z`: the replica sets of a deployment.
 priv fn open_replica_sets(mut a: App) -> Wish {
-    let .Some((i, r)) = under_cursor(a) else { return .Nothing }
-    if kind_of(a, i, r).plural != "deployments" { return .Nothing }
+    let .Some((i, r, kind)) = object_under_cursor(a) else { return .Nothing }
+    if kind.native() != "deployments" { return .Nothing }
     let row = a.feeds[i].rows[r].clone()
     open_related(mut a, "replicasets", row.namespace_name, ekg.kube.by_labels(row.pods), .OwnedBy { uid: row.uid.clone() }, "of deployment ${row.name}")
 }
 
 /// `o`: the node a pod runs on.
 priv fn open_node(mut a: App) -> Wish {
-    let .Some((i, r)) = under_cursor(a) else { return .Nothing }
-    if kind_of(a, i, r).plural != "pods" { return .Nothing }
+    let .Some((i, r, kind)) = object_under_cursor(a) else { return .Nothing }
+    if kind.native() != "pods" { return .Nothing }
     let node = a.feeds[i].cell(r, "NODE")
     if node.is_empty() { a.note = "${a.feeds[i].rows[r].name} is not on a node yet"; return .Repaint }
     open_related(mut a, "nodes", "", ekg.kube.by_field("metadata.name", node), .Every, "named $node")
@@ -55,7 +66,7 @@ priv fn open_node(mut a: App) -> Wish {
 
 /// Shift-J: what made an object, or the object an event is about.
 priv fn open_owner(mut a: App) -> Wish {
-    let .Some((i, r)) = under_cursor(a) else { return .Nothing }
+    let .Some((i, r, _)) = object_under_cursor(a) else { return .Nothing }
     let owner = a.feeds[i].rows[r].owner.clone()
     let place = a.feeds[i].rows[r].namespace_name.clone()
     if owner.name.is_empty() { a.note = "${a.feeds[i].rows[r].name} has no owner"; return .Repaint }

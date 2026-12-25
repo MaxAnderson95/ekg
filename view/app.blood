@@ -246,17 +246,12 @@ priv fn App.early(mut a: App, form: Form) -> ekg.kube.Fetch {
 
 /// The object under the cursor; for a container, its pod.
 pub fn App.under_cursor(a: App) -> Option<Subject> {
-    let top = a.pages.len() - 1
-    let .Some(i) = find_feed(a, a.pages[top]) else { return .None }
-    let page: view Page = a.pages[top]
+    let page: view Page = a.pages[a.pages.len() - 1]
     if !page.pod.is_empty() {
         let .Some(pods) = a.catalog.find("pods") else { return .None }
         return .Some(Subject { kind: pods, namespace_name: page.namespace_name.clone(), name: page.pod.clone() })
     }
-    if !has_objects(page) { return .None }
-    let .Some(r) = page.table.selected(a.feeds[i].rows) else { return .None }
-    let kind = kind_of(a, i, r)
-    if kind.verbs.is_empty() { return .None }
+    let .Some((i, r, kind)) = object_under_cursor(a) else { return .None }
     .Some(Subject { kind, namespace_name: a.feeds[i].rows[r].namespace_name.clone(), name: a.feeds[i].rows[r].name.clone() })
 }
 
@@ -298,13 +293,18 @@ pub fn App.read(mut a: App, about: Subject, move r: Reader) -> Wish {
 /// YAML or a description of what is under the cursor; `decoded` shows a secret's values.
 priv fn App.open_doc(mut a: App, style: Style, decoded: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
+    if !s.kind.can("get") { return .Nothing }
     let d = Doc.new(s, style, decoded)
     d.adopt(a.early(if style is .Yaml { .Yaml } else { .Json }), a.ahead.generation)
     a.read(s, Reader.of_doc(move d))
 }
 
+/// Whether objects of this kind have pods whose logs can be read.
+priv fn has_logs(k: ekg.kube.Kind) -> bool { k.native() == "pods" || k.native() == "cronjobs" || ekg.kube.picks_pods(k) }
+
 priv fn App.open_logs(mut a: App, previous: bool) -> Wish {
     let .Some(s) = a.under_cursor() else { return .Nothing }
+    if !has_logs(s.kind) { return .Nothing }
     if a.container_here() is .Some(c) {
         let whose = if c.container.is_empty() { "${c.namespace_name}/${c.pod}" } else { "${c.namespace_name}/${c.pod} ${c.container}" }
         let follow = ekg.kube.Follow.pod(c.namespace_name, c.pod, c.container, previous)
@@ -314,8 +314,7 @@ priv fn App.open_logs(mut a: App, previous: bool) -> Wish {
     }
     let .Some((i, r)) = under_cursor(a) else { return .Nothing }
     let row: view ekg.kube.Row = a.feeds[i].rows[r]
-    if s.kind.plural == "cronjobs" && s.kind.group == "batch" { return a.read_logs(s, s.title(), ekg.kube.Follow.jobs_of(s.path(), row.uid, s.namespace_name, previous)) }
-    if !ekg.kube.picks_pods(s.kind) { a.note = "${s.kind.plural} have no logs"; return .Repaint }
+    if s.kind.native() == "cronjobs" { return a.read_logs(s, s.title(), ekg.kube.Follow.jobs_of(s.path(), row.uid, s.namespace_name, previous)) }
     a.read_logs(s, s.title(), ekg.kube.Follow.pods_of(s.path(), s.namespace_name, row.pods, previous))
 }
 
@@ -492,6 +491,8 @@ priv fn App.go_to_namespace(mut a: App, name: str) {
     let word = ""
     if kind.group == OWN && kind.plural == "xray" { let root = a.pages[a.pages.len() - 1].selector.clone(); let _ = a.run("xray $root"); return }
     if kind.group == OWN && !a.pages[a.pages.len() - 1].selector.is_empty() { kind.namespaced = false }
+    // Containers are only ever listed for one pod.
+    if !a.pages[a.pages.len() - 1].pod.is_empty() { kind.namespaced = false }
     if kind.namespaced { filter = a.pages[a.pages.len() - 1].table.filter.clone(); word = a.pages[a.pages.len() - 1].word.clone() } else { kind = a.catalog.find("pods") ?? move kind }
     let p = page_of(a, kind, a.namespace_name, "", filter, word)
     a.afresh = true
@@ -517,7 +518,7 @@ priv fn App.enter(mut a: App) -> Wish {
     }
     if leap_from(mut a, kind, row) { return .Repaint }
     if enter_own(mut a, kind, row, a.feeds[i].cell(r, "ROLE")) is .Some(w) { return w }
-    match kind.plural {
+    match kind.native() {
         "pods" => { let place = a.feeds[i].rows[r].namespace_name.clone(); a.open_containers(place, name) }
         "contexts" => return .Context { name, line: "" }
         "namespaces" => { a.namespace_name = name.clone(); let pods = a.catalog.find("pods") ?? kind; a.open(pods, name, "", "") }
@@ -640,7 +641,19 @@ pub fn App.show_forwards(mut a: App, move rows: Vec<ekg.kube.Row>, opened: Vec<s
     }
 }
 
+/// Every message on screen that is there until the next key.
+priv fn App.said(a: App) -> str { "${a.note}\n${a.actions.said}" }
+
 pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
+    let before = a.said()
+    let w = a.answer(e)
+    if !(w is .Nothing) { return w }
+    narrow(mut a)
+    // Left on screen, the last message would look like the answer to a key that does nothing here.
+    if a.said() == before { .Nothing } else { .Repaint }
+}
+
+priv fn App.answer(mut a: App, e: terminal.Event) -> Wish {
     if a.settings.keep_on_interrupt && e is .Key { code: 'c', mods, .. } && (mods & terminal.MOD_CTRL) != 0 { return .Nothing }
     let top = a.pages.len() - 1
     if a.actions.is_open() {
@@ -663,6 +676,7 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
         let typing = a.pages[top].table.typing || reading && a.pages[top].reader[0].is_typing()
         if !typing {
             a.actions.forget_news()
+            a.note = ""
             let mine = if reading { "" } else { a.hotkey(code, mods, true) }
             if !mine.is_empty() { return a.command_line(mine) }
             if a.plug(code, mods, true) || a.act(code, ctrl) { return .Repaint }
@@ -673,7 +687,6 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
             if ctrl && code == 's' && !reading { return a.save_table() }
         }
         if !typing && !ctrl {
-            a.note = ""
             if code == ':' { a.command = .Some(""); return .Repaint }
             if code == '?' { return open_help(mut a) }
             if code == '[' || code == ']' || code == '-' { return a.revisit(code) }
@@ -685,13 +698,13 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
                 if code == 'r' { return a.enter() }
                 return open_release(mut a, if code == 'v' { .Values } else if code == 'y' { .Manifest } else { .Notes })
             }
-            if code == 'u' && page == "namespaces" { return a.use_namespace() }
+            if code == 'u' && a.pages[top].kind.native() == "namespaces" { return a.use_namespace() }
             if code == 'u' { return open_users(mut a) }
             if code == 'w' { return a.warp() }
             if code == 'c' || code == 'n' { return a.copy_name(code == 'n') }
             if code == 'y' { return a.open_doc(.Yaml, false) }
             if code == 'd' { return a.open_doc(.Described, false) }
-            if code == 'x' && a.under_cursor() is .Some(s) && s.kind.plural == "secrets" { return a.open_doc(.Yaml, true) }
+            if code == 'x' && a.under_cursor() is .Some(s) && s.kind.native() == "secrets" { return a.open_doc(.Yaml, true) }
             if code == 'l' || code == 'p' { return a.open_logs(code == 'p') }
             if code == 'o' { return open_node(mut a) }
             if code == 'z' { return open_replica_sets(mut a) }
@@ -719,11 +732,14 @@ pub fn App.on_event(mut a: App, e: terminal.Event) -> Wish {
     match act { .Nothing => .Nothing, .Repaint => .Repaint, .Quit => .Quit }
 }
 
-/// `w`: the same kind, in the namespace of the object under the cursor.
+/// The namespace of the object under the cursor. Empty when there is none.
+pub fn App.place_here(a: App) -> str { if a.under_cursor() is .Some(s) { s.namespace_name.clone() } else { "" } }
+
+/// `w`: the same kind, in that namespace.
 priv fn App.warp(mut a: App) -> Wish {
-    let .Some(s) = a.under_cursor() else { return .Nothing }
-    if s.namespace_name.is_empty() { return .Nothing }
-    a.go_to_namespace(s.namespace_name)
+    let place = a.place_here()
+    if place.is_empty() { return .Nothing }
+    a.go_to_namespace(place)
     .Repaint
 }
 
@@ -901,6 +917,117 @@ priv fn enter_line(mut a: App, line: str) -> Wish {
     hit(mut a, terminal.KEY_ENTER)
 }
 
+priv fn hit_ctrl(mut a: App, code: u32) -> Wish { a.on_event(.Key { code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) }
+
+/// On the list of a kind, with these rows.
+priv fn listing(kind: ekg.kube.Kind, rows: Vec<ekg.kube.Row>) -> App {
+    let a = placeless()
+    a.enter_context("dev", "web", "", [], ekg.settings.Colors {})
+    a.open(kind, "web", "", "")
+    let last = a.feeds.len() - 1
+    a.feeds[last].rows = rows.clone()
+    a.feeds[last].revision += 1
+    let _ = a.refresh()
+    a
+}
+
+priv fn a_kind(group: str, plural: str, verbs: str) -> ekg.kube.Kind { ekg.kube.Kind { group: group.clone(), plural: plural.clone(), singular: "thing", verbs: verbs.split(" ") } }
+
+/// The keys that did something, with one that is offered but does nothing told apart by a `!`.
+priv fn working_keys(kind: ekg.kube.Kind, row: ekg.kube.Row, read_only: bool) -> str {
+    let out = ""
+    for code in "lpydxesaritzuFoJv".chars() {
+        let a = listing(kind, [row.clone(), row.clone()])
+        a.actions.read_only = read_only
+        a.say("old news")
+        let pages = a.pages.len()
+        let w = hit(mut a, code)
+        let idle = a.pages.len() == pages && !a.actions.is_open() && a.errand() is .Nothing && a.said() == "\n"
+        // Doing nothing, but the message that was there has to go.
+        assert !idle || w is .Repaint
+        let key = ""
+        std.text.push_scalar(mut key, code)
+        let offered = for pair in keys_of(a, kind) { if pair.0.split(" ").contains(key) { break true } } else { false }
+        if idle && offered { out.push("!") }
+        if !idle || offered { out.push(key) }
+    }
+    out
+}
+
+test "a key that means nothing for a kind does nothing, says nothing and is not offered" {
+    let row = ekg.kube.Row { namespace_name: "web", name: "x", uid: "1" }
+    let all = "list watch get delete patch"
+    for read_only in [false, true] {
+        assert working_keys(a_kind("", "configmaps", all), row, read_only) == "ydeuJ"
+        assert working_keys(a_kind("", "secrets", all), row, read_only) == "ydxeuJ"
+        assert working_keys(a_kind("batch", "cronjobs", all), row, read_only) == "lpydestJ"
+        assert working_keys(a_kind("apps", "deployments", all), row, read_only) == "lpyderizFJ"
+        // Only the name is that of a kind with more to it.
+        for plural in ["pods", "deployments", "secrets", "services", "namespaces"] { assert working_keys(a_kind("example.io", plural, all), row, read_only) == "ydeJ" }
+        // Listed, but not to be fetched one by one.
+        assert working_keys(a_kind("example.io", "widgets", "list watch"), row, read_only) == "J"
+        for plural in ["contexts", "portforwards"] { assert working_keys(ekg.kube.Kind { plural: plural.clone(), namespaced: false }, row, read_only).replace("r", "").is_empty() }
+        for plural in ["pulse", "aliases", "rules", "users"] { assert working_keys(own_kind(plural, "", true), row, read_only).is_empty() }
+    }
+}
+
+test "Enter describes a kind that only shares the name of one with more to it" {
+    for plural in ["pods", "namespaces", "nodes", "services", "cronjobs", "roles", "serviceaccounts", "customresourcedefinitions"] {
+        let a = listing(a_kind("example.io", plural, "list get"), [ekg.kube.Row { namespace_name: "web", name: "x", uid: "1" }])
+        let _ = hit(mut a, terminal.KEY_ENTER)
+        let top = a.pages.len() - 1
+        assert !a.pages[top].reader.is_empty() && a.pages[top].kind.group == "example.io" && a.namespace_name == "web" && a.note.is_empty()
+    }
+}
+
+test "rows of the pulse stand for kinds, so what is done to objects is not done to them" {
+    for what in ["v1/pods", "apps/v1/deployments"] {
+        for code in "lpydzoJ".chars() {
+            let a = listing(own_kind("pulse", "pulse", true), [ekg.kube.Row { name: "x", uid: what.clone(), what: what.clone() }])
+            a.catalog.kinds.push(a_kind("apps", "deployments", "list get"))
+            assert hit(mut a, code) is .Nothing && a.pages.len() == 2 && a.said() == "\n"
+        }
+    }
+}
+
+test "from a pod's containers, a namespace leads to its pods" {
+    for code in "0w".chars() {
+        let a = listing(a_kind("", "pods", "list get"), [ekg.kube.Row { namespace_name: "web", name: "x", uid: "1" }])
+        a.open_containers("web", "x")
+        let _ = hit(mut a, code)
+        assert a.pages.len() == 1 && a.pages[0].kind.plural == "pods"
+    }
+}
+
+test "Ctrl-K leaves the cursor alone where there is nothing to kill" {
+    let rows: Vec<ekg.kube.Row> = [ekg.kube.Row { name: "a", uid: "a" }, ekg.kube.Row { name: "b", uid: "b" }]
+    let a = listing(a_kind("", "configmaps", "list get delete"), rows)
+    let _ = hit(mut a, 'j')
+    a.say("old news")
+    assert hit_ctrl(mut a, 'k') is .Repaint && a.note.is_empty() && hit_ctrl(mut a, 'k') is .Nothing
+    assert a.under_cursor() is .Some(s) && s.name == "b"
+}
+
+test "what is wrong with an object, not with its kind, is still told" {
+    let row = ekg.kube.Row { namespace_name: "web", name: "x", uid: "1" }
+    let a = listing(a_kind("", "pods", "list get delete"), [row.clone()])
+    let _ = hit(mut a, 'J')
+    assert a.note == "x has no owner"
+    let _ = hit(mut a, 'o')
+    assert a.note == "x is not on a node yet"
+    a.actions.read_only = true
+    let _ = hit(mut a, 's')
+    assert a.actions.said.starts_with("read-only") && a.note.is_empty()
+    a = listing(a_kind("", "services", "list get"), [row.clone()])
+    let _ = hit(mut a, terminal.KEY_ENTER)
+    assert a.note == "x selects no pods"
+    // An unsupported key takes nothing away that still holds.
+    a = listing(ekg.kube.Kind { plural: "contexts", namespaced: false }, [row.clone()])
+    for code in "/-l a=b".chars() { let _ = hit(mut a, code) }
+    let _ = hit(mut a, terminal.KEY_ENTER)
+    assert a.note.starts_with("only the server's own lists") && hit(mut a, 'l') is .Nothing && a.note.starts_with("only the server's own lists")
+}
+
 /// Started without a context, on a kubeconfig that has two.
 priv fn placeless() -> App {
     let config = ekg.kube.Config.empty()
@@ -938,8 +1065,15 @@ test "without a context, what needs a cluster says so and changes nothing" {
         assert a.note.starts_with("pick a context first") && a.errand() is .Nothing && a.pages.len() == 1
     }
     let a = placeless()
-    let _ = a.on_event(.Key { code: 'a', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    let _ = hit_ctrl(mut a, 'a')
     assert a.note.starts_with("pick a context first") && a.pages.len() == 1
+}
+
+test "without a context, keys that mean nothing for one stay silent" {
+    for code in "lpydxesaitzuFoJvw".chars() {
+        let a = placeless()
+        assert hit(mut a, code) is .Nothing && a.said() == "\n" && a.pages.len() == 1
+    }
 }
 
 test "without a context, Esc leads back to the list of them from anywhere" {
@@ -967,7 +1101,7 @@ test "without a context, any can be renamed or deleted, down to the last" {
     let _ = hit(mut a, 'r')
     assert a.actions.is_open()
     let _ = hit(mut a, terminal.KEY_ESCAPE)
-    let _ = a.on_event(.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    let _ = hit_ctrl(mut a, 'd')
     assert a.actions.is_open()
     let _ = hit(mut a, terminal.KEY_ESCAPE)
     a.know_contexts(ekg.kube.Config.empty())
