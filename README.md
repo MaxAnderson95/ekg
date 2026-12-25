@@ -32,18 +32,18 @@ Switching is that quick because ekg asks for a kind's list as soon as you have t
 
 ## Requirements
 
-- Linux or macOS, and a terminal with 256 colours or more
+- Linux, or macOS 27 or later, and a terminal with 256 colours or more
 - OpenSSL 3 or 4; on a Mac, Homebrew's (`brew install openssl`)
 - `kubectl` on the `PATH` for shells, attaching, editing, copying files and port-forwards
 - `helm` on the `PATH` to roll back or uninstall a release (looking at releases does not need it)
 
 ## Install
 
-There are no releases yet. Build it with the Blood toolchain named in `package.blood`. On a Mac the program uses Homebrew's OpenSSL where it lies, so build it again when Homebrew moves to another major version:
+There are no releases yet. Build it with the Blood toolchain named in `package.blood`. On a Mac the program uses Homebrew's OpenSSL where it lies, so build it again when Homebrew moves to another major version. `MACOSX_DEPLOYMENT_TARGET` makes the build target macOS 27, as Homebrew's OpenSSL does; Linux ignores it:
 
 ```sh
 blood pkg fetch
-blood build -o ekg
+MACOSX_DEPLOYMENT_TARGET=27.0 blood build -o ekg
 install ekg ~/.local/bin/
 ```
 
