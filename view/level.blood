@@ -1,0 +1,60 @@
+/// How bad a line of a log says it is. It goes by the word programs write for that, wherever they put
+/// it, and by nothing else: a line that merely mentions an error is not one.
+namespace ekg.view
+
+/// The word that says so, for lines worth a look.
+@derive(Copy)
+priv struct Level { from: u64, to: u64, tone: Tone }
+
+/// Levels come early in a line; what comes later is what it is about.
+priv const LEVEL_WITHIN: u64 = 160
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+/// What a word means as a level: `Text` for one that is no trouble, none when it is no level.
+priv fn meaning_of(word: str) -> Option<Tone> {
+    match word {
+        "error" | "err" | "fatal" | "panic" | "critical" | "crit" | "severe" | "alert" | "emerg" | "emergency" => .Some(.Bad)
+        "warn" | "warning" => .Some(.Busy)
+        "info" | "debug" | "trace" | "notice" => .Some(.Text)
+        _ => .None
+    }
+}
+
+/// The level of `line`, whose own words begin at byte `own`.
+priv fn level_in(line: str, own: u64) -> Option<Level> {
+    let raw: [u8] = line
+    let end = std.num.min<u64>(raw.len(), own + LEVEL_WITHIN)
+    let i = own
+    // As Kubernetes itself logs: `E1225 05:51:59.000000`.
+    if own + 5 < end && (raw[own] == 'E' || raw[own] == 'W' || raw[own] == 'F' || raw[own] == 'I') && raw[own + 5] == ' ' {
+        let dated = for k in own + 1..own + 5 { if raw[k] < '0' || raw[k] > '9' { break false } } else { true }
+        if dated { return if raw[own] == 'I' { .None } else { .Some(Level { from: own, to: own + 5, tone: if raw[own] == 'W' { .Busy } else { .Bad } }) } }
+    }
+    while i < end {
+        if !is_letter(raw[i]) { i += 1; continue }
+        let from = i
+        while i < raw.len() && is_letter(raw[i]) { i += 1 }
+        if i - from < 3 || i - from > 9 { continue }
+        let before: u8 = if from > own { raw[from - 1] } else { ' ' }
+        let after: u8 = if i < raw.len() { raw[i] } else { ' ' }
+        // `err=` and `"error":` are names of other things, and `error_count` is another word.
+        if after == '=' || after == '"' && i + 1 < raw.len() && raw[i + 1] == ':' || after == '_' || before == '_' || after == '-' || before == '-' || before == '/' || before == '.' { continue }
+        let loud = raw[from + 1] < 'a'
+        let set_apart = before == '"' || before == '=' || before == '[' || before == '<' || before == '(' || after == ':' || after == ']'
+        if !loud && !set_apart { continue }
+        let word = std.text.ascii_lower_str(line[from..i].clone())
+        if meaning_of(word) is .Some(tone) { return if tone == Tone.Text { .None } else { .Some(Level { from, to: i, tone }) } }
+    }
+    .None
+}
+
+test "a level is told from a mere mention" {
+    let k: Vec<(str, str, Tone)> = [
+        ("2026-12-25T05:51:59Z ERROR could not reach replica", "ERROR", .Bad), ("[error] 12#12: open() failed", "error", .Bad), ("{\"level\":\"warn\",\"msg\":\"slow\"}", "warn", .Busy)
+        ("ts=1 level=error msg=x", "error", .Bad), ("E1225 05:51:59.000000 1 main.go:1] no", "E1225", .Bad), ("panic: runtime error", "panic", .Bad), ("Error: cannot find module", "Error", .Bad)
+    ]
+    for (line, word, tone) in k { assert level_in(line, 0) is .Some(l) && line[l.from..l.to] == word && l.tone == tone }
+    for line in ["INFO error count is 0", "{\"level\":\"info\",\"error\":\"none\"}", "msg=ok err=nil", "GET /error 200", "no error here", "error_count: 3", "", "é", "I1225 05:51:59.000000 ERROR", "ERRORS: 0"] { assert level_in(line, 0) is .None }
+    assert level_in("error: x", 7) is .None
+}

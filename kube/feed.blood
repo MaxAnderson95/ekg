@@ -38,6 +38,8 @@ pub struct Column {
     pub wide: bool = false
     /// Coloured by the row's health.
     pub tone: bool = false
+    /// Counts what is in this state, and has its colour unless there is none.
+    pub counts: Health = .Good
     pub sense: Sense = .Text
     /// The capital letter that sorts by it; 0 for none.
     pub key: u32 = 0

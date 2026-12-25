@@ -135,7 +135,7 @@ pub fn App.plug(mut a: App, code: u32, mods: u8, overriding: bool) -> bool {
         if p.overrides != overriding || !means_key(p.key, code, mods) { continue }
         let .Some((i, r)) = under_cursor(a) else { return false }
         if !fits_scope(p, page) && (!has_objects(a.pages[top]) || !fits_scope(p, kind_of(a, i, r))) { continue }
-        if a.feeds[i].as_of != 0 { a.note = FROM_EARLIER; return true }
+        if a.feeds[i].as_of != 0 { a.say(FROM_EARLIER, .Bad); return true }
         let known = a.variables(i, r)
         let args: Vec<str> = []
         for x in p.args { args.push(expand(x, known)) }
@@ -171,7 +171,7 @@ pub fn App.act_on_own(mut a: App, code: u32, ctrl: bool) -> bool {
     let .Some(r) = a.pages[top].table.selected(a.feeds[i].rows) else { return false }
     let row = a.feeds[i].rows[r].clone()
     let o = if contexts && (ctrl && code == 'd' || !ctrl && code == 'r') {
-        if row.name == a.context { a.note = "${row.name} is in use: go to another context first"; return true }
+        if row.name == a.context { a.say("${row.name} is in use: go to another context first", .Bad); return true }
         if ctrl { Offer { title: "Delete context ${row.name}?", lines: ["It goes from your kubeconfig. Its cluster is not touched."], verb: "Delete", danger: true, changes: false, session: run("kubectl", ["config", "delete-context", row.name.clone()], "deleted context ${row.name}") } }
         else {
             Offer {

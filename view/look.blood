@@ -1,0 +1,226 @@
+/// How everything looks. Every page takes its colours from here, by what they mean.
+///
+/// - Four levels of text: `Strong` is the thing itself (names, titles, headings), `Text` what is said
+///   about it, `Muted` what is the same everywhere (labels, ages, namespaces), and `line` is for marks
+///   that hold no words.
+/// - `Accent` is for what the user does: keys to press, what is typed, marked, matched or sorted by.
+///   Nothing else has it.
+/// - What is well looks like any other text. Only `Busy` and `Bad` have a colour, always along with a
+///   word that says the same; `Good` is for news and for being safe.
+/// - Four surfaces: the page is the data, the bar above and below it is about the page, `lit` is where
+///   the user is, and `float` lies on top. A surface knows which inks can be read on it, so inks of
+///   one are never put on another.
+/// - Text starts one column in, columns are two or more apart, and there are no boxes but the dialog's.
+namespace ekg.view
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Text, Strong, Muted, Accent, Good, Busy, Bad
+    /// The names and the plain values in YAML and JSON.
+    Key, Value
+    /// One of many pods, told apart by colour.
+    Pod { number: u64 }
+    /// A colour that a program chose for its own output.
+    Own { color: terminal.Color }
+}
+
+/// A ground and the inks that can be read on it.
+@derive(Copy)
+pub struct Surface {
+    pub ground: terminal.Color
+    priv text: terminal.Color, priv strong: terminal.Color, priv muted: terminal.Color, priv accent: terminal.Color
+    priv good: terminal.Color, priv busy: terminal.Color, priv bad: terminal.Color, priv key: terminal.Color, priv value: terminal.Color
+    /// The ground as a number, for the pods' colours.
+    priv under: u32
+    /// Tree branches, the scroll bar and the edges of a box.
+    pub line: terminal.Color
+}
+
+@derive(Copy)
+pub struct Look {
+    pub page: Surface, pub bar: Surface, pub lit: Surface, pub float: Surface
+    /// The name of the cluster, on the bar. Its `Strong` is the colour a skin has for it.
+    pub place: Surface
+}
+
+/// Text needs a contrast of 4.5 to be read. A little more, as 256 colours only come close.
+priv const LEGIBLE: f64 = 4.7
+
+/// From where on one ground can be told from another.
+priv const VISIBLE: f64 = 1.15
+
+/// What we take the terminal's own ground for until it tells.
+priv const DARK: u32 = 0x101318
+priv const LIGHT: u32 = 0xFFFFFF
+
+priv fn part(c: u32, shift: u32) -> f64 { ((c >> shift) & 255).to_f64() }
+
+/// `a` with a share of `b` in it.
+priv fn mix(a: u32, b: u32, share: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { out = out | ((part(a, shift) * (1.0 - share) + part(b, shift) * share + 0.5).to_u32() << shift) }
+    out
+}
+
+/// WCAG's relative luminance.
+priv fn luminance(c: u32) -> f64 {
+    let sum: f64 = 0.0
+    let parts: [(u32, f64); 3] = [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
+    for (shift, weight) in parts {
+        let v = part(c, shift) / 255.0
+        sum += weight * (if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+priv fn contrast(a: u32, b: u32) -> f64 {
+    let x = luminance(a) + 0.05
+    let y = luminance(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+priv fn is_light(ground: u32) -> bool { contrast(ground, 0x000000) > contrast(ground, 0xFFFFFF) }
+
+/// The colour, or the nearest to it on the way to black or white that can be read on `ground`.
+priv fn legible(c: u32, ground: u32) -> u32 {
+    let end: u32 = if is_light(ground) { 0x000000 } else { 0xFFFFFF }
+    for i in 0..10 {
+        let m = mix(c, end, i.to_f64() / 10.0)
+        if contrast(m, ground) >= LEGIBLE { return m }
+    }
+    end
+}
+
+priv fn inked(c: i32, otherwise: u32, ground: u32) -> terminal.Color { terminal.hex_color(legible(if c < 0 { otherwise } else { c.to_u32() }, ground)) }
+
+/// The inks of `c` on `ground`. `text` and `strong` differ from the page's where a skin says so.
+priv fn surface(c: ekg.settings.Colors, ground: u32, text: u32, strong: u32) -> Surface {
+    Surface {
+        ground: terminal.hex_color(ground), under: ground, text: terminal.hex_color(legible(text, ground)), strong: terminal.hex_color(legible(strong, ground))
+        muted: inked(c.muted, text, ground), accent: inked(c.accent, text, ground), good: inked(c.good, text, ground), busy: inked(c.busy, text, ground), bad: inked(c.bad, text, ground), key: inked(c.key, text, ground), value: inked(c.value, text, ground)
+        line: terminal.hex_color(mix(ground, text, 0.35))
+    }
+}
+
+/// The look for a skin's colours. `heard` is the terminal's own ground, once it has told us.
+pub fn Look.of(c: ekg.settings.Colors, heard: Option<u32>) -> Look {
+    let ground = if c.ground >= 0 { c.ground.to_u32() } else { heard ?? DARK }
+    let usual: u32 = if is_light(ground) { 0x2B3340 } else { 0xC8CED8 }
+    let text = if c.text < 0 { usual } else { c.text.to_u32() }
+    let strong = if c.strong < 0 { text } else { c.strong.to_u32() }
+    let page = surface(c, ground, text, strong)
+    if c.ground < 0 { page.ground = .Default }
+    // The terminal's own text is as good as ours on the terminal's own ground.
+    if c.ground < 0 && c.text < 0 { page.text = .Default }
+    if c.ground < 0 && c.strong < 0 { page.strong = .Default }
+    let select = if c.select < 0 { ground } else { c.select.to_u32() }
+    // Some skins give the cursor the page's own ground, where it could not be seen.
+    if contrast(select, ground) < VISIBLE { select = mix(ground, text, if is_light(ground) { 0.22 } else { 0.25 }) }
+    let on_select = if c.select_text < 0 { text } else { c.select_text.to_u32() }
+    let bar = surface(c, mix(ground, text, 0.08), text, strong)
+    Look {
+        page, bar, lit: surface(c, select, on_select, if c.select_text < 0 { strong } else { on_select })
+        float: surface(c, mix(ground, text, 0.12), text, strong), place: surface(c, mix(ground, text, 0.2), text, if c.place < 0 { strong } else { c.place.to_u32() })
+    }
+}
+
+/// Our own look on a terminal with this ground.
+pub fn Look.usual(heard: Option<u32>) -> Look { Look.of(if heard is .Some(g) && is_light(g) { ekg.settings.Colors.light() } else { ekg.settings.Colors {} }, heard) }
+
+pub fn Surface.color(s: Surface, t: Tone) -> terminal.Color {
+    match t {
+        .Text => s.text, .Strong => s.strong, .Muted => s.muted, .Accent => s.accent, .Good => s.good, .Busy => s.busy, .Bad => s.bad, .Key => s.key, .Value => s.value
+        .Pod { number } => {
+            let colors: [u32; 8] = [0x5EEAD4, 0xFBBF77, 0xC4B5FD, 0x86EFAC, 0xF9A8D4, 0x93C5FD, 0xFDE68A, 0xFCA5A5]
+            terminal.hex_color(legible(colors[number % 8], s.under))
+        }
+        .Own { color } => if color == .Default { s.text } else { color }
+    }
+}
+
+pub fn Surface.ink(s: Surface, t: Tone) -> terminal.Style { terminal.style_fg_bg(s.color(t), s.ground) }
+pub fn Surface.bold(s: Surface, t: Tone) -> terminal.Style { terminal.style_full(s.color(t), s.ground, terminal.ATTR_BOLD) }
+/// What a pattern matched.
+pub fn Surface.found(s: Surface) -> terminal.Style { terminal.style_full(s.color(.Accent), s.ground, terminal.attr_with(terminal.ATTR_BOLD, terminal.ATTR_UNDERLINE)) }
+/// Words on a ground of their own: where a search is, and the button that Enter presses.
+pub fn Surface.block(s: Surface, t: Tone) -> terminal.Style { terminal.style_full(terminal.hex_color(s.under), s.color(t), terminal.ATTR_BOLD) }
+pub fn Surface.rule(s: Surface) -> terminal.Style { terminal.style_fg_bg(s.line, s.ground) }
+
+/// Lays the surface over some rows and columns.
+pub fn Surface.lay(s: Surface, mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64) { terminal.clear_rect(mut g, terminal.rect(x, y, w, h), s.ink(.Text)) }
+
+/// How a state is written.
+pub fn tone_of(h: ekg.kube.Health) -> Tone { match h { .Good => .Text, .Busy => .Busy, .Bad => .Bad, .Done => .Muted } }
+
+/// Starts a page: an empty screen on the page's ground.
+pub fn Look.begin(l: Look, mut g: terminal.Grid) {
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    if l.page.ground != .Default { l.page.lay(mut g, 0, 0, g.cols, g.rows) }
+}
+
+/// Without colours, what lies on a ground of its own is reversed instead. The bars and boxes are not:
+/// their place tells what they are.
+pub fn Look.reverse_lit(l: Look, mut g: terminal.Grid) {
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            let s = terminal.cell_style(g, x, y)
+            if s.bg == .Default || s.bg == l.page.ground || s.bg == l.bar.ground || s.bg == l.float.ground || terminal.cell_width(g, x, y) == 0 { continue }
+            let _ = terminal.put_str(mut g, x, y, terminal.cell_text(g, x, y), terminal.style_full(s.fg, s.bg, terminal.attr_with(s.attr, terminal.ATTR_REVERSE)))
+        }
+    }
+}
+
+/// Where the screen is in something longer than itself, on the last column of `rows` rows from `y`:
+/// it shows `seen` of `all` from `first` on.
+pub fn Surface.scroll_bar(s: Surface, mut g: terminal.Grid, y: u64, rows: u64, first: u64, seen: u64, all: u64) { s.scroll_bar_at(mut g, g.cols - 1, y, rows, first, seen, all) }
+
+pub fn Surface.scroll_bar_at(s: Surface, mut g: terminal.Grid, x: u64, y: u64, rows: u64, first: u64, seen: u64, all: u64) {
+    if rows < 3 || all <= seen { return }
+    let size = std.num.clamp<u64>(rows * seen / all, 1, rows - 2)
+    // The ends are for the ends alone, so that a bar at the bottom means there is no more.
+    let room = rows - size
+    let last = all - seen
+    let at = if first == 0 { 0 } else if first >= last { room } else { std.num.clamp<u64>(first * room / last, 1, room - 1) }
+    for i in 0..size { let _ = terminal.put_str(mut g, x, y + at + i, "▐", terminal.style_fg_bg(s.line, terminal.cell_style(g, x, y + at + i).bg)) }
+}
+
+/// Says why a page is empty, and what to do about it.
+pub fn Look.say_empty(l: Look, mut g: terminal.Grid, y: u64, what: str, next: str) {
+    if y + 1 >= g.rows || g.cols < 3 { return }
+    let _ = terminal.put_str_fit(mut g, 1, y, g.cols - 2, what, l.page.ink(.Text), .Right)
+    if y + 2 < g.rows { let _ = terminal.put_str_fit(mut g, 1, y + 1, g.cols - 2, next, l.page.ink(.Muted), .Right) }
+}
+
+test "whatever a skin says, text can be read on every surface" {
+    let skins: Vec<ekg.settings.Colors> = [
+        ekg.settings.Colors {}, ekg.settings.Colors.light()
+        // Grey on grey, and K9s's stock cursor.
+        ekg.settings.Colors { ground: 0x202020, text: 0x303030, muted: 0x282828 }
+        ekg.settings.Colors { ground: 0x000000, text: 0x1E90FF, select: 0x5FD7D7, select_text: 0x000000, bad: 0xFF4500 }
+        ekg.settings.Colors { ground: 0xFBF1C7, text: 0x3C3735, muted: 0xBDAD93, busy: 0xD79920, select: 0xEBDBB2 }
+    ]
+    for c in skins {
+        for heard in [0xFFFFFFu32, 0x000000, 0x808080] {
+            let l = Look.of(c, .Some(heard))
+            for s in [l.page, l.bar, l.lit, l.float] {
+                for t in [Tone.Text, .Strong, .Muted, .Accent, .Good, .Busy, .Bad, .Key, .Value, .Pod { number: 6 }] {
+                    if s.color(t) is .Rgb { r, g, b } { assert contrast((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), s.under) >= 4.5 }
+                }
+            }
+        }
+    }
+    // The cursor of a skin that hides it.
+    let hidden = Look.of(ekg.settings.Colors { ground: 0xFDF6E3, text: 0x657B83, select: 0xFDF6E3 }, .None)
+    assert contrast(hidden.lit.under, 0xFDF6E3) > VISIBLE
+    assert contrast(0x000000, 0xFFFFFF) > 20.9 && mix(0x000000, 0xFFFFFF, 0.5) == 0x808080 && is_light(0xFBF1C7) && !is_light(0x2F4F4F)
+}
+
+test "the scroll bar touches an end only when there is no more" {
+    let l = Look.usual(.None)
+    for (first, top, bottom) in [(0u64, true, false), (1, false, false), (89, false, false), (90, false, true)] {
+        let g = terminal.new_grid(4, 10)
+        l.page.scroll_bar(mut g, 0, 10, first, 10, 100)
+        assert (terminal.cell_text(g, 3, 0) == "▐") == top && (terminal.cell_text(g, 3, 9) == "▐") == bottom
+    }
+}

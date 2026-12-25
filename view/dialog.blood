@@ -162,8 +162,6 @@ priv fn wrap(line: str, w: u64) -> Vec<str> {
     out
 }
 
-priv fn dialog_ground() -> terminal.Color { terminal.hex_color(0x1B2130) }
-
 /// The rows that are always there: title, blank, text, blank, fields, blank or the problem, buttons,
 /// blank, border.
 priv fn Dialog.frame_rows(d: Dialog, w: u64) -> u64 { 6 + d.fields.len() + if d.fields.is_empty() || d.lines.is_empty() && !d.is_long(w) { 0 } else { 1 } }
@@ -173,20 +171,37 @@ priv fn Dialog.is_long(d: Dialog, w: u64) -> bool { d.title.str_width() + 2 > w 
 
 priv fn dialog_width(cols: u64) -> u64 { if cols - 4 > 76 { 76 } else { cols - 4 } }
 
-/// Whether all of it that matters can be seen in a terminal of this size. What cannot be seen must
-/// not be agreed to.
+/// Whether all of it that matters can be seen in a terminal of this size: the question to its end, and
+/// at least how much more there is to its text. What cannot be seen must not be agreed to.
 pub fn Dialog.fits(d: Dialog, cols: u64, rows: u64) -> bool {
     if cols < 30 || rows < 8 { return false }
     let w = dialog_width(cols)
-    rows >= d.frame_rows(w) + if d.lines.is_empty() && !d.is_long(w) { 0 } else { 1 }
+    rows >= d.frame_rows(w) + if d.is_long(w) { wrap(d.title, w - 4).len() } else { 0 } + if d.lines.is_empty() { 0 } else { 1 }
 }
 
 /// Whether it asks for something, rather than telling.
 pub fn Dialog.is_question(d: Dialog) -> bool { !d.verb.is_empty() }
 
-pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, p: Palette) {
+/// The keys that work where the keyboard is.
+priv fn Dialog.hints(d: Dialog) -> Vec<Hint> {
+    if d.verb.is_empty() { return [hint("Esc", "close")] }
+    let (cancel, _) = d.buttons()
+    let out: Vec<Hint> = []
+    if d.focus < d.fields.len() {
+        match d.fields[d.focus].kind { .Choice => out.push(hint("← →", "change")), .Check => out.push(hint("Space", "tick")), _ => {} }
+        out.push(hint("Tab", "next"))
+        if !d.danger { out.push(hint("Enter", std.text.ascii_lower_str(d.verb))) }
+    } else {
+        out.push(hint("← →", "choose"))
+        out.push(hint("Enter", if d.focus == cancel { "cancel" } else { std.text.ascii_lower_str(d.verb) }))
+        if !d.fields.is_empty() { out.push(hint("↑", "options")) } else if d.focus == cancel { out.push(hint("y", std.text.ascii_lower_str(d.verb))) }
+    }
+    out
+}
+
+pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, l: Look) {
     if g.rows < 8 || g.cols < 30 { return }
-    let ground = dialog_ground()
+    let box = l.float
     let w = dialog_width(g.cols)
     let inner = w - 4
     let text: Vec<str> = if d.is_long(w) { wrap(d.title, inner) } else { [] }
@@ -202,14 +217,11 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, p: Palette) {
     if h > g.rows { h = g.rows }
     let x = (g.cols - w) / 2
     let y = (g.rows - h) / 3
-    let edge = terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground)
-    let plain = terminal.style_fg_bg(p.text, ground)
-    let muted = terminal.style_fg_bg(p.muted, ground)
-    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), plain)
-    terminal.draw_box(mut g, terminal.rect(x, y, w, h), .Rounded, edge)
-    let _ = terminal.put_str_clipped(mut g, x + 2, y, inner, " ${d.title} ", terminal.style_full(p.strong, ground, terminal.ATTR_BOLD))
+    box.lay(mut g, x, y, w, h)
+    terminal.draw_box(mut g, terminal.rect(x, y, w, h), .Rounded, if d.danger { box.ink(.Bad) } else { box.rule() })
+    let _ = terminal.put_str_clipped(mut g, x + 2, y, inner, " ${d.title} ", box.bold(.Strong))
     let at = y + 2
-    for line in text { let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, line, plain); at += 1 }
+    for line in text { let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, line, box.ink(.Text)); at += 1 }
     if !d.fields.is_empty() && !text.is_empty() { at += 1 }
 
     let label_w: u64 = 0
@@ -218,43 +230,50 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, p: Palette) {
     terminal.hide_cursor(mut g)
     for i in 0..d.fields.len() {
         let f: view Field = d.fields[i]
-        let on = i == d.focus
-        let back = if on { p.select } else { ground }
-        let ink = terminal.style_fg_bg(if on { p.strong } else { p.text }, back)
+        let on = if i == d.focus { l.lit } else { box }
         if f.kind is .Check {
-            let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, "${if f.on { "[x]" } else { "[ ]" }} ${f.label}", ink)
+            on.lay(mut g, x + 2, at, inner, 1)
+            let next = terminal.put_str(mut g, x + 2, at, if f.on { "[x]" } else { "[ ]" }, if f.on { on.bold(.Accent) } else { on.ink(.Muted) })
+            let _ = terminal.put_str_clipped(mut g, next + 1, at, x + w - 3 - next, f.label, on.ink(if i == d.focus { .Strong } else { .Text }))
         } else {
-            let _ = terminal.put_str_clipped(mut g, x + 2, at, label_w, f.label, muted)
+            let _ = terminal.put_str_clipped(mut g, x + 2, at, label_w, f.label, box.ink(.Muted))
             let left = x + 4 + label_w
             let wide = x + w - 2 - left
-            terminal.clear_rect(mut g, terminal.rect(left, at, wide, 1), ink)
+            on.lay(mut g, left, at, wide, 1)
             if f.kind is .Choice {
+                let many = f.options.len() > 1
+                let tally = if many { "${f.pick + 1} of ${f.options.len()}" } else { "" }
                 let shown = if f.pick < f.options.len() { f.options[f.pick].clone() } else { "" }
-                let tally = if f.options.len() > 1 { "< ${f.pick + 1}/${f.options.len()} > " } else { "" }
-                let next = terminal.put_str(mut g, left, at, tally, terminal.style_fg_bg(p.accent, back))
-                let _ = terminal.put_str_fit(mut g, next, at, left + wide - next, shown, ink, .Middle)
+                // What is picked matters more than how many there are.
+                if many && shown.str_width() + tally.len() + 6 > wide { tally = "" }
+                let next = if many { terminal.put_str(mut g, left, at, "‹ ", on.bold(.Accent)) } else { left }
+                let rest = left + wide - next
+                let spare = if !many { 0 } else if tally.is_empty() { 2 } else { tally.len() + 4 }
+                next = terminal.put_str(mut g, next, at, ui.tokens.fit(shown, if rest > spare { rest - spare } else { 1 }, .Right), on.ink(.Strong))
+                if many { let _ = terminal.put_str(mut g, next, at, " ›", on.bold(.Accent)); let _ = terminal.put_str(mut g, left + wide - tally.len(), at, tally, on.ink(.Muted)) }
             } else {
                 // Keep the caret in sight when the value is longer than the box.
                 let from: u64 = 0
                 while f.text[from..f.caret].str_width() + 1 > wide { from += 1; while !f.text.is_char_boundary(from) { from += 1 } }
-                let _ = terminal.put_str_clipped(mut g, left, at, wide, f.text[from..f.text.len()], ink)
-                if on { terminal.set_cursor(mut g, left + f.text[from..f.caret].str_width(), at, true) }
+                let _ = terminal.put_str_clipped(mut g, left, at, wide, f.text[from..f.text.len()], on.ink(.Strong))
+                if i == d.focus { terminal.set_cursor(mut g, left + f.text[from..f.caret].str_width(), at, true) }
+                else if f.text.is_empty() { let _ = terminal.put_str(mut g, left, at, "-", on.ink(.Muted)) }
             }
         }
         at += 1
     }
     at += 1
-    if !d.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, x + 2, at - 1, inner, d.problem, terminal.style_fg_bg(p.bad, ground)) }
+    if !d.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, x + 2, at - 1, inner, d.problem, box.bold(.Bad)) }
     let no = if d.verb.is_empty() { " Close " } else { " Cancel " }
     let yes = " ${d.verb} "
     let start = x + w - 2 - no.str_width() - if d.verb.is_empty() { 0 } else { yes.str_width() + 1 }
-    let lit = terminal.style_full(p.strong, p.select, terminal.ATTR_BOLD)
+    paint_keys(mut g, box, x + 2, at, start - 2, d.hints())
+    if d.verb.is_empty() { let _ = terminal.put_str(mut g, start, at, no, box.block(.Accent)); return }
     let (cancel, verb) = d.buttons()
-    if d.verb.is_empty() { let _ = terminal.put_str(mut g, start, at, no, lit); return }
-    let hot = if d.danger { terminal.style_full(terminal.hex_color(0x2B1111), p.bad, terminal.ATTR_BOLD) } else { lit }
     let (no_at, yes_at) = if cancel < verb { (start, start + no.str_width() + 1) } else { (start + yes.str_width() + 1, start) }
-    let _ = terminal.put_str(mut g, no_at, at, no, if d.focus == cancel { lit } else { muted })
-    let _ = terminal.put_str(mut g, yes_at, at, yes, if d.focus == verb { hot } else { terminal.style_fg_bg(if d.danger { p.bad } else { p.accent }, ground) })
+    let _ = terminal.put_str(mut g, no_at, at, no, if d.focus == cancel { box.block(.Accent) } else { box.ink(.Text) })
+    let tone: Tone = if d.danger { .Bad } else { .Accent }
+    let _ = terminal.put_str(mut g, yes_at, at, yes, if d.focus == verb { box.block(tone) } else { box.ink(tone) })
 }
 
 priv fn type_key(mut d: Dialog, code: u32) -> Answer { d.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
@@ -278,7 +297,7 @@ test "a question that cannot be shown whole does not fit" {
     assert !d.fits(80, 7) && d.fits(80, 8)
     // A long name needs lines of its own.
     d.title = "Delete pod ${"n".repeat(90)}?"
-    assert !d.fits(80, 9) && d.fits(80, 10)
+    assert !d.fits(80, 11) && d.fits(80, 12)
 }
 
 test "typing replaces a filled-in value, moving first edits it" {

@@ -42,6 +42,13 @@ pub struct Table {
     priv sieve: Sieve = Sieve {}
     /// How many rows belong here, before the filter.
     priv total: u64 = 0
+    /// What the title calls rows that are neither well nor failing; empty when it is not to count them.
+    pub unsettled: str = "busy"
+    /// How many of the rows shown are in each state.
+    priv good: u64 = 0
+    priv busy: u64 = 0
+    priv bad: u64 = 0
+    priv done: u64 = 0
     /// Columns after the name scrolled out to the left, in the wide view.
     priv skip: u64 = 0
     /// The wide view did not fit.
@@ -60,6 +67,10 @@ pub struct Table {
     /// The name of the row to start on, until it arrives or the user moves.
     priv sought: str = ""
     priv page: u64 = 20
+    /// The widest each column has been, and for which way of showing the table, so that columns do not
+    /// jump about while the user scrolls.
+    priv widest: Vec<u64> = []
+    priv widest_for: str = ""
     /// Objects picked for the next action, by `row_id`, and the last one picked by hand.
     priv marks: Set<str> = Set.new()
     priv marked_last: str = ""
@@ -67,21 +78,6 @@ pub struct Table {
 
 @derive(Copy, Eq, Show)
 pub enum Act { Nothing, Repaint, Quit }
-
-@derive(Copy)
-priv struct Palette {
-    text: terminal.Color, strong: terminal.Color, muted: terminal.Color, accent: terminal.Color, select: terminal.Color
-    good: terminal.Color, busy: terminal.Color, bad: terminal.Color
-}
-
-priv fn shade(c: i32) -> terminal.Color { if c < 0 { .Default } else { terminal.hex_color(c.to_u32()) } }
-
-priv fn palette(c: ekg.settings.Colors) -> Palette {
-    Palette {
-        text: shade(c.text), strong: shade(c.strong), muted: shade(c.muted), accent: shade(c.accent), select: shade(c.select)
-        good: shade(c.good), busy: shade(c.busy), bad: shade(c.bad)
-    }
-}
 
 pub fn Table.new(title: str) -> Table { Table { title: title.clone() } }
 
@@ -295,6 +291,10 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
     t.sieve.read(t.filter)
     t.order.clear()
     t.total = 0
+    t.good = 0
+    t.busy = 0
+    t.bad = 0
+    t.done = 0
     t.ageless = !rows.is_empty() && (for r in rows { if r.created != 0 { break false } } else { true })
     let line = ""
     let starts: Vec<u64> = []
@@ -307,6 +307,8 @@ pub fn Table.arrange(mut t: Table, rows: Vec<ekg.kube.Row>) {
             if !t.sieve.keeps(line, head) { continue }
         }
         t.order.push(i)
+        // In a tree, what a pod stands on is there but does nothing.
+        match rows[i].health { .Good => t.good += 1, .Busy => t.busy += 1, .Bad => t.bad += 1, .Done => if rows[i].branch.is_empty() { t.done += 1 } }
     }
     let (key, falling) = t.sorting()
     let by: By = if key == 0 { if t.ordered { .Given } else { .Place } } else if key == 1 { .Namespace } else if key == 2 { .Name } else if key == t.columns.len() + 3 { .Age }
@@ -448,27 +450,9 @@ pub fn age_text(seconds: i64) -> str {
     "${d / 365}y${d % 365}d"
 }
 
-/// Everything a frame needs that the table does not own.
-pub struct Frame {
-    pub context: str
-    pub state: ekg.kube.FeedState
-    pub problem: str
-    /// When these rows were true, as `Feed.as_of` says it.
-    pub as_of: i64 = 0
-    pub now: i64
-    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
-    pub limits: ekg.settings.Limits = ekg.settings.Limits {}
-    /// The keys worth knowing on a table, for the bottom line; a text brings its own.
-    pub hints: Vec<Hint> = []
-    /// The way here, at the end of the bottom line. Empty for none.
-    pub crumbs: str = ""
-    /// Columns at the end of the bottom line that a message is about to cover.
-    pub taken: u64 = 0
-    /// Without the bottom line, unless something is typed there.
-    pub bare: bool = false
-}
-
 priv const GAP: u64 = 2
+/// How far apart columns go when there is room. Further, and a row is hard to follow.
+priv const AIRY: u64 = 5
 
 /// A cell whose text is the time since a moment, or a number of seconds, reads as an age.
 priv fn readable(s: str, sense: ekg.kube.Sense, now: i64) -> str {
@@ -515,22 +499,6 @@ priv fn Table.is_right(t: Table, k: u64) -> bool {
     k == t.columns.len() + 2 || k > 1 && t.columns[k - 2].right
 }
 
-/// The most that is added to a column on a wide screen: further apart, a row is hard to follow.
-priv const SPREAD: u64 = 24
-
-/// The top line of every page: what it shows, how much, what is wrong, and which cluster.
-priv fn paint_header(mut g: terminal.Grid, p: Palette, title: str, tally: str, f: Frame) {
-    let muted = terminal.style_fg(p.muted)
-    let x = terminal.put_str(mut g, 1, 0, title, terminal.style_full(p.strong, .Default, terminal.ATTR_BOLD))
-    x = terminal.put_str(mut g, x + 1, 0, tally, terminal.style_fg(p.accent))
-    let (note, tone) = if !f.problem.is_empty() { (f.problem.clone(), p.bad) } else {
-        match f.state { .Live => ("", p.muted), .Loading => (if f.as_of > 0 { "as of ${age_text(f.now - f.as_of)} ago, loading" } else { "loading" }, p.busy), .Stale => ("disconnected", p.bad) }
-    }
-    if x + 2 < g.cols { let _ = terminal.put_str_clipped(mut g, x + 2, 0, g.cols - x - 2, note, terminal.style_fg(tone)) }
-    let where_len = f.context.str_width()
-    if x + note.str_width() + where_len + 5 < g.cols { let _ = terminal.put_str(mut g, g.cols - where_len - 1, 0, f.context, muted) }
-}
-
 /// Narrows the widest of some columns until everything fits, none below `floor` or its title.
 priv fn take_from(mut widths: Vec<u64>, which: Vec<u64>, floor: u64, mut total: u64, cols: u64, titles: Vec<str>) {
     while total > cols {
@@ -547,17 +515,97 @@ priv fn take_from(mut widths: Vec<u64>, which: Vec<u64>, floor: u64, mut total: 
     }
 }
 
+/// Gives up columns, then the ends of cells, until a table that is not in the wide view fits. Answers
+/// whether anything had to be cut short.
+priv fn Table.squeeze(t: Table, mut widths: Vec<u64>, mut total: u64, cols: u64, titles: Vec<str>) -> bool {
+    let count = widths.len()
+    let elastic = t.elastic()
+    let wordy = t.is_wordy()
+    // What the narrow view shortens, apart from the name and the column a row is about: words, not
+    // numbers and not a status.
+    let others: Vec<u64> = if t.show_namespace { [0] } else { [] }
+    for k in 0..t.columns.len() { if k + 2 != elastic && !t.columns[k].right && !t.columns[k].tone { others.push(k + 2) } }
+    // A list of ports or addresses may be endless, and must not cost other columns their place.
+    take_from(mut widths, others, 40, mut total, cols, titles)
+    if elastic > 1 { take_from(mut widths, [elastic], 45, mut total, cols, titles) }
+    for spare in [true, false] {
+        for k in 0..t.columns.len() {
+            let i = count - 2 - k
+            if total > cols && widths[i] > 0 && t.columns[i - 2].optional && t.columns[i - 2].spare == spare { total -= widths[i] + GAP; widths[i] = 0 }
+        }
+    }
+    // An event's age says no more than when it was last seen.
+    if wordy && total > cols && t.places.is_empty() && widths[count - 1] > 0 { total -= widths[count - 1] + GAP; widths[count - 1] = 0 }
+    if total <= cols { return false }
+    for floor in [20u64, 14] {
+        take_from(mut widths, others, floor, mut total, cols, titles)
+        if elastic > 1 { take_from(mut widths, [elastic], 2 * floor - 12, mut total, cols, titles) }
+    }
+    if !wordy {
+        // An IPv4 address is never cut before a list is.
+        let lists: Vec<u64> = []
+        for k in others { if widths[k] > 0 && !t.columns[std.num.max<u64>(k, 2) - 2].title.ends_with("-IP") { lists.push(k) } }
+        take_from(mut widths, lists, 9, mut total, cols, titles)
+        if elastic > 1 { take_from(mut widths, [elastic], 10, mut total, cols, titles) }
+    }
+    for floor in [30u64, 16] { take_from(mut widths, [1], floor, mut total, cols, titles) }
+    // Half an age is worse than none.
+    if total > cols && t.places.is_empty() && widths[count - 1] > 0 { total -= widths[count - 1] + GAP; widths[count - 1] = 0 }
+    let every: Vec<u64> = []
+    for k in 0..count { every.push(k) }
+    take_from(mut widths, every, 8, mut total, cols, [])
+    true
+}
+
+/// Whether the table is about a column of sentences.
+priv fn Table.is_wordy(t: Table) -> bool { let e = t.elastic(); e > 1 && t.columns.len() > e - 2 && t.columns[e - 2].flex }
+
+priv fn total_of(widths: Vec<u64>) -> u64 {
+    let total: u64 = 1
+    for w in widths { if w > 0 { total += w + GAP } }
+    total
+}
+
+/// How much there is and how it is doing, the worst first.
+priv fn Table.tally(t: Table) -> Vec<(str, Tone)> {
+    let shown = t.order.len()
+    // Of a page that sums up others, the number of rows says nothing.
+    if t.unsettled.is_empty() && shown == t.total && t.marks.is_empty() { return [] }
+    let out: Vec<(str, Tone)> = [(if shown == t.total { "$shown" } else { "$shown of ${t.total}" }, .Strong)]
+    if !t.marks.is_empty() { out.push(("${t.marks.len()} marked", .Accent)) }
+    let told = !t.unsettled.is_empty() && (for c in t.columns { if c.tone { break true } } else { false })
+    if !told { return out }
+    if t.bad > 0 { out.push(("${t.bad} failing", .Bad)) }
+    if t.busy > 0 { out.push(("${t.busy} ${t.unsettled}", .Busy)) }
+    if t.good > 0 && t.unsettled == "busy" { out.push((if t.good == shown { if shown > 1 { "all ok" } else { "ok" } } else { "${t.good} ok" }, .Muted)) }
+    if t.done > 0 { out.push(("${t.done} finished", .Muted)) }
+    out
+}
+
+/// A share drawn as a bar. Of a kind, what has a problem stands out from what is well; of usage, what is
+/// in use from what is free.
+priv fn paint_share(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, tone: Tone, on: Surface) {
+    let words = s.find(" ") ?? s.len()
+    if w < s.str_width() && words < s.len() {
+        // The front of a bar would look like a full one.
+        let _ = terminal.put_str_fit(mut g, x, y, w, s[words + 1..s.len()], if tone == Tone.Bad { on.bold(tone) } else { on.ink(tone) }, .Right)
+        return
+    }
+    let rest = s.find("□") ?? s.find("·") ?? words
+    let of_kind = s[rest..words].starts_with("□")
+    let at = terminal.put_str_range(mut g, x, y, w, s, 0, rest, on.ink(if of_kind || tone == Tone.Text { .Muted } else { tone }))
+    at = terminal.put_str_range(mut g, at, y, x + w - at, s, rest, words, if of_kind { on.ink(tone) } else { on.rule() })
+    let _ = terminal.put_str_range(mut g, at, y, x + w - at, s, words, s.len(), if tone == Tone.Bad { on.bold(tone) } else { on.ink(tone) })
+}
+
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
-    let p = palette(f.colors)
-    let none: terminal.Color = .Default
-    terminal.clear(mut g)
-    terminal.hide_cursor(mut g)
+    let l = f.look
+    l.begin(mut g)
     if g.rows < 5 || g.cols < 20 { return }
     let bare = f.bare && !t.typing && t.filter.is_empty()
     t.page = if bare { g.rows - 2 } else { g.rows - 3 }
     t.now = f.now
     follow(mut t)
-    let muted = terminal.style_fg(p.muted)
     let end = t.scroll + t.page
     if end > t.order.len() { end = t.order.len() }
 
@@ -570,76 +618,64 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     if sorted > 0 { titles[sorted - 1].push(if falling { "↓" } else { "↑" }) }
     let cells: Vec<Vec<str>> = []
     let widths: Vec<u64> = []
+    let is_tree = false
     for title in titles { widths.push(title.str_width()) }
     for i in t.scroll..end {
         let line: Vec<str> = []
+        let r: view ekg.kube.Row = rows[t.order[i]]
+        if !r.branch.is_empty() { is_tree = true }
         for k in 0..count {
-            let s = readable(t.cell_text(rows[t.order[i]], k, f.now), t.sense(k), f.now)
-            let w = s.str_width() + if k == 1 { rows[t.order[i]].branch.str_width() } else { 0 }
+            let s = readable(t.cell_text(r, k, f.now), t.sense(k), f.now)
+            let w = s.str_width() + if k == 1 { r.branch.str_width() } else { 0 }
             if w > widths[k] { widths[k] = w }
             line.push(move s)
         }
         cells.push(move line)
     }
-    let total: u64 = 1
     let behind = t.skip
     let across = t.across()
     for k in across {
         let away = k > 1 && k < count - 1 && behind > 0 && t.is_shown(k)
         if away { behind -= 1 }
-        if t.is_shown(k) && !away { total += widths[k] + GAP } else { widths[k] = 0 }
+        if !t.is_shown(k) || away { widths[k] = 0 }
     }
     let elastic = t.elastic()
-    let wordy = elastic > 1 && t.columns.len() > elastic - 2 && t.columns[elastic - 2].flex
-    // What the narrow view shortens, apart from the name and the column a row is about: words, not
-    // numbers and not a status.
-    let others: Vec<u64> = if t.show_namespace { [0] } else { [] }
-    for k in 0..t.columns.len() { if k + 2 != elastic && !t.columns[k].right && !t.columns[k].tone { others.push(k + 2) } }
-    if !t.wide {
-        // A list of ports or addresses may be endless, and must not cost other columns their place.
-        take_from(mut widths, others, 40, mut total, g.cols, titles)
-        if elastic > 1 { take_from(mut widths, [elastic], 45, mut total, g.cols, titles) }
+    let way = "${g.cols} $count ${t.wide} ${t.skip} ${t.troubled} ${t.filter}"
+    let steady = widths.clone()
+    if way == t.widest_for && t.widest.len() == count {
+        // A sentence is as long as it is; the columns before it are what must not move.
+        for k in 0..count { if widths[k] > 0 && !(t.is_wordy() && k == elastic) { steady[k] = std.num.max<u64>(widths[k], t.widest[k]) } }
     }
+    let total = total_of(steady)
     // The wide view keeps everything and scrolls; the other gives up what matters least.
-    for spare in [true, false] {
-        for k in 0..t.columns.len() {
-            let i = count - 2 - k
-            if !t.wide && total > g.cols && widths[i] > 0 && t.columns[i - 2].optional && t.columns[i - 2].spare == spare { total -= widths[i] + GAP; widths[i] = 0 }
+    if !t.wide {
+        t.widest = steady.clone()
+        if t.squeeze(mut steady, mut total, g.cols, titles) && !t.is_wordy() {
+            // Too tight to remember anything.
+            t.widest = widths.clone()
+            steady = widths.clone()
+            total = total_of(steady)
+            let _ = t.squeeze(mut steady, mut total, g.cols, titles)
         }
-    }
-    // An event's age says no more than when it was last seen.
-    if wordy && !t.wide && total > g.cols && t.places.is_empty() && widths[count - 1] > 0 { total -= widths[count - 1] + GAP; widths[count - 1] = 0 }
+    } else { t.widest = steady.clone() }
+    t.widest_for = move way
+    widths = move steady
     t.cut_off = t.wide && total > g.cols
-    // One column takes what is spare; what is missing comes from the names last.
-    if total < g.cols { widths[elastic] += std.num.min<u64>(g.cols - total, SPREAD) } else if !t.wide {
-        for floor in [20u64, 14] {
-            take_from(mut widths, others, floor, mut total, g.cols, titles)
-            if elastic > 1 { take_from(mut widths, [elastic], 2 * floor - 12, mut total, g.cols, titles) }
-        }
-        if !wordy {
-            // An IPv4 address is never cut before a list is.
-            let lists: Vec<u64> = []
-            for k in others { if widths[k] > 0 && !t.columns[std.num.max<u64>(k, 2) - 2].title.ends_with("-IP") { lists.push(k) } }
-            take_from(mut widths, lists, 9, mut total, g.cols, titles)
-            if elastic > 1 { take_from(mut widths, [elastic], 10, mut total, g.cols, titles) }
-        }
-        for floor in [30u64, 16] { take_from(mut widths, [1], floor, mut total, g.cols, titles) }
-        let every: Vec<u64> = []
-        for k in 0..count { every.push(k) }
-        take_from(mut widths, every, 8, mut total, g.cols, [])
-    }
+    // What is spare goes between the columns, so that none is torn from the rest.
+    let shown: u64 = 0
+    for w in widths { if w > 0 { shown += 1 } }
+    let gap = GAP + if total < g.cols && shown > 1 { std.num.min<u64>((g.cols - total) / (shown - 1), AIRY - GAP) } else { 0 }
 
-    let tally = if t.filter.is_empty() && !t.troubled { "${t.total}" } else { "${t.order.len()} of ${t.total}${if t.troubled { " with problems" } else { "" }}" }
-    if !t.marks.is_empty() { tally.push(", ${t.marks.len()} marked") }
-    paint_header(mut g, p, t.title, tally, f)
-
+    // How many there are is not known before they came.
+    paint_header(mut g, f, t.title, if t.total == 0 && !(f.state is .Live && f.problem.is_empty()) { [] } else { t.tally() })
+    if !cells.is_empty() { l.bar.lay(mut g, 0, 1, g.cols, 1) }
     let col: u64 = 1
     for k in across {
-        if widths[k] == 0 || col >= g.cols { continue }
+        if widths[k] == 0 || col >= g.cols || cells.is_empty() { continue }
         let title: view str = titles[k]
-        let shift: u64 = if t.is_right(k) { widths[k] - title.str_width() } else { 0 }
-        let _ = terminal.put_str_clipped(mut g, col + shift, 1, widths[k], title, if k + 1 == sorted { terminal.style_fg(p.accent) } else { muted })
-        col += widths[k] + GAP
+        let shift: u64 = if t.is_right(k) && title.str_width() < widths[k] { widths[k] - title.str_width() } else { 0 }
+        let _ = terminal.put_str_clipped(mut g, col + shift, 1, widths[k], title, if k + 1 == sorted { l.bar.bold(.Accent) } else { l.bar.ink(.Muted) })
+        col += widths[k] + gap
     }
 
     let line = ""
@@ -647,52 +683,71 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     for i in 0..cells.len() {
         let y = i + 2
         let r: view ekg.kube.Row = rows[t.order[t.scroll + i]]
-        let on = t.scroll + i == t.cursor
         let marked = !t.marks.is_empty() && t.marks.contains(row_id(r))
-        let ground = if on { p.select } else { none }
-        if on { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
-        let tone = match r.health { .Good => p.good, .Busy => p.busy, .Bad => p.bad, .Done => p.muted }
-        if marked { let _ = terminal.put_str(mut g, 0, y, "▌", terminal.style_fg_bg(p.accent, ground)) }
+        let on = if t.scroll + i == t.cursor { l.lit } else { l.page }
+        if t.scroll + i == t.cursor { on.lay(mut g, 0, y, g.cols, 1) }
+        if marked { let _ = terminal.put_str(mut g, 0, y, "▌", on.ink(.Accent)) }
         let spans: Vec<(u64, u64)> = []
         if !t.sieve.is_open() { let head = write_line(mut line, mut starts, r); spans = t.sieve.spans(line, head) }
         let at: u64 = 1
         for k in across {
             let w = widths[k]
             if w == 0 || at >= g.cols { continue }
-            let s = cells[i][k].clone()
-            let ink = if k == 1 { if marked { p.accent } else { p.strong } } else if k > 1 && k < count - 1 && t.columns[k - 2].tone { tone } else if k == 0 || k == count - 1 { p.muted } else { heat(t.columns[k - 2], s, f.limits, p) }
+            // Under its parent, a row of a tree is in the parent's namespace.
+            if k == 0 && i > 0 && !r.branch.is_empty() && spans.is_empty() { at += w + gap; continue }
+            let s = std.mem.take(mut cells[i][k])
+            let tone: Tone = if k > 1 && k < count - 1 { t.tone_at(k - 2, r, s, f.limits) } else if k != 1 { Tone.Muted } else if marked { .Accent } else if r.branch.is_empty() { .Strong } else if r.health is .Done { .Muted } else { .Text }
+            if s.starts_with("■") || s.starts_with("□") || s.starts_with("·") { paint_share(mut g, at, y, w, s, tone, on); at += w + gap; continue }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
             if k == 1 && !r.branch.is_empty() && r.branch.str_width() < w {
                 shift = r.branch.str_width()
-                let _ = terminal.put_str(mut g, at, y, r.branch, terminal.style_fg_bg(p.muted, ground))
+                let _ = terminal.put_str(mut g, at, y, r.branch, on.rule())
             }
             // A sentence or a list is read from its start; a name says as much at its end.
             let shown = ui.tokens.fit(s, w - shift, if k > 1 && (s.contains(" ") || s.contains(",")) { .Right } else { .Middle })
-            let _ = terminal.put_str(mut g, at + shift, y, shown, terminal.style_fg_bg(ink, ground))
-            if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], terminal.style_full(p.accent, ground, terminal.ATTR_BOLD)) }
-            at += w + GAP
+            if k == 1 && !f.here.is_empty() && r.name == f.here {
+                // As the cluster's name is written at the top.
+                l.place.lay(mut g, at - 1, y, shown.str_width() + 2, 1)
+                let _ = terminal.put_str(mut g, at, y, shown, l.place.bold(.Strong))
+                at += w + gap
+                continue
+            }
+            let heavy = tone == Tone.Bad || is_tree && k == 1 && r.branch.is_empty()
+            let _ = terminal.put_str(mut g, at + shift, y, shown, if heavy { on.bold(tone) } else { on.ink(tone) })
+            if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], on.found()) }
+            at += w + gap
         }
     }
-    if t.order.is_empty() && f.state is .Live {
-        let said = if !t.filter.is_empty() { "No matches. Esc clears the filter." } else if t.troubled && t.total > 0 { "No problems. Ctrl-Z shows everything." } else { "Nothing here." }
-        let _ = terminal.put_str(mut g, 1, 3, said, muted)
+    l.page.scroll_bar(mut g, 2, t.page, t.scroll, t.page, t.order.len())
+    if t.order.is_empty() {
+        if f.state is .Live && !t.filter.is_empty() && t.total > 0 { l.say_empty(mut g, 2, "Nothing matches ${t.filter}", "Esc clears the filter.") }
+        else if f.state is .Live && t.troubled && t.total > 0 { l.say_empty(mut g, 2, "Nothing here has a problem", "Ctrl-Z shows everything again.") }
+        else { l.say_empty(mut g, 2, f.empty, f.advice) }
     }
 
-    let foot = g.rows - 1
+    // Without a row, only what needs none.
+    let hints = f.hints.clone()
+    if t.order.is_empty() { hints.truncate(3) }
     if t.typing || !t.filter.is_empty() {
-        let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
-        next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, t.filter, terminal.style_fg(p.strong))
-        if t.typing { terminal.set_cursor(mut g, next, foot, true) }
-        if !t.sieve.problem.is_empty() && next + 3 < g.cols { let _ = terminal.put_str_clipped(mut g, next + 2, foot, g.cols - next - 3, "not a pattern yet: ${t.sieve.problem}", terminal.style_fg(p.bad)) }
-    } else if !bare { paint_hints(mut g, f.hints, f, p) }
+        let typing = Typing { sign: "/", line: t.filter.clone(), on: t.typing, hints: if t.typing { [hint("Enter", "keep"), hint("Esc", "clear")] } else { [hint("Esc", "clear")] } }
+        if !t.sieve.problem.is_empty() { typing.tally = "not a pattern yet: ${t.sieve.problem}"; typing.tone = .Bad }
+        else if t.filter.is_empty() { typing.ghost = " a pattern, !not, -f fuzzy, -l app=web" }
+        if !t.typing { for h in hints { typing.hints.push(h.clone()) } }
+        paint_typing(mut g, f, typing)
+    } else if !bare { paint_foot(mut g, f, hints) }
 }
 
-priv fn heat(c: ekg.kube.Column, s: str, limits: ekg.settings.Limits, p: Palette) -> terminal.Color {
-    if s == "n/a" || s == "<none>" { return p.muted }
-    if c.sense != ekg.kube.Sense.Percent { return p.text }
+/// How a cell between the name and the age is written; `k` counts from the first of those.
+priv fn Table.tone_at(t: Table, k: u64, r: ekg.kube.Row, s: str, limits: ekg.settings.Limits) -> Tone {
+    let c: view ekg.kube.Column = t.columns[k]
+    // What a pod in a tree stands on.
+    if c.tone || r.health is .Done && !r.branch.is_empty() { return tone_of(r.health) }
+    if s == "n/a" || s == "<none>" || s == "0" { return .Muted }
+    if c.counts != ekg.kube.Health.Good { return tone_of(c.counts) }
+    if c.sense != ekg.kube.Sense.Percent { return .Text }
     let limit = match c.gauge { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
-    match ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit) { .Bad => p.bad, .Busy => p.busy, _ => p.text }
+    tone_of(ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit))
 }
 
 test "age reads like kubectl's" {

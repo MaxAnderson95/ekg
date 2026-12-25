@@ -22,7 +22,7 @@ priv fn object_under_cursor(a: App) -> Option<(u64, u64, ekg.kube.Kind)> {
 
 /// Shows `word` narrowed to what belongs with something, which the title names.
 priv fn open_related(mut a: App, word: str, place: str, selector: str, move within: Within, about: str) -> Wish {
-    let .Some(kind) = a.catalog.find(word) else { a.note = "the server has no $word"; return .Repaint }
+    let .Some(kind) = a.catalog.find(word) else { a.say("the server has no $word", .Bad); return .Repaint }
     a.open(kind, place, selector, "")
     let top = a.pages.len() - 1
     a.pages[top].table.title.push(" $about")
@@ -43,7 +43,7 @@ priv fn open_inside(mut a: App) -> Wish {
     if native == "networkpolicies" && row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, "", .Every, about) }
     if !row.pods.is_empty() { return open_related(mut a, "pods", row.namespace_name, ekg.kube.by_labels(row.pods), .Every, about) }
     if native != "services" { return .Nothing }
-    a.note = "${row.name} selects no pods"
+    a.say("${row.name} selects no pods", .Bad)
     .Repaint
 }
 
@@ -60,7 +60,7 @@ priv fn open_node(mut a: App) -> Wish {
     let .Some((i, r, kind)) = object_under_cursor(a) else { return .Nothing }
     if kind.native() != "pods" { return .Nothing }
     let node = a.feeds[i].cell(r, "NODE")
-    if node.is_empty() { a.note = "${a.feeds[i].rows[r].name} is not on a node yet"; return .Repaint }
+    if node.is_empty() { a.say("${a.feeds[i].rows[r].name} is not on a node yet", .Bad); return .Repaint }
     open_related(mut a, "nodes", "", ekg.kube.by_field("metadata.name", node), .Every, "named $node")
 }
 
@@ -69,8 +69,8 @@ priv fn open_owner(mut a: App) -> Wish {
     let .Some((i, r, _)) = object_under_cursor(a) else { return .Nothing }
     let owner = a.feeds[i].rows[r].owner.clone()
     let place = a.feeds[i].rows[r].namespace_name.clone()
-    if owner.name.is_empty() { a.note = "${a.feeds[i].rows[r].name} has no owner"; return .Repaint }
-    let .Some(kind) = a.catalog.of_object(owner.kind, owner.api_version) else { a.note = "the server does not list ${owner.kind}"; return .Repaint }
+    if owner.name.is_empty() { a.say("${a.feeds[i].rows[r].name} has no owner", .Bad); return .Repaint }
+    let .Some(kind) = a.catalog.of_object(owner.kind, owner.api_version) else { a.say("the server does not list ${owner.kind}", .Bad); return .Repaint }
     a.open(kind, place, ekg.kube.by_field("metadata.name", owner.name), "")
     let top = a.pages.len() - 1
     a.pages[top].table.title.push(" named ${owner.name}")
@@ -85,7 +85,7 @@ priv fn narrow(mut a: App) {
     let top = a.pages.len() - 1
     if a.pages[top].table.typing { return }
     let labels = a.pages[top].table.labels()
-    if !has_labels(a.pages[top].kind) { if !labels.is_empty() { a.note = "only the server's own lists can be narrowed by labels" }; return }
+    if !has_labels(a.pages[top].kind) { if !labels.is_empty() { a.say("only the server's own lists can be narrowed by labels", .Bad) }; return }
     let wanted = ekg.kube.narrowed(a.pages[top].base, labels)
     if wanted == a.pages[top].selector { return }
     a.pages[top].selector = move wanted

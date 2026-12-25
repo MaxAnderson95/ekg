@@ -57,7 +57,7 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
         }
     }
     for e in children.endings() {
-        if e.visit is .Clip && e.code == 0 { app.say(e.about); changed = true; continue }
+        if e.visit is .Clip && e.code == 0 { app.say(e.about, .Good); changed = true; continue }
         if e.code == 0 { config.reload(); link.know(config); app.know_contexts(config) }
         app.returned(e)
     }
@@ -72,7 +72,7 @@ priv fn show_folder(mut app: view.App, path: str) needs { std.sys.Fs, std.sys.En
     let whole = if path.starts_with("~") { "${std.sys.Env.var("HOME") ?? ""}${path[1..path.len()]}" } else { path.clone() }
     let rows: Vec<kube.Row> = []
     if whole != "/" { rows.push(kube.Row { name: "..", uid: if whole == "." || whole.ends_with("..") { "$whole/.." } else { std.path.parent(whole) ?? "." }, cells: ["folder"] }) }
-    let found = std.sys.Fs.list(whole) catch { e => { app.say("cannot open $whole: ${e.kind}"); return } }
+    let found = std.sys.Fs.list(whole) catch { e => { app.say("cannot open $whole: ${e.kind}", .Bad); return } }
     for f in found {
         let kind: str = if f.kind is .Dir || f.kind is .Symlink && is_folder("$whole/${f.name}") { "folder" } else if f.name.ends_with(".yaml") || f.name.ends_with(".yml") || f.name.ends_with(".json") { "manifest" } else { "" }
         if !kind.is_empty() && !f.name.starts_with(".") { rows.push(kube.Row { name: f.name.clone(), uid: "$whole/${f.name}", cells: [kind] }) }
@@ -98,7 +98,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     let app = view.App.new(config, settings)
     arrive(mut app, config, settings, flags, link.context, "", true)
     if link.context.is_empty() {
-        if !config.current.is_empty() { app.say("no context named ${config.current}, the kubeconfig's current one: pick another") }
+        if !config.current.is_empty() { app.say("no context named ${config.current}, the kubeconfig's current one: pick another", .Bad) }
         // They are on screen already, and should not be again once one is picked.
         if view.is_for_contexts(flags.command ?? "") { flags.command = .None }
     }
@@ -123,7 +123,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         if dirty {
             let now = std.time.wall_ns() / 1_000_000_000
             app.paint(mut screen.grid, link.context, link.trouble(), now)
-            if terminal.caps_from_env().color is .Mono { view.reverse_lit(mut screen.grid) }
+            if terminal.caps_from_env().color is .Mono { app.look.reverse_lit(mut screen.grid) }
             paints += 1
             let bytes = screen.present(paints)
             if !host.show(mut screen, bytes) { return "" }
@@ -175,10 +175,10 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
                         dirty = true
                     }
                     .Copy { text } => {
-                        if keep.has_mac_clipboard() { children.quietly(link.context, kubectl.clip_session(text, keep.copied(text))) } else { app.say(keep.copy(mut host, text)) }
+                        if keep.has_mac_clipboard() { children.quietly(link.context, kubectl.clip_session(text, keep.copied(text))) } else { let (what, well) = keep.copy(mut host, text); app.say(what, if well { .Good } else { .Bad }) }
                         dirty = true
                     }
-                    .Save { name, text } => { app.say(keep.save(keep.folders(settings.dump_dir, config.cluster_of(link.context), link.context), name, text)); dirty = true }
+                    .Save { name, text } => { let (what, well) = keep.save(keep.folders(settings.dump_dir, config.cluster_of(link.context), link.context), name, text); app.say(what, if well { .Good } else { .Bad }); dirty = true }
                     .Folder { path } => { show_folder(mut app, path); dirty = true }
                     .File { path } => {
                         app.show_file(path, std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, .. } => "cannot read it: $kind", _ => "cannot read it: it is not text" })

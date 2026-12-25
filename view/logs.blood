@@ -19,11 +19,18 @@ pub struct Logs {
     priv times: bool = false
     /// Whether lines say where they are from. It takes seeing the pods to know.
     priv named: bool = false
+    /// How much of every pod's name is the same.
+    priv alike: u64 = 0
     /// Starting over goes to the end and stays there.
     priv scroll: bool = true
     /// The next `tend` starts over.
     priv again: bool = false
 }
+
+/// How far back the keys go, in the words of the bottom line and in minutes.
+priv const SINCE_KEYS: str = "0-6"
+priv const SINCE: [str; 7] = ["tail", "head", "1m", "5m", "15m", "30m", "1h"]
+priv const SINCE_MINUTES: [u64; 7] = [0, 0, 1, 5, 15, 30, 60]
 
 /// `subject` says whose logs these are.
 pub fn Logs.new(subject: str, move follow: ekg.kube.Follow) -> Logs {
@@ -42,9 +49,21 @@ pub fn Logs.obey(mut v: Logs, s: ekg.settings.Settings) {
     v.text.wrap = s.log_wrap
 }
 
-priv fn pod_color(number: u64) -> terminal.Color {
-    let colors: [u32; 8] = [0x5EEAD4, 0xFBBF77, 0xC4B5FD, 0x86EFAC, 0xF9A8D4, 0x93C5FD, 0xFDE68A, 0xFCA5A5]
-    terminal.hex_color(colors[number % 8])
+/// How many bytes all the pods' names have in common, up to the last dash of those; for a single pod
+/// all but its last part. The page's title says what they belong to.
+priv fn alike(pods: Vec<str>) -> u64 {
+    if pods.is_empty() { return 0 }
+    let first: [u8] = pods[0]
+    let n = first.len()
+    for p in pods {
+        let other: [u8] = p
+        if other == first { continue }
+        let k: u64 = 0
+        while k < n && k < other.len() && other[k] == first[k] { k += 1 }
+        n = k
+    }
+    while n > 0 && (first[n - 1] != '-' || n == first.len()) { n -= 1 }
+    n
 }
 
 /// The time to the millisecond, always as wide.
@@ -56,18 +75,24 @@ priv fn time_text(at: i64) -> str {
 }
 
 priv fn Logs.dress(v: Logs, k: Kept) -> Styled {
-    let p = palette(v.text.colors)
     let s = Styled {}
-    if k.rule { s.push_ink(k.line.body, p.accent, false); s.own = s.text.len(); return s }
+    if k.rule { s.push_ink(k.line.body, .Accent, false); s.own = s.text.len(); return s }
     if v.times {
-        s.push_ink(if k.line.at == 0 { "                        " } else { time_text(k.line.at) }, p.muted, false)
+        s.push_ink(if k.line.at == 0 { "                        " } else { time_text(k.line.at) }, .Muted, false)
         s.text.push(" ")
     }
     let from: view ekg.kube.LogSource = v.follow.sources[k.line.source]
-    let color = pod_color(from.pod_number)
-    if v.follow.is_wide() { s.push_ink(from.pod, color, false); s.text.push(" ") }
-    if v.named || k.line.note { s.push_ink(from.container, color, true); s.text.push(" ") }
-    if k.line.note { s.push_ink(k.line.body, p.busy, false) }
+    // Several pods are told apart by their names; the containers of one by theirs.
+    let tone = Tone.Pod { number: if v.follow.is_wide() { from.pod_number } else { k.line.source } }
+    if v.follow.is_wide() {
+        // Saving, copying and filtering still have the whole name.
+        s.hide_from = s.text.len()
+        s.hide_to = s.text.len() + v.alike
+        s.push_ink(from.pod, tone, false)
+        s.text.push(" ")
+    }
+    if v.named || k.line.note { s.push_ink(from.container, tone, true); s.text.push(" ") }
+    if k.line.note { s.push_ink(k.line.body, .Busy, false) }
     s.own = s.text.len()
     if !k.line.note { s.push_foreign(k.line.body) }
     s
@@ -102,7 +127,10 @@ priv fn Logs.settle(mut v: Logs) {
     if v.follow.fresh.is_empty() { return }
     let fresh = v.follow.take_fresh()
     let named = v.follow.is_wide() || v.follow.sources.len() > 1
-    if named != v.named { v.named = named; v.show_all() }
+    let pods: Vec<str> = []
+    if v.follow.is_wide() { for s in v.follow.sources { if !pods.contains(s.pod) { pods.push(s.pod.clone()) } } }
+    let same = alike(pods)
+    if named != v.named || same != v.alike { v.named = named; v.alike = same; v.show_all() }
 
     let earliest = fresh[0].at
     for l in fresh { if l.at < earliest { earliest = l.at } }
@@ -194,8 +222,7 @@ pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
         return .Repaint
     }
     if code >= '0' && code <= '6' {
-        let minutes: [u64; 7] = [0, 0, 1, 5, 15, 30, 60]
-        v.follow.since = if code == '0' { .Tail } else if code == '1' { .Head } else { .Seconds { n: 60 * minutes[(code - '0').to_u64()] } }
+        v.follow.since = if code == '0' { .Tail } else if code == '1' { .Head } else { .Seconds { n: 60 * SINCE_MINUTES[(code - '0').to_u64()] } }
         return v.start_over()
     }
     if code == '/' { v.filter(""); v.text.typing = true; return .Repaint }
@@ -210,14 +237,11 @@ pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
 }
 
 priv fn Logs.set_hints(mut v: Logs) {
-    let since = v.follow.since
+    let at: u64 = match v.follow.since { .Tail => 0, .Head => 1, .Seconds { n } => for i in 2..SINCE_MINUTES.len() { if 60 * SINCE_MINUTES[i] == n { break i } } else { SINCE.len() } }
     v.text.hints = [
-        Hint { key: "/", text: "filter" }, Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }, Hint { key: "p", text: "pretty", on: v.text.pretty }
-        Hint { key: "t", text: "time", on: v.times }, Hint { key: "a", text: "all", on: v.follow.all }, Hint { key: "m", text: "mark" }, Hint { key: "C", text: "clear" }
-        Hint { key: "0", text: "tail", on: since is .Tail }, Hint { key: "1", text: "head", on: since is .Head }
-        Hint { key: "2", text: "1m", on: since == .Seconds { n: 60 } }, Hint { key: "3", text: "5m", on: since == .Seconds { n: 300 } }
-        Hint { key: "4", text: "15m", on: since == .Seconds { n: 900 } }, Hint { key: "5", text: "30m", on: since == .Seconds { n: 1800 } }
-        Hint { key: "6", text: "1h", on: since == .Seconds { n: 3600 } }, Hint { key: "c", text: "copy" }, Hint { key: "^S", text: "save" }, Hint { key: "f", text: "full" }
+        hint("/", "filter"), Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }, Hint { key: "p", text: "pretty", on: v.text.pretty }
+        Hint { key: "t", text: "time", on: v.times }, Hint { key: "a", text: "all", on: v.follow.all }, Hint { key: SINCE_KEYS, text: if at < SINCE.len() { SINCE[at] } else { "since" }, on: true }
+        hint("m", "mark"), hint("C", "clear"), hint("c", "copy"), hint("^S", "save"), hint("f", "full")
     ]
 }
 
@@ -228,10 +252,13 @@ pub fn Logs.paint(mut v: Logs, mut g: terminal.Grid, move f: Frame) {
     if !v.follow.is_reading() && f.problem.is_empty() { f.state = .Loading }
     v.set_hints()
     v.text.tally = "${v.text.len()} of ${v.kept.len()}"
+    let pods: u64 = 0
+    if v.follow.is_wide() { for s in v.follow.sources { pods = std.num.max<u64>(pods, s.pod_number + 1) } }
+    v.text.about = if pods == 0 { "" } else if pods == 1 { "1 pod" } else { "$pods pods" }
+    if !v.kept.is_empty() { f.empty = "No line matches"; f.advice = "Esc clears the filter." }
+    else if !f.problem.is_empty() { f.empty = capital(f.problem); f.advice = "Esc goes back." }
+    else { f.empty = "Waiting for lines"; f.advice = if v.follow.since is .Tail { "Nothing has been written yet. New lines show up by themselves." } else { "0 asks for the last lines, however old." } }
     v.text.paint(mut g, f)
-    if v.text.len() == 0 && g.rows >= 5 && f.problem.is_empty() {
-        let _ = terminal.put_str_clipped(mut g, 1, 2, g.cols - 1, if v.kept.is_empty() { "Waiting for lines." } else { "No line matches. Esc clears the filter." }, terminal.style_fg(palette(f.colors).muted))
-    }
 }
 
 /// Logs of a pod with one container, a page of 3 rows, and `bodies` a second apart.
@@ -254,7 +281,7 @@ priv fn Logs.press(mut v: Logs, code: u32) { let _ = v.on_event(.Key { code, mod
 /// Paints it, which is what keeps the page within the text.
 priv fn Logs.look(mut v: Logs) {
     let g = terminal.new_grid(60, 5)
-    v.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
+    v.paint(mut g, Frame {})
 }
 
 /// What the line at the top of the screen says.
@@ -300,4 +327,8 @@ test "the filter goes by the line as it was written, in both views" {
     v.press(terminal.KEY_ENTER)
     v.press('p')
     assert v.text.whole() == "{\"level\":\"error\",\"n\":2}\n"
+}
+
+test "pods are told apart by what differs in their names" {
+    for (names, n) in [("api-58-2w api-58-kp", 7u64), ("api-58-2w api-59-kp", 4), ("db-0", 3), ("api-1 web-1", 0), ("web", 0), ("web web-1", 0)] { assert alike(names.split(" ")) == n }
 }

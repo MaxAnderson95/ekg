@@ -1,0 +1,176 @@
+/// What is around every page: the bar above it with what it shows and on which cluster, and the bar
+/// below with the keys that work, what is being typed, or how the last key went.
+namespace ekg.view
+
+/// A key and what it does; `on` while it is switched on.
+pub struct Hint { pub key: str, pub text: str, pub on: bool = false }
+
+/// Everything a page needs to be painted that it does not own.
+pub struct Frame {
+    /// Empty until the user has picked one.
+    pub cluster: str = ""
+    pub version: str = ""
+    pub read_only: bool = false
+    pub state: ekg.kube.FeedState = .Live
+    /// What is wrong with the page or the connection.
+    pub problem: str = ""
+    /// When these rows were true, as `Feed.as_of` says it.
+    pub as_of: i64 = 0
+    pub now: i64 = 0
+    pub look: Look = Look.usual(.None)
+    pub limits: ekg.settings.Limits = ekg.settings.Limits {}
+    /// The keys worth knowing on a table, the most useful first; a text brings its own.
+    pub hints: Vec<Hint> = []
+    /// The way here. Empty for none.
+    pub crumbs: str = ""
+    /// How the last key went, or what is under way.
+    pub news: str = ""
+    pub tone: Tone = .Text
+    /// The name of the row that we are at already, for a list of clusters.
+    pub here: str = ""
+    /// Why there are no rows, and what to do about it.
+    pub empty: str = ""
+    pub advice: str = ""
+    /// While a dialog has the keyboard, which says itself what works.
+    pub asking: bool = false
+    /// Without the bar below, unless something is typed there.
+    pub bare: bool = false
+}
+
+/// The word at the top right while there is no cluster.
+priv const NOWHERE: str = "no context"
+
+priv const EVERYWHERE: str = " in all namespaces"
+
+/// The bar above a page: what it shows, how much of it and how that is doing, what is wrong, and at
+/// the end the cluster. That one is always there, whatever has to go for it.
+priv fn paint_header(mut g: terminal.Grid, f: Frame, whole: str, tally: Vec<(str, Tone)>) {
+    let bar = f.look.bar
+    bar.lay(mut g, 0, 0, g.cols, 1)
+    let cluster = ui.tokens.fit(if f.cluster.is_empty() { NOWHERE } else { f.cluster }, std.num.max<u64>(g.cols / 3, 12), .Middle)
+    let end = g.cols - std.num.min<u64>(g.cols, cluster.str_width() + 2)
+    f.look.place.lay(mut g, end, 0, g.cols - end, 1)
+    let _ = terminal.put_str_clipped(mut g, end + 1, 0, g.cols - end - 1, cluster, if f.cluster.is_empty() { f.look.place.ink(.Muted) } else { f.look.place.bold(.Strong) })
+    if f.read_only && end > 24 {
+        end -= 11
+        let _ = terminal.put_str(mut g, end, 0, "read-only", bar.bold(.Good))
+    }
+    end -= std.num.min<u64>(end, 2)
+    if end < 3 { return }
+
+    // The kind in full weight, where it is in less. Everywhere goes without saying when room is short.
+    let title = whole.clone()
+    let first = if tally.is_empty() { 0 } else { tally[0].0.str_width() + 2 }
+    if title.ends_with(EVERYWHERE) && title.str_width() + first + 2 > end { title = title[0..title.len() - EVERYWHERE.len()].clone() }
+    let cut = title.find(" in ") ?? title.len()
+    let shown = ui.tokens.fit(title, end - 1, .Middle)
+    let x = if shown == title {
+        let next = terminal.put_str(mut g, 1, 0, title[0..cut], bar.bold(.Strong))
+        terminal.put_str(mut g, next, 0, title[cut..title.len()], bar.ink(.Text))
+    } else { terminal.put_str(mut g, 1, 0, shown, bar.bold(.Strong)) }
+
+    let (note, tone): (str, Tone) = if !f.problem.is_empty() { (f.problem.clone(), .Bad) } else {
+        match f.state { .Live => ("", .Muted), .Loading => (if f.as_of > 0 { "as of ${age_text(f.now - f.as_of)} ago, loading" } else { "loading" }, .Busy), .Stale => ("disconnected", .Bad) }
+    }
+    let wanted = if note.is_empty() { 0 } else { std.num.min<u64>(note.str_width(), 40) + 2 }
+    for piece in tally {
+        if x + 2 + piece.0.str_width() + wanted > end { break }
+        x = terminal.put_str(mut g, x + 2, 0, piece.0, if piece.1 == Tone.Bad { bar.bold(.Bad) } else { bar.ink(piece.1) })
+    }
+    if !note.is_empty() && x + 4 < end { x = terminal.put_str_fit(mut g, x + 2, 0, end - x - 2, note, bar.ink(tone), .Right) }
+    let version = f.version.str_width()
+    if version > 0 && x + version + 4 < end { let _ = terminal.put_str(mut g, end - version, 0, f.version, bar.ink(.Muted)) }
+}
+
+/// Which hints go into `room` columns: each one that still fits, so a long one keeps out only itself.
+priv fn choose_hints(hints: Vec<Hint>, room: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let used: u64 = 0
+    for i in 0..hints.len() {
+        let w = hints[i].key.str_width() + hints[i].text.str_width() + 3
+        if used + w > room + 2 { continue }
+        used += w
+        out.push(i)
+    }
+    out
+}
+
+/// Keys in the accent and what they do in grey, from `x` on and before `end`.
+priv fn paint_keys(mut g: terminal.Grid, s: Surface, x: u64, y: u64, end: u64, hints: Vec<Hint>) {
+    if end <= x { return }
+    let at = x
+    for i in choose_hints(hints, end - x) {
+        let h: view Hint = hints[i]
+        at = terminal.put_str(mut g, at, y, h.key, if h.on { s.bold(.Accent) } else { s.ink(.Accent) })
+        at = terminal.put_str(mut g, at + 1, y, h.text, if h.on { s.bold(.Strong) } else { s.ink(.Muted) }) + 2
+    }
+}
+
+/// Where the last row has room until, with the news and the way here at its end.
+priv fn Frame.end_of_foot(f: Frame, cols: u64) -> u64 {
+    if !f.news.is_empty() { return cols - std.num.min<u64>(cols, f.news.str_width() + 3) }
+    let long = f.crumbs.str_width() + 3
+    if f.crumbs.is_empty() || long * 2 > cols { cols - 1 } else { cols - long }
+}
+
+/// The bar below a page.
+priv fn paint_foot(mut g: terminal.Grid, f: Frame, hints: Vec<Hint>) {
+    let bar = f.look.bar
+    let foot = g.rows - 1
+    bar.lay(mut g, 0, foot, g.cols, 1)
+    let end = f.end_of_foot(g.cols)
+    if !f.asking { paint_keys(mut g, bar, 1, foot, end, hints) }
+    if !f.news.is_empty() || end == g.cols - 1 { return }
+    let last = f.crumbs.rfind("› ") ?? 0
+    let x = terminal.put_str(mut g, end + 2, foot, f.crumbs[0..last], bar.ink(.Muted))
+    let _ = terminal.put_str(mut g, x, foot, f.crumbs[last..f.crumbs.len()], bar.ink(.Text))
+}
+
+/// A line being typed, or that still holds, on the bar below: what it begins with, the line, what came
+/// of it, and the keys that end it.
+priv struct Typing { sign: str, line: str, on: bool, ghost: str = "", tally: str = "", tone: Tone = .Muted, hints: Vec<Hint> = [] }
+
+priv fn paint_typing(mut g: terminal.Grid, f: Frame, t: Typing) {
+    let bar = f.look.bar
+    let foot = g.rows - 1
+    bar.lay(mut g, 0, foot, g.cols, 1)
+    let x = terminal.put_str(mut g, 1, foot, t.sign, bar.bold(.Accent))
+    // The end of a long line is where the user is.
+    let from: u64 = 0
+    while t.line[from..t.line.len()].str_width() + x + 1 > g.cols { from += 1; while !t.line.is_char_boundary(from) { from += 1 } }
+    x = terminal.put_str(mut g, x, foot, t.line[from..t.line.len()], bar.ink(.Strong))
+    if t.on { terminal.set_cursor(mut g, std.num.min<u64>(x, g.cols - 1), foot, true) }
+    if x + 1 < g.cols && !t.ghost.is_empty() { x = terminal.put_str_clipped(mut g, x, foot, g.cols - x - 1, t.ghost, bar.ink(.Muted)) }
+    if x + 8 < g.cols && !t.tally.is_empty() { x = terminal.put_str_fit(mut g, x + 2, foot, g.cols - x - 3, t.tally, bar.ink(t.tone), .Right) }
+    let end = f.end_of_foot(g.cols)
+    if x + 3 < end { paint_keys(mut g, bar, x + 3, foot, if f.news.is_empty() { g.cols - 1 } else { end }, t.hints) }
+}
+
+/// How the last key went, at the end of the last row, over whatever is there.
+priv fn paint_news(mut g: terminal.Grid, f: Frame) {
+    if f.news.is_empty() || g.rows == 0 || g.cols < 4 { return }
+    let shown = ui.tokens.fit(f.news, g.cols - 2, .Right)
+    let x = g.cols - 1 - shown.str_width()
+    f.look.bar.lay(mut g, x - 1, g.rows - 1, g.cols - x + 1, 1)
+    let _ = terminal.put_str(mut g, x, g.rows - 1, shown, f.look.bar.ink(f.tone))
+}
+
+priv fn hint(key: str, text: str) -> Hint { Hint { key: key.clone(), text: text.clone() } }
+
+test "a hint that is too long keeps out only itself" {
+    let hints: Vec<Hint> = [hint("?", "help"), hint("p", "previous logs"), hint("e", "edit")]
+    assert choose_hints(hints, 100) == [0, 1, 2] && choose_hints(hints, 16) == [0, 2] && choose_hints(hints, 6) == [0] && choose_hints(hints, 5).is_empty()
+}
+
+test "the cluster is always there, and whole when it can be" {
+    let f = Frame { cluster: "aks-solutions-prod", version: "v1.37.0", read_only: true, problem: "cannot list pods: the server answered 500, trying again" }
+    for (cols, name) in [(130u64, "aks-solutions-prod"), (80, "aks-solutions-prod"), (40, "aks-s"), (20, "aks-")] {
+        let g = terminal.new_grid(cols, 5)
+        paint_header(mut g, f, "pods in ${"n".repeat(60)}", [("18", .Strong), ("4 failing", .Bad)])
+        assert row_of(g, 0).contains(name)
+    }
+    let g = terminal.new_grid(130, 5)
+    paint_header(mut g, f, "pods in shop", [("18", .Strong), ("4 failing", .Bad)])
+    let head = row_of(g, 0)
+    assert head.starts_with(" pods in shop  18  4 failing  cannot list pods: the server answered 500, trying again  ") && head.ends_with("  v1.37.0  read-only   aks-solutions-prod")
+}
