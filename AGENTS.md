@@ -47,6 +47,9 @@ the guide and its internals are not.
 
 ## Checking a change
 
+On a Mac, `export MACOSX_DEPLOYMENT_TARGET=27.0` first. Without it Blood targets macOS 15 and the linker warns
+about Homebrew's OpenSSL. `package.blood` cannot set it: Blood refuses such a flag in `ld_flags`.
+
 `blood check`, `blood test`, then `blood build -o /tmp/opencode/ekg-NAME` and
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
 seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
