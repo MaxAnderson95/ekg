@@ -14,7 +14,7 @@ priv fn plan_words(p: Plan) -> str {
 priv fn in_full(words: str) -> str {
     match words {
         "tail" => "the last lines", "head" => "from the first line", "1m" | "5m" | "15m" | "30m" | "1h" => "the last $words", "scroll" => "follow what is new", "time" => "timestamps"
-        "all" => "every container", "mark" => "draw a line", "full" => "nothing but the text", "live" => "keep it up to date", "next" => "next, previous match"
+        "all" => "every container", "mark" => "draw a line", "pretty" => "JSON over several rows", "full" => "nothing but the text", "live" => "keep it up to date", "next" => "next, previous match"
         _ => words.clone()
     }
 }

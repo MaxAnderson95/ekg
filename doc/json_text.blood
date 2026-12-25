@@ -1,0 +1,303 @@
+/// Finds JSON in a line of text and says how to colour it and how to spread it over rows. It works
+/// on the text as it stands and never on values, so whatever a program wrote stays as it wrote it.
+///
+/// What counts as JSON: from its opening bracket on it reads as JSON up to a comma after a value,
+/// a second key, or its closing bracket; or it has a key, and then the line ends or goes on in
+/// plain words, as when something was cut. An array has to begin with a string or an object, or be
+/// all there is on the line, because `[12]` and `[INFO]` are how logs write other things.
+namespace ekg.doc
+
+@derive(Copy, Eq, Show)
+pub enum JsonPart { Key, Text, Number, Word, Mark }
+
+/// Bytes `from..to` of the line.
+@derive(Copy, Eq, Show)
+pub struct JsonPiece { pub from: u64, pub to: u64, pub part: JsonPart }
+
+/// Bytes `from..to` of the line, on a row of their own behind `indent` spaces. One more space
+/// belongs before byte `gap`, unless that is 0.
+@derive(Copy, Eq, Show)
+pub struct JsonRow { pub indent: u64 = 0, pub from: u64 = 0, pub to: u64, pub gap: u64 = 0 }
+
+/// Deeper than this stays on one row, so that a line of nothing but brackets does not become
+/// megabytes of indentation.
+priv const DEEPEST: u64 = 32
+
+@derive(Copy, Eq)
+priv enum Want { Value, Key, Colon, Next }
+
+@derive(Copy, Eq)
+priv enum Sort { Open, Close, Comma, Colon, Key, Text, Number, Word, Odd }
+
+/// `depth` counts the brackets around it, its own not included.
+@derive(Copy)
+priv struct Token { from: u64, to: u64, sort: Sort, depth: u64 }
+
+/// Reads one JSON value after another, and skips the text between them.
+priv struct Scan {
+    at: u64 = 0
+    /// The brackets we are in: true for an object.
+    open: Vec<bool> = []
+    want: Want = .Value
+    /// The last string had no end.
+    cut: bool = false
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn skip_blanks(raw: [u8], from: u64) -> u64 {
+    let i = from
+    while i < raw.len() && is_blank(raw[i]) { i += 1 }
+    i
+}
+
+/// Where the string that starts at `from` ends, or 0 when it does not.
+priv fn string_end(raw: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < raw.len() {
+        i = std.bytes.find_byte2(raw, i, raw.len(), '"', '\\')
+        if i >= raw.len() { break }
+        if raw[i] == '"' { return i + 1 }
+        i += 2
+    }
+    0
+}
+
+/// What a value without quotes is. Python writes NaN and Infinity.
+priv fn sort_of(raw: [u8]) -> Sort {
+    if raw == b"true" || raw == b"false" || raw == b"null" || raw == b"NaN" || raw == b"Infinity" || raw == b"-Infinity" { return .Word }
+    if !(raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') { return .Odd }
+    for b in raw { if !(b >= '0' && b <= '9' || b == '.' || b == 'e' || b == 'E' || b == '-' || b == '+') { return .Odd } }
+    .Number
+}
+
+/// The next token of the value we are in; none when it stops being JSON, or the line ends.
+priv fn Scan.step(mut s: Scan, raw: [u8]) -> Option<Token> {
+    let from = skip_blanks(raw, s.at)
+    if from == raw.len() { s.at = from; return .None }
+    let b = raw[from]
+    let depth = s.open.len()
+    let in_object = depth > 0 && s.open[depth - 1]
+    if b == '"' && (s.want == Want.Key || s.want == Want.Value) {
+        let end = string_end(raw, from)
+        s.cut = end == 0
+        s.at = if s.cut { raw.len() } else { end }
+        let sort: Sort = if s.want == Want.Key { .Key } else { .Text }
+        s.want = if s.want == Want.Key { .Colon } else { .Next }
+        return .Some(Token { from, to: s.at, sort, depth })
+    }
+    if depth > 0 && s.want != Want.Colon && b == (if in_object { '}' } else { ']' }) {
+        s.open.truncate(depth - 1)
+        s.want = .Next
+        s.at = from + 1
+        return .Some(Token { from, to: s.at, sort: .Close, depth: depth - 1 })
+    }
+    if b == ':' && s.want == Want.Colon {
+        s.want = .Value
+        s.at = from + 1
+        return .Some(Token { from, to: s.at, sort: .Colon, depth })
+    }
+    // A value may be missing: `"status":,` is what a template makes of an empty one.
+    if b == ',' && (s.want == Want.Next || s.want == Want.Value) {
+        s.want = if in_object { .Key } else { .Value }
+        s.at = from + 1
+        return .Some(Token { from, to: s.at, sort: .Comma, depth })
+    }
+    if s.want != Want.Value { return .None }
+    if b == '{' || b == '[' {
+        s.open.push(b == '{')
+        s.want = if b == '{' { .Key } else { .Value }
+        s.at = from + 1
+        return .Some(Token { from, to: s.at, sort: .Open, depth })
+    }
+    let to = from
+    while to < raw.len() && !is_blank(raw[to]) && raw[to] != ',' && raw[to] != '"' && raw[to] != '{' && raw[to] != '}' && raw[to] != '[' && raw[to] != ']' { to += 1 }
+    if to == from { return .None }
+    s.want = .Next
+    s.at = to
+    .Some(Token { from, to, sort: sort_of(raw[from..to]), depth })
+}
+
+/// Whether the bracket at `at` opens JSON. `alone` says that only blanks come before it. Looks no
+/// further than the second key or the first comma, which keeps a line of brackets cheap.
+priv fn opens_json(raw: [u8], at: u64, alone: bool) -> bool {
+    let first = at
+    while first < raw.len() && (raw[first] == '[' || is_blank(raw[first])) { first += 1 }
+    if first == raw.len() { return false }
+    let bare = raw[first] != '"' && raw[first] != '{'
+    if bare && !alone { return false }
+    let s = Scan { at }
+    let tokens: u64 = 0
+    let colons: u64 = 0
+    let commas: u64 = 0
+    let odd = false
+    while s.step(raw) is .Some(t) {
+        tokens += 1
+        match t.sort {
+            .Colon => { colons += 1; if colons == 2 { return true } }
+            .Comma => { commas += 1; if !bare { return true } }
+            .Odd => odd = true
+            .Close => if s.open.is_empty() { return if bare { commas > 0 && !odd && skip_blanks(raw, s.at) == raw.len() } else { tokens > 2 } }
+            _ => {}
+        }
+    }
+    colons > 0 && !bare && std.bytes.find_byte3(raw, s.at, raw.len(), '"', '{', '}') == raw.len()
+}
+
+/// The next token, in this value or a later one. A value's first has depth 0 and is an `Open`.
+priv fn Scan.next(mut s: Scan, raw: [u8], start: u64) -> Option<Token> {
+    if !s.open.is_empty() {
+        if s.step(raw) is .Some(t) { return .Some(t) }
+        s.open.clear()
+    }
+    while s.at < raw.len() {
+        let i = std.bytes.find_byte2(raw, s.at, raw.len(), '{', '[')
+        if i == raw.len() { s.at = i; break }
+        s.at = i
+        if opens_json(raw, i, skip_blanks(raw, start) == i) { s.want = .Value; return s.step(raw) }
+        s.at = i + 1
+        // None of a run of these opens anything if the first does not.
+        if raw[i] == '[' { while s.at < raw.len() && (raw[s.at] == '[' || is_blank(raw[s.at])) { s.at += 1 } }
+    }
+    .None
+}
+
+/// Whether the line is one member of an object that was printed over several lines: `"a": 1,`.
+priv fn is_member(raw: [u8], start: u64) -> bool {
+    let from = skip_blanks(raw, start)
+    if from == raw.len() || raw[from] != '"' { return false }
+    let s = Scan { at: from, open: [true], want: .Key }
+    let last: Sort = .Key
+    while s.step(raw) is .Some(t) {
+        if t.sort == Sort.Odd || s.open.is_empty() { return false }
+        last = t.sort
+    }
+    s.at == raw.len() && !s.cut && last != Sort.Key && last != Sort.Colon
+}
+
+/// The parts of the JSON in `line` that begin before byte `until`, in order. What comes before
+/// byte `start` is not looked at.
+pub fn json_pieces(line: str, start: u64, until: u64) -> Vec<JsonPiece> {
+    let raw: [u8] = line
+    let out: Vec<JsonPiece> = []
+    let s = if is_member(raw, start) { Scan { at: start, open: [true], want: .Key } } else { Scan { at: start } }
+    while s.next(raw, start) is .Some(t) {
+        if t.from >= until { break }
+        // An accent on its own would be torn from the character before it.
+        if t.sort == Sort.Odd || t.to < raw.len() && raw[t.to] >= 0x80 { continue }
+        let part: JsonPart = match t.sort { .Key => .Key, .Text => .Text, .Number => .Number, .Word => .Word, _ => .Mark }
+        out.push(JsonPiece { from: t.from, to: t.to, part })
+    }
+    out
+}
+
+/// The rows of `line` with its JSON spread out, two spaces a level; one row when it has none. Only
+/// blanks between two rows are left out.
+pub fn json_rows(line: str, start: u64) -> Vec<JsonRow> {
+    let raw: [u8] = line
+    let out: Vec<JsonRow> = []
+    let row = JsonRow { to: raw.len() }
+    let s = Scan { at: start }
+    let last = Token { from: 0, to: 0, sort: .Odd, depth: 0 }
+    while s.next(raw, start) is .Some(t) {
+        // How many brackets are around the place between the two tokens.
+        let around = if t.sort == Sort.Close { t.depth + 1 } else { t.depth }
+        let breaks = if t.depth == 0 && t.sort == Sort.Open {
+            last.sort == Sort.Close && last.depth == 0 && skip_blanks(raw, last.to) == t.from
+        } else if around > DEEPEST { false }
+        else if t.sort == Sort.Close { last.sort != Sort.Open }
+        else { last.sort == Sort.Open || last.sort == Sort.Comma }
+        if breaks {
+            row.to = last.to
+            out.push(row)
+            row = JsonRow { indent: 2 * t.depth, from: t.from, to: raw.len() }
+        }
+        if t.sort == Sort.Colon && t.depth <= DEEPEST && t.to < raw.len() && raw[t.to] > ' ' && raw[t.to] < 0x80 { row.gap = t.to }
+        last = t
+    }
+    out.push(row)
+    out
+}
+
+/// The parts as text, each behind its letter.
+priv fn told(line: str) -> str {
+    let out: Vec<str> = []
+    for p in json_pieces(line, 0, line.len()) {
+        out.push("${match p.part { .Key => "k", .Text => "t", .Number => "n", .Word => "w", .Mark => "" }}${line[p.from..p.to]}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn spread(line: str) -> str {
+    let out: Vec<str> = []
+    for r in json_rows(line, 0) {
+        let words = if r.gap == 0 { line[r.from..r.to] } else { "${line[r.from..r.gap]} ${line[r.gap..r.to]}" }
+        out.push("${" ".repeat(r.indent)}$words")
+    }
+    std.text.join(out, "\n")
+}
+
+test "parts are told apart and spelled as they were" {
+    assert told(r#"{"a":"x\"y","a":1.0,"n":[1e5,12345678901234567890,-3],"w":[true,null,NaN],"e":{}}"#)
+        == r#"{ k"a" : t"x\"y" , k"a" : n1.0 , k"n" : [ n1e5 , n12345678901234567890 , n-3 ] , k"w" : [ wtrue , wnull , wNaN ] , k"e" : { } }"#
+    assert spread(r#"{"b":1.0,"a":"\u00e9\/","a":[1e5,{"c":[]}],"e":{ }}"#)
+        == "{\n  \"b\": 1.0,\n  \"a\": \"\\u00e9\\/\",\n  \"a\": [\n    1e5,\n    {\n      \"c\": []\n    }\n  ],\n  \"e\": { }\n}"
+}
+
+test "text around JSON stays, and so does the JSON after it" {
+    assert spread(r#"10:00 [INFO] got: {"a": 1} in 5ms"#) == "10:00 [INFO] got: {\n  \"a\": 1\n} in 5ms"
+    assert spread(r#"I1224 10:00:00.1 1 main.go:10] "Got" pod={"a":1}"#) == "I1224 10:00:00.1 1 main.go:10] \"Got\" pod={\n  \"a\": 1\n}"
+    assert spread(r#"{"a":1} {"b":2}{"c":3} and {"d":4}"#) == "{\n  \"a\": 1\n}\n{\n  \"b\": 2\n}\n{\n  \"c\": 3\n} and {\n  \"d\": 4\n}"
+    assert spread(r#"[{"a":1},{}]"#) == "[\n  {\n    \"a\": 1\n  },\n  {}\n]" && spread("[1, [2]]") == "[\n  1,\n  [\n    2\n  ]\n]"
+    // Our own words come first and are never JSON.
+    let line = r#"{"a":1} {"b":2}"#
+    assert json_pieces(line, 8, line.len())[0].from == 8 && json_rows(line, 8)[0].to == 9 && json_rows(line, line.len()).len() == 1
+}
+
+test "JSON that was cut goes as far as it goes" {
+    assert told(r#"{"a":1,"b":{"c":"half of i"#) == r#"{ k"a" : n1 , k"b" : { k"c" : t"half of i"#
+    assert spread(r#"{"a":1,"b":[2,"half"#) == "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    \"half"
+    assert spread(r#"{"a":12 (cut here)"#) == "{\n  \"a\": 12 (cut here)" && spread(r#"{"a":1,"b"... [cut]"#) == "{\n  \"a\": 1,\n  \"b\"... [cut]"
+    for line in [r#"{"a":"#, r#"{"a":"x\"#, r#"{"a":1,"#, r#"{"a":tr"#, r#"["a",{"b"#] { assert !told(line).is_empty() }
+    // Broken halfway: what was read stays read, and nothing after it is guessed at.
+    assert told(r#"{"a":1,"b":"x" y"z"}"#) == r#"{ k"a" : n1 , k"b" : t"x""# && told(r#"{"a":,"b":-}"#) == r#"{ k"a" : , k"b" : n- }"#
+}
+
+test "one member of a document printed over lines is coloured and not spread" {
+    assert told(r#"  "name": "x","#) == r#"k"name" : t"x" ,"# && told(r#""n": 1"#) == r#"k"n" : n1"# && told(r#"  "a": {"#) == r#"k"a" : {"#
+    assert spread(r#"  "name": "x","#) == r#"  "name": "x","#
+    for line in [r#""a": not this"#, r#""a" is "b""#, r#""a":"#, r#""a","#, r#""a": "b" failed"#, r#""a": "b"#] { assert told(line).is_empty() }
+}
+
+test "what only looks like JSON is left alone" {
+    for line in [
+        "", "{", "}", "[", "]", "{}", "[]", "[[]]", "12", "true", "{ }", "[INFO] started", "[2026-12-24T10:00:00Z] x", "[12] started", "[200, 300] ms", "[12]", "map[a:b]", "{foo bar}", "[1 2 3]"
+        "{Name:web Labels:map[app:web] Ports:[80 443]}", "&{Name:\"web\"}", "{\"foo\" bar}", "{\"a\", \"b\"}", "[\"a\" \"b\"]", "{{ .Values.name }}", "{\"a\": {{ .Values.name }}}"
+        "if [ -f x ]; then echo \"$${x}\"; fi", "[[ \"$$x\" == 1 ]]", "{'a': 1}", "{a: 1}", "value {} not found", "http_requests{code=\"200\",path=\"/\"} 3", "msg=\"{\\\"a\\\":1}\"", "say {\"hello"
+    ] { assert told(line).is_empty() && spread(line) == line }
+}
+
+/// Whether pieces are in order and on whole characters, and rows lose nothing but blanks.
+priv fn is_whole(line: str) -> bool {
+    let at: u64 = 0
+    for p in json_pieces(line, 0, line.len()) {
+        if p.from < at || p.to <= p.from || !line.is_char_boundary(p.from) || !line.is_char_boundary(p.to) { return false }
+        at = p.to
+    }
+    at = 0
+    for r in json_rows(line, 0) {
+        if r.from < at || r.to < r.from || r.gap != 0 && (r.gap <= r.from || r.gap >= r.to) || r.indent > 2 * DEEPEST { return false }
+        if skip_blanks(line, at) < r.from { return false }
+        at = r.to
+    }
+    at == line.len()
+}
+
+test "hostile lines are quick and stay whole" {
+    let long: u64 = 32_768
+    for part in ["[", "{", "{\"a\":", "{\"a\":[", "[[\"", "{\"", "[ ", "{ ", "\"", "\\\"", "{\"a\":[[x\"", "[1,", "{\"a\":1}", "{\"a\":x {", "{\"a\":x y ", "[],", "é{\"é\":é,", "\u{301}{\"a\":\u{301}\"b\"\u{301},"] {
+        let line = part.repeat(long / part.len())
+        assert is_whole(line) && is_whole("{\"a\":$line") && is_whole("{\"a\":1,\"b\":[$line") && is_whole("\"a\":$line")
+    }
+    assert told("{\"a\u{301}\":1,\"b\":\"c\"\u{301}") == "{ k\"a\u{301}\" : n1 , k\"b\" :"
+}

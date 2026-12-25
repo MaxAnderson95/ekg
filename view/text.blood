@@ -3,7 +3,7 @@
 namespace ekg.view
 
 @derive(Copy, Eq, Show)
-pub enum Dress { Plain, Yaml }
+pub enum Dress { Plain, Yaml, Json }
 
 /// Bytes `from..to` of a line in a colour of their own.
 @derive(Copy)
@@ -13,6 +13,8 @@ pub struct Styled {
     pub text: str = ""
     /// In order, not overlapping.
     pub inks: Vec<Ink> = []
+    /// Where words from outside begin that may hold JSON; ours are before it.
+    pub own: u64 = 0
 }
 
 /// A key and what it does, on the bottom line; lit while it is switched on.
@@ -26,6 +28,8 @@ pub struct Text {
     pub grows: bool = false
     pub follow: bool = false
     pub wrap: bool = false
+    /// JSON is spread over rows. A line stays one line, so nothing that counts lines need know.
+    pub pretty: bool = false
     /// Nothing but the text, so that a terminal's own selection gets it clean.
     pub full: bool = false
     pub hints: Vec<Hint> = []
@@ -34,7 +38,7 @@ pub struct Text {
     /// Beside the needle at the foot; how many lines match, when empty.
     pub tally: str = ""
     priv lines: Vec<Styled> = []
-    /// The first line on screen, and how many rows of it are above the screen when it wraps.
+    /// The first line on screen, and how many rows of it are above the screen when it has several.
     priv top: u64 = 0
     priv above: u64 = 0
     priv left: u64 = 0
@@ -187,7 +191,15 @@ pub fn Text.whole(t: Text) -> str {
     let size: u64 = 0
     for l in t.lines { size += l.text.len() + 1 }
     let out = std.text.with_capacity(size)
-    for l in t.lines { out.push(l.text); out.push("\n") }
+    for l in t.lines {
+        if !t.pretty { out.push(l.text); out.push("\n"); continue }
+        for r in ekg.doc.json_rows(l.text, l.own) {
+            for i in 0..r.indent { out.push(" ") }
+            if r.gap != 0 { out.push(l.text[r.from..r.gap]); out.push(" ") }
+            out.push(l.text[std.num.max<u64>(r.from, r.gap)..r.to])
+            out.push("\n")
+        }
+    }
     out
 }
 
@@ -215,19 +227,58 @@ priv fn fits(line: str, from: u64, w: u64) -> u64 {
     if to == from && from < line.len() { line.len() } else { to }
 }
 
+/// Bytes `from..to` of a line, `x` columns into its row number `row`.
+@derive(Copy)
+priv struct Strip { row: u64, x: u64, from: u64, to: u64 }
+
+/// How line `i` lies on the page: at least one strip, from top to bottom.
+priv fn Text.strips(t: Text, i: u64) -> Vec<Strip> {
+    let line: view str = t.lines[i].text
+    let out: Vec<Strip> = []
+    let row: u64 = 0
+    let rows: Vec<ekg.doc.JsonRow> = if t.pretty { ekg.doc.json_rows(line, t.lines[i].own) } else { [ekg.doc.JsonRow { to: line.len() }] }
+    for r in rows {
+        // What wraps goes on under its own beginning, as far as there is room for that.
+        let indent = if t.wrap { std.num.min<u64>(r.indent, t.wide / 2) } else { r.indent }
+        let x = indent
+        let from = r.from
+        if r.gap != 0 {
+            loop {
+                let to = if t.wrap { std.num.min<u64>(fits(line, from, t.wide - x), r.gap) } else { r.gap }
+                out.push(Strip { row, x, from, to })
+                x += line[from..to].str_width() + 1
+                from = to
+                if from == r.gap { break }
+                row += 1
+                x = indent
+            }
+            if t.wrap && x + 2 > t.wide { row += 1; x = indent }
+        }
+        loop {
+            let to = if t.wrap { std.num.min<u64>(fits(line, from, t.wide - x), r.to) } else { r.to }
+            out.push(Strip { row, x, from, to })
+            row += 1
+            from = to
+            if from >= r.to { break }
+            x = indent
+        }
+    }
+    out
+}
+
 /// The rows line `i` takes.
 priv fn Text.height(t: Text, i: u64) -> u64 {
-    if !t.wrap { return 1 }
-    let line: view str = t.lines[i].text
-    let rows: u64 = 1
-    let at = fits(line, 0, t.wide)
-    while at < line.len() { at = fits(line, at, t.wide); rows += 1 }
-    rows
+    if t.is_flat() { return 1 }
+    let strips = t.strips(i)
+    strips[strips.len() - 1].row + 1
 }
+
+/// Every line takes one row.
+priv fn Text.is_flat(t: Text) -> bool { !t.wrap && !t.pretty }
 
 /// Where the screen starts when it shows the end.
 priv fn Text.last_place(t: Text) -> (u64, u64) {
-    if !t.wrap { return (if t.lines.len() > t.page { t.lines.len() - t.page } else { 0 }, 0) }
+    if t.is_flat() { return (if t.lines.len() > t.page { t.lines.len() - t.page } else { 0 }, 0) }
     let left = t.page
     let i = t.lines.len()
     while i > 0 {
@@ -241,6 +292,8 @@ priv fn Text.last_place(t: Text) -> (u64, u64) {
 
 /// Keeps the screen within the text. Answers whether it shows the end.
 priv fn Text.settle(mut t: Text) -> bool {
+    // The line may have become shorter, or another one.
+    if t.above > 0 && t.top < t.lines.len() { t.above = std.num.min<u64>(t.above, t.height(t.top) - 1) }
     let (top, above) = t.last_place()
     let at_end = t.top > top || t.top == top && t.above >= above
     if at_end || t.follow { t.top = top; t.above = above }
@@ -251,14 +304,21 @@ priv fn Text.settle(mut t: Text) -> bool {
 priv fn Text.scroll(mut t: Text, by: i64) {
     t.follow = false
     let left = std.num.max<i64>(by, 0 - by).to_u64()
-    if !t.wrap { t.top = if by >= 0 { t.top + left } else if t.top > left { t.top - left } else { 0 } } else {
+    if t.is_flat() { t.top = if by >= 0 { t.top + left } else if t.top > left { t.top - left } else { 0 } } else {
         while left > 0 && by < 0 {
-            if t.above > 0 { t.above -= 1 } else if t.top > 0 { t.top -= 1; t.above = t.height(t.top) - 1 } else { break }
-            left -= 1
+            if t.above >= left { t.above -= left; break }
+            left -= t.above + 1
+            t.above = 0
+            if t.top == 0 { break }
+            t.top -= 1
+            t.above = t.height(t.top) - 1
         }
-        while left > 0 && t.top < t.lines.len() {
-            if t.above + 1 < t.height(t.top) { t.above += 1 } else { t.top += 1; t.above = 0 }
-            left -= 1
+        while left > 0 && by > 0 && t.top < t.lines.len() {
+            let below = t.height(t.top) - t.above - 1
+            if below >= left { t.above += left; break }
+            left -= below + 1
+            t.top += 1
+            t.above = 0
         }
     }
     if t.settle() && by > 0 { t.follow = t.grows }
@@ -338,6 +398,7 @@ pub fn Text.on_event(mut t: Text, e: terminal.Event) -> Act {
     else if code == 'n' && !t.hits.is_empty() { t.at = (t.at + 1) % t.hits.len(); t.show_hit() }
     else if code == 'N' && !t.hits.is_empty() { t.at = (t.at + t.hits.len() - 1) % t.hits.len(); t.show_hit() }
     else if code == 'w' { t.wrap = !t.wrap; t.left = 0; t.above = 0 }
+    else if code == 'p' && t.dress is .Json { t.pretty = !t.pretty; t.left = 0; t.above = 0 }
     else if code == 'f' { t.full = !t.full }
     else if code == terminal.KEY_ESCAPE && t.is_searching() { t.needle = Needle {}; t.search() }
     else { return .Nothing }
@@ -359,38 +420,49 @@ priv fn key_end(line: str) -> u64 {
     0
 }
 
+/// The colours of the line: its own, and those of the JSON that begins before byte `until`. A
+/// program that coloured its JSON itself has the last word.
+priv fn Styled.inks_with_json(s: Styled, until: u64, p: Palette) -> Vec<Ink> {
+    let pieces = ekg.doc.json_pieces(s.text, s.own, until)
+    if pieces.is_empty() || !s.inks.is_empty() && s.inks[s.inks.len() - 1].to > pieces[0].from { return s.inks.clone() }
+    let out = s.inks.clone()
+    for j in pieces {
+        out.push(Ink { from: j.from, to: j.to, color: match j.part { .Key => p.accent, .Text => p.good, .Number => p.busy, .Word => p.strong, .Mark => p.muted } })
+    }
+    out
+}
+
 /// Where a row of text goes.
 @derive(Copy)
 priv struct Slot { x: u64, y: u64, w: u64, ground: terminal.Color }
 
-/// Paints bytes `from..to` of a line, then lights up what the needle finds in them.
-priv fn put_row(mut g: terminal.Grid, at: Slot, s: Styled, from: u64, to: u64, key: u64, mut needle: Needle, p: Palette) {
+/// Paints bytes `from..to` of a line, then lights up what the needle found in them.
+priv fn put_row(mut g: terminal.Grid, at: Slot, text: str, inks: Vec<Ink>, from: u64, to: u64, key: u64, lit: Vec<regex.Span>, p: Palette) {
     let base = terminal.style_fg_bg(p.text, at.ground)
     let x = at.x
     let end = at.x + at.w
     let done = from
     if key > done && key <= to {
-        x = terminal.put_str_range(mut g, x, at.y, end - x, s.text, done, key, terminal.style_fg_bg(p.accent, at.ground))
+        x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, key, terminal.style_fg_bg(p.accent, at.ground))
         done = key
     }
-    for ink in s.inks {
+    for ink in inks {
         if ink.to <= done { continue }
         if ink.from >= to || x >= end { break }
-        if ink.from > done { x = terminal.put_str_range(mut g, x, at.y, end - x, s.text, done, ink.from, base); done = ink.from }
+        if ink.from > done { x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, ink.from, base); done = ink.from }
         if x >= end { break }
         let stop = std.num.min<u64>(ink.to, to)
         let color: terminal.Color = if ink.color == .Default { p.text } else { ink.color }
-        x = terminal.put_str_range(mut g, x, at.y, end - x, s.text, done, stop, terminal.style_full(color, at.ground, if ink.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
+        x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, stop, terminal.style_full(color, at.ground, if ink.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
         done = stop
     }
-    if done < to && x < end { let _ = terminal.put_str_range(mut g, x, at.y, end - x, s.text, done, to, base) }
-    if needle.is_empty() { return }
-    for span in needle.spans(s.text) {
+    if done < to && x < end { let _ = terminal.put_str_range(mut g, x, at.y, end - x, text, done, to, base) }
+    for span in lit {
         if span.hi <= from || span.lo >= to { continue }
         let lo = std.num.max<u64>(span.lo, from)
-        let before = s.text[from..lo].str_width()
+        let before = text[from..lo].str_width()
         if before >= at.w { break }
-        let _ = terminal.put_str_range(mut g, at.x + before, at.y, at.w - before, s.text, lo, std.num.min<u64>(span.hi, to), terminal.style_fg_bg(terminal.hex_color(0x111827), p.busy))
+        let _ = terminal.put_str_range(mut g, at.x + before, at.y, at.w - before, text, lo, std.num.min<u64>(span.hi, to), terminal.style_fg_bg(terminal.hex_color(0x111827), p.busy))
     }
 }
 
@@ -436,17 +508,26 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
         let line: view Styled = t.lines[i]
         let ground = if i == hit { p.select } else { none }
         let key = if t.dress is .Yaml { key_end(line.text) } else { 0 }
-        let from = if t.wrap || t.left == 0 { 0 } else { fits(line.text, 0, t.left) }
-        loop {
-            let to = if t.wrap { fits(line.text, from, t.wide) } else { line.text.len() }
-            if above > 0 { above -= 1 } else {
-                if ground != none { terminal.clear_rect(mut g, terminal.rect(0, y, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
-                put_row(mut g, Slot { x: margin, y, w: t.wide, ground }, line, from, to, key, mut t.needle, p)
-                y += 1
-            }
-            from = to
-            if from >= line.text.len() || y >= t.page + margin { break }
+        let left = if t.wrap { 0 } else { t.left }
+        let lit = t.needle.spans(line.text)
+        let strips = t.strips(i)
+        let end = t.page + margin
+        // A long line may go on far beyond the screen, and there it needs no colours.
+        let until = if t.is_flat() { fits(line.text, 0, left + t.wide) } else { line.text.len() }
+        for s in strips { if s.row >= above + end - y { until = s.from; break } }
+        let inks = if t.dress is .Json { line.inks_with_json(until, p) } else { line.inks.clone() }
+        for s in strips {
+            if s.row < above { continue }
+            let row = y + s.row - above
+            if row >= end { break }
+            if ground != none && s.x == 0 { terminal.clear_rect(mut g, terminal.rect(0, row, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
+            let from = if left > s.x { std.num.min<u64>(fits(line.text, s.from, left - s.x), s.to) } else { s.from }
+            let x = if left > s.x { 0 } else { s.x - left }
+            if x < t.wide { put_row(mut g, Slot { x: margin + x, y: row, w: t.wide - x, ground }, line.text, inks, from, s.to, key, lit, p) }
         }
+        let rows = strips[strips.len() - 1].row + 1
+        y += rows - std.num.min<u64>(above, rows)
+        above -= std.num.min<u64>(above, rows)
         i += 1
     }
     if t.full { if !f.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, 0, g.rows - 1, g.cols, f.problem, terminal.style_fg_bg(p.bad, p.select)) } } else {
@@ -491,7 +572,8 @@ test "the end of wrapped text is reachable, and following lets go and takes hold
     press(mut t, 'k')
     assert !t.follow && t.top == 1 && t.above == 0
     press(mut t, 'k')
-    assert t.top == 0
+    press(mut t, 'k')
+    assert t.top == 0 && t.above == 0
     press(mut t, 'j')
     press(mut t, 'j')
     assert t.follow && t.top == 1 && t.above == 1
@@ -515,4 +597,25 @@ test "lines leaving at the front keep the reader's place" {
     t.go_to(3)
     t.cut_front(2)
     assert t.first() == 1 && t.lines[t.first()].text == "d"
+}
+
+/// The row as it is on the screen.
+priv fn row_of(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols { out.push(terminal.cell_text(g, x, y)) }
+    out.trim_end()
+}
+
+test "spread JSON wraps under its own beginning, and moves sideways as a whole" {
+    let t = Text { dress: .Json, pretty: true, wrap: true }
+    t.set("x {\"key\":\"0123456789abcdefghij\",\"b\":[1]}\n\u{1b}[31m{\"a\":1}\u{1b}[0m\n")
+    let g = terminal.new_grid(24, 14)
+    t.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
+    assert row_of(g, 1) == " x {" && row_of(g, 2) == "   \"key\": \"0123456789ab" && row_of(g, 3) == "   cdefghij\"," && row_of(g, 4) == "   \"b\": [" && row_of(g, 5) == "     1"
+    // Its own colours go along.
+    assert row_of(g, 9) == "   \"a\": 1" && terminal.cell_style(g, 3, 9).fg == terminal.ansi(1) && terminal.cell_style(g, 3, 4).fg == palette(t.colors).accent
+    t.wrap = false
+    t.left = 4
+    t.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
+    assert row_of(g, 1).is_empty() && row_of(g, 2) == " ey\": \"0123456789abcdef" && row_of(g, 4) == " 1"
 }

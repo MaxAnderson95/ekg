@@ -28,7 +28,7 @@ pub struct Logs {
 /// `subject` says whose logs these are.
 pub fn Logs.new(subject: str, move follow: ekg.kube.Follow) -> Logs {
     let title = if follow.previous { "previous logs $subject" } else { "logs $subject" }
-    Logs { follow: move follow, text: Text { title, grows: true, follow: true } }
+    Logs { follow: move follow, text: Text { title, dress: .Json, grows: true, follow: true } }
 }
 
 /// Starts out as the settings say; the keys still change it.
@@ -58,7 +58,7 @@ priv fn time_text(at: i64) -> str {
 priv fn Logs.dress(v: Logs, k: Kept) -> Styled {
     let p = palette(v.text.colors)
     let s = Styled {}
-    if k.rule { s.push_ink(k.line.body, p.accent, false); return s }
+    if k.rule { s.push_ink(k.line.body, p.accent, false); s.own = s.text.len(); return s }
     if v.times {
         s.push_ink(if k.line.at == 0 { "                        " } else { time_text(k.line.at) }, p.muted, false)
         s.text.push(" ")
@@ -67,7 +67,9 @@ priv fn Logs.dress(v: Logs, k: Kept) -> Styled {
     let color = pod_color(from.pod_number)
     if v.follow.is_wide() { s.push_ink(from.pod, color, false); s.text.push(" ") }
     if v.named || k.line.note { s.push_ink(from.container, color, true); s.text.push(" ") }
-    if k.line.note { s.push_ink(k.line.body, p.busy, false) } else { s.push_foreign(k.line.body) }
+    if k.line.note { s.push_ink(k.line.body, p.busy, false) }
+    s.own = s.text.len()
+    if !k.line.note { s.push_foreign(k.line.body) }
     s
 }
 
@@ -210,7 +212,7 @@ pub fn Logs.on_event(mut v: Logs, e: terminal.Event) -> Act {
 priv fn Logs.set_hints(mut v: Logs) {
     let since = v.follow.since
     v.text.hints = [
-        Hint { key: "/", text: "filter" }, Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }
+        Hint { key: "/", text: "filter" }, Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }, Hint { key: "p", text: "pretty", on: v.text.pretty }
         Hint { key: "t", text: "time", on: v.times }, Hint { key: "a", text: "all", on: v.follow.all }, Hint { key: "m", text: "mark" }, Hint { key: "C", text: "clear" }
         Hint { key: "0", text: "tail", on: since is .Tail }, Hint { key: "1", text: "head", on: since is .Head }
         Hint { key: "2", text: "1m", on: since == .Seconds { n: 60 } }, Hint { key: "3", text: "5m", on: since == .Seconds { n: 300 } }
@@ -230,4 +232,72 @@ pub fn Logs.paint(mut v: Logs, mut g: terminal.Grid, move f: Frame) {
     if v.text.len() == 0 && g.rows >= 5 && f.problem.is_empty() {
         let _ = terminal.put_str_clipped(mut g, 1, 2, g.cols - 1, if v.kept.is_empty() { "Waiting for lines." } else { "No line matches. Esc clears the filter." }, terminal.style_fg(palette(f.colors).muted))
     }
+}
+
+/// Logs of a pod with one container, a page of 3 rows, and `bodies` a second apart.
+priv fn sample_logs(bodies: Vec<str>) -> Logs {
+    let follow = ekg.kube.Follow.pod("web", "a", "", false)
+    follow.know(b"k8s\x00\x12\x0c\x0a\x03\x0a\x01a\x12\x05\x12\x03\x0a\x01c")
+    let v = Logs.new("a", move follow)
+    for i in 0..bodies.len() { v.receive(10 * (i + 1).to_i64(), bodies[i]) }
+    v.look()
+    v
+}
+
+priv fn Logs.receive(mut v: Logs, at: i64, body: str) {
+    v.follow.fresh.push(ekg.kube.LogLine { at, source: 0, body: body.clone() })
+    v.settle()
+}
+
+priv fn Logs.press(mut v: Logs, code: u32) { let _ = v.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+/// Paints it, which is what keeps the page within the text.
+priv fn Logs.look(mut v: Logs) {
+    let g = terminal.new_grid(60, 5)
+    v.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
+}
+
+/// What the line at the top of the screen says.
+priv fn Logs.top_line(v: Logs) -> str { v.text.lines[v.text.top].text.clone() }
+
+test "a spread line is still one line to all that counts lines" {
+    let v = sample_logs(["one", "{\"n\":1,\"m\":2}", "three", "{\"n\":4}", "five"])
+    let flat = v.text.whole()
+    v.press('p')
+    v.look()
+    // The last rows are `  "n": 4`, `}` and `five`.
+    assert v.text.pretty && v.text.len() == 5 && v.top_line() == "{\"n\":4}" && v.text.above == 1
+    assert v.text.whole() == "one\n{\n  \"n\": 1,\n  \"m\": 2\n}\nthree\n{\n  \"n\": 4\n}\nfive\n"
+    for i in 0..3 { v.press('k') }
+    assert v.top_line() == "{\"n\":1,\"m\":2}" && v.text.above == 3 && !v.text.follow
+    // Late lines go in above and below, and old ones leave; what is on screen stays.
+    v.receive(5, "late")
+    v.receive(25, "later")
+    assert v.top_line() == "{\"n\":1,\"m\":2}" && v.text.above == 3
+    v.follow.cap = 4
+    v.receive(60, "six")
+    assert v.kept.len() == 8 - 4 && v.text.len() == 4
+    v.press('p')
+    assert !v.text.pretty && flat.contains("{\"n\":4}\n") && v.text.whole().contains("{\"n\":4}\n")
+}
+
+test "switching keeps the line at the top" {
+    let v = sample_logs(["a", "{\"n\":1,\"m\":2}", "b", "c", "d", "e", "f"])
+    v.press('g')
+    v.press('j')
+    for i in 0..2 {
+        v.press('p')
+        v.look()
+        assert v.top_line() == "{\"n\":1,\"m\":2}" && v.text.above == 0 && !v.text.follow
+    }
+}
+
+test "the filter goes by the line as it was written, in both views" {
+    let v = sample_logs(["{\"level\":\"info\",\"n\":1}", "plain", "{\"level\":\"error\",\"n\":2}"])
+    v.press('p')
+    for c in "/l\":\"error\",\"n".chars() { v.press(c) }
+    assert v.text.len() == 1 && v.text.whole() == "{\n  \"level\": \"error\",\n  \"n\": 2\n}\n"
+    v.press(terminal.KEY_ENTER)
+    v.press('p')
+    assert v.text.whole() == "{\"level\":\"error\",\"n\":2}\n"
 }
