@@ -11,7 +11,7 @@ the guide and its internals are not.
 - `kube/fetch.blood`: `Fetch`, one answer being put together. Use it for any one-off request.
 - `kube/feed.blood`: `Feed`, a list kept live by a watch. Built-in kinds come as protobuf, each with its columns and row in one function pair picked by `decoder.blood`; everything else, config maps and secrets included, as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
-- `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting.
+- `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting. A line of `Text` may take several rows (wrapped, or spread JSON): `Text.strips` works them out for the lines on screen only, and everything else counts lines.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
 - `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
 - `view/ahead.blood`: `Ahead`, the object under a resting cursor fetched before anyone asks, so `y`, `d` and `l` open at once on a slow link. Never a secret.
@@ -22,6 +22,7 @@ the guide and its internals are not.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/guard.blood`: ends a port-forward when its pod is gone. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
 - `settings/`: K9s's own files, read and never written. `views.blood` has its custom views and jumps, `plugins.blood` its plugins, and `Settings.in_context` what one context adds.
 - `doc/path.blood`: values out of JSON by JSONPath, and Go templates over them. A feed made `with_paths` ends its rows in such cells, at the price of whole objects.
+- `doc/json_text.blood`: finds JSON in a line of text, to colour it and to spread it over rows. It works on the text, never on values, and its head says what counts as JSON.
 - `kube/memory.blood`: rows kept on disk for the first moments of the next start. `Feed.borrow_from` does the same within a run.
 - `kube/usage.blood`: CPU and memory, the one thing that is polled, and only for the feed on screen.
 - `view/filter.blood`, `view/order.blood`, `view/drill.blood`: what the filter lets through, how cells compare, and where Enter, `o`, `z` and Shift-J go.

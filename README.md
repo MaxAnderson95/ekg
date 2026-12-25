@@ -73,6 +73,8 @@ Press `?` on any page for the keys that work there. The ones to start with:
 | `Space` | mark a row, so that the next action applies to every marked one |
 | `[` `]` `-` | the earlier, later and last command |
 
+JSON in logs is coloured, also behind a timestamp or a level, and `p` spreads it over several rows. The filter still goes by the line as the program wrote it. Lines without JSON stay as they are.
+
 Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:workloads`, `:xray KIND`, `:helm`, `:can USER`, `:users`, `:groups`, `:pf`, `:dir PATH`, `:aliases`, `:help`.
 
 ## Settings
