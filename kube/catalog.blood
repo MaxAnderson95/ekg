@@ -25,6 +25,13 @@ pub fn Kind.path(k: Kind, namespace_name: str) -> str {
 /// `apps/v1/deployments`, the way K9s writes kinds.
 pub fn Kind.whole(k: Kind) -> str { if k.group.is_empty() { "${k.version}/${k.plural}" } else { "${k.group}/${k.version}/${k.plural}" } }
 
+/// The groups of the kinds that keys have a meaning of their own for.
+priv const NATIVE: [str; 7] = ["", "apps", "batch", "networking.k8s.io", "rbac.authorization.k8s.io", "scheduling.k8s.io", "apiextensions.k8s.io"]
+
+/// The plural of a kind of Kubernetes' own. Empty for one that only shares its name, as Knative's
+/// services do, so that nothing meant for the original is done to it.
+pub fn Kind.native(k: Kind) -> str { for g in NATIVE { if k.group == g { break k.plural.clone() } } else { "" } }
+
 pub fn Kind.can(k: Kind, verb: str) -> bool { for v in k.verbs { if v == verb { return true } } else { false } }
 
 pub struct Catalog {
@@ -172,5 +179,6 @@ test "reads discovery and finds kinds by any of their names" {
         assert found is .Some(k) && k.version == "v1" && k.scales && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
     }
     assert c.of_object("Deployment", "apps/v1beta1") is .Some(_) && c.of_object("Deployment", "v1") is .None
+    assert Kind { group: "apps", plural: "deployments" }.native() == "deployments" && Kind { group: "serving.knative.dev", plural: "services" }.native().is_empty()
     assert c.find("nolist") is .None && c.complete("dep") == "deployments"
 }

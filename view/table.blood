@@ -401,7 +401,8 @@ pub fn Table.on_event(mut t: Table, rows: Vec<ekg.kube.Row>, e: terminal.Event) 
         'P' => { sort_on(mut t, 1); t.arrange(rows) }
         'A' => { sort_on(mut t, t.columns.len() + 3); t.arrange(rows) }
         'j' => move_to(mut t, rows, at + 1)
-        'k' => move_to(mut t, rows, at - 1)
+        // With Ctrl it kills pods, and must not move the cursor on what is no pod.
+        'k' if !ctrl => move_to(mut t, rows, at - 1)
         'g' => move_to(mut t, rows, 0)
         'G' => move_to(mut t, rows, t.order.len().to_i64())
         '/' => { t.typing = true; t.filter = ""; t.arrange(rows) }
