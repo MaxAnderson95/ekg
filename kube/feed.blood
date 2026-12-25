@@ -38,6 +38,8 @@ pub struct Column {
     pub wide: bool = false
     /// Coloured by the row's health.
     pub tone: bool = false
+    /// Counts what is in this state, and has its colour unless there is none.
+    pub counts: Health = .Good
     pub sense: Sense = .Text
     /// The capital letter that sorts by it; 0 for none.
     pub key: u32 = 0
@@ -51,6 +53,8 @@ pub struct Column {
     pub gauge: Gauge = .None
     /// Nothing to show in it for now.
     pub hidden: bool = false
+    /// Shorter words for its cells, for when the table does not fit.
+    pub briefly: Vec<(str, str)> = []
 }
 
 /// What the server sends for a kind, and what becomes of it.
@@ -163,10 +167,10 @@ pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Que
 }
 
 /// Rows put together from the lists of several kinds.
-pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, kinds: Vec<Kind>, limits: ekg.settings.Limits) -> Feed {
+pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, move columns: Vec<Column>, kinds: Vec<Kind>, limits: ekg.settings.Limits) -> Feed {
     let parts: Vec<Feed> = []
     for k in kinds { parts.push(Feed.new(k, if k.namespaced { namespace_name.clone() } else { "" }, "")) }
-    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: blend.columns() }, parts: move parts, blend, limits, ordered: blend != Blend.Workloads }
+    Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: move columns }, parts: move parts, blend, limits, ordered: blend != Blend.Workloads }
 }
 
 /// Brings blended rows up to date. Runs once for a batch of events, since it goes through all.

@@ -13,7 +13,9 @@ the guide and its internals are not.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
 - `view/table.blood`, `view/text.blood`: the two things a page can be. Pure state and painting. A line of `Text` may take several rows (wrapped, or spread JSON): `Text.strips` works them out for the lines on screen only, and everything else counts lines.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
-- `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
+- `view/look.blood`: how everything looks. The rules are at its head: what each tone and surface means. Pages name a tone and a surface, never a colour, and a new page follows the rules or changes them there.
+- `view/frame.blood`: the bar above a page and the one below: title, tally, trouble, cluster, keys that fit, what is typed, news. `view/complete.blood`: the list over a command being typed. `view/level.blood`: which log lines call themselves errors.
+- `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`. The status a description opens with comes from the same functions in `kube/` as the table's (`PodState`, `job_state`, `node_state`).
 - `view/ahead.blood`: `Ahead`, the object under a resting cursor fetched before anyone asks, so `y`, `d` and `l` open at once on a slow link. Never a secret.
 - `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice. Every patch and delete carries the uid of the object on screen.
 - `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.
@@ -54,7 +56,7 @@ about Homebrew's OpenSSL. `package.blood` cannot set it: Blood refuses such a fl
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
 seen working against the live cluster and compared with `kubectl`. `dev/latency.py MARKER COMMAND...`
 times launch and keypresses, `dev/first_paint.py` the first rows, `dev/switch.py` going to another kind, and `dev/proxy.py` puts a slow link or a CONNECT
-proxy in between. `dev/fault/main.go` is an API server that misbehaves: refusals, GOAWAY, watches that end at once. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted.
+proxy in between. `dev/fault/main.go` is an API server that misbehaves: refusals, GOAWAY, watches that end at once. `@FILE.png` as a key of `drive.sh` takes a picture; look at one after changing how something is painted, also with `LIGHT=1`, `MONO=1`, a skin, and at 40x10. Timings need `NO_COLOR` unset: without colours every paint goes over the screen once more.
 
 Test on a throwaway [kind](https://kind.sigs.k8s.io) cluster, never on one somebody uses, and set
 `K9S_CONFIG_DIR` to an empty folder so that your own K9s settings stay out of it. Speed only shows with
@@ -63,6 +65,7 @@ many objects: the timings in the README are from about 4,900 pods.
 ## Blood traps met here
 
 - `if x is .Some(v)` binds a copy: to change it, `let y = v` and store it back. A list element changes in place, an option's payload does not.
+- A `priv` method is private to its file, a `priv` function to its namespace.
 - `str` has `push`, not `push_str`; bytes are `let raw: [u8] = s`.
 - `Vec.pop` and `remove` fail on empty: write `try v.pop()`.
 - Siblings need full paths: `ekg.kube.Row` inside `ekg.view`.

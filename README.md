@@ -5,14 +5,7 @@
 
 A Kubernetes terminal UI for people who know [K9s](https://k9scli.io) and wish it were faster. It has the same keys and the same commands, and it reads your K9s settings. It is written from scratch in [Blood](https://github.com/anomalyco/blood), shares no code with K9s, and is not affiliated with it.
 
-```
- pods in shop 6                                                                          kind-dev  v1.37.0
- NAME                       READY  STATUS            RESTARTS   CPU  %CPU/R    MEM  %MEM/R  NODE       AGE
- api-7d9f6c5b8-2xkqp          1/1  Running                  0   12m      12  180Mi      70  worker-1    3d
- api-7d9f6c5b8-lm4zt          1/1  Running                  0   11m      11  176Mi      69  worker-2    3d
- checkout-5b8c9d7f4-9wq2n     0/1  CrashLoopBackOff        17                               worker-2   71m
- ? help  : go to  / filter  Enter containers  d describe  y YAML  l logs  s shell
-```
+![Pods in every namespace: failing ones in red, those not ready in yellow, finished ones in grey, everything else plain, and the name of the cluster at the top right](dev/screen.png)
 
 ## How fast
 
@@ -73,13 +66,19 @@ Press `?` on any page for the keys that work there. The ones to start with:
 | `Space` | mark a row, so that the next action applies to every marked one |
 | `[` `]` `-` | the earlier, later and last command |
 
-JSON in logs is coloured, also behind a timestamp or a level, and `p` spreads it over several rows. The filter still goes by the line as the program wrote it. Lines without JSON stay as they are.
+While you type a command, ekg lists what it may become, with short names and API groups. `↑` and `↓` choose; Enter and Tab do what they would without the list until you do.
+
+The top line counts what is failing, not ready and well, and always ends with the cluster you are on, after `read-only` when nothing can be changed. The bottom line shows as many keys as fit.
+
+JSON in logs is coloured, also behind a timestamp or a level, and `p` spreads it over several rows. The filter still goes by the line as the program wrote it. Lines without JSON stay as they are. A line that calls itself an error or a warning has that word coloured, and errors a mark in the margin. In the logs of several pods, what all their names begin with is left out on screen; the filter, `c` and `Ctrl-S` have the whole names.
 
 Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:workloads`, `:xray KIND`, `:helm`, `:can USER`, `:users`, `:groups`, `:pf`, `:dir PATH`, `:aliases`, `:help`.
 
 ## Settings
 
 ekg reads K9s's files where K9s keeps them, and never writes to them: `config.yaml`, `aliases.yaml`, `hotkeys.yaml`, `plugins.yaml`, `views.yaml`, `jumps.yaml`, `skins/`, and the files per cluster and context. `K9S_CONFIG_DIR` and `K9S_SKIN` work as they do for K9s.
+
+Without a skin, ekg keeps the terminal's own background and takes dark or light colours to fit it, if the terminal tells which it is. A skin colours every page, except that text too faint for its background is made darker or lighter until it can be read. `NO_COLOR` works too: nothing is told by colour alone.
 
 It writes to `~/.local/state/ekg`, in files that nobody else can read: what you save with `Ctrl-S` (which goes to `screenDumpDir` if you set one), and the rows of the tables you last looked at. Those rows are what you see in the first moments of the next start, marked with their age, until the server answers. ConfigMaps, Secrets and custom resources are never kept that way, and nothing can be changed or deleted from such a row. Delete the folder whenever you like.
 

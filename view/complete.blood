@@ -1,0 +1,223 @@
+/// What the command line being typed may become, listed over it to choose from. The first one is what
+/// Enter does anyway, so the list changes nothing for who does not look at it.
+namespace ekg.view
+
+priv struct Choice { word: str, about: str }
+
+/// The most that is listed at once.
+priv const CHOICES: u64 = 8
+
+/// What Enter makes of the line: `depl` runs as `deployments` unless it already means something.
+pub fn App.meant(a: App, line: str) -> str { if a.catalog.find(line) is .None { "$line${hint_for(a, line)}" } else { line.clone() } }
+
+/// The part of the line that is being completed: its last word, without the `@` of a context.
+priv fn last_word(line: str) -> str {
+    let from: u64 = 0
+    let raw: [u8] = line
+    for i in 0..raw.len() { if raw[i] == ' ' { from = i + 1 } }
+    if from > 0 && from < line.len() && line[from..from + 1] == "@" { from += 1 }
+    line[from..line.len()].clone()
+}
+
+/// The word for a kind that means it and no other of the same name.
+priv fn App.word_for(a: App, k: ekg.kube.Kind) -> str { if a.catalog.find(k.plural) is .Some(first) && first.whole() != k.whole() { "${k.plural}.${k.group}" } else { k.plural.clone() } }
+
+priv fn about_kind(k: ekg.kube.Kind) -> str {
+    let words = k.short.clone()
+    for n in ekg.kube.nicknames(k.plural) { if k.group.is_empty() || k.group == "apps" || k.group == "batch" { if !words.contains(n) { words.push(n.clone()) } } }
+    let out = std.text.join(words, " ")
+    if !out.is_empty() && !k.group.is_empty() { out.push("  ") }
+    out.push(k.group)
+    out
+}
+
+/// What a whole command line made of one word shows.
+priv fn App.explain(a: App, line: str) -> Option<Choice> {
+    let word = std.text.ascii_lower_str(line)
+    if a.settings.aliases.get_view(word) is .Some(meaning) { return .Some(Choice { word, about: ":$meaning" }) }
+    let own = own_word(word)
+    if !own.is_empty() { for w in words() { if w.word == own { return .Some(Choice { word: own.clone(), about: w.about.clone() }) } } }
+    if a.catalog.find(word) is .Some(k) { return .Some(Choice { word: a.word_for(k), about: about_kind(k) }) }
+    .None
+}
+
+priv fn add_choice(mut out: Vec<Choice>, c: Choice) {
+    for x in out { if x.word == c.word { return } }
+    out.push(c.clone())
+}
+
+/// Everything the line may become, the likeliest first.
+priv fn App.choices(a: App) -> Vec<Choice> {
+    let line = a.command ?? ""
+    let out: Vec<Choice> = []
+    if line.is_empty() { return out }
+    let typed = last_word(line)
+    if line.contains(" ") {
+        if typed.starts_with("/") || typed.starts_with("-") || typed.contains("=") { return out }
+        for n in a.names_here(line) { if n.starts_with(typed) && n != typed { out.push(Choice { word: n.clone(), about: "" }) } }
+        out.sort_by { x, y => x.word.cmp(y.word) }
+        return out
+    }
+    if a.explain(a.meant(line)) is .Some(first) { out.push(first) }
+    let low = std.text.ascii_lower_str(line)
+    let more: Vec<Choice> = []
+    for word in a.settings.aliases.keys() { if word.starts_with(low) { more.push(Choice { word: word.clone(), about: ":${a.settings.aliases.get_cloned(word) ?? ""}" }) } }
+    for w in words() { if w.word.starts_with(low) { more.push(Choice { word: w.word.clone(), about: w.about.clone() }) } }
+    for k in a.catalog.kinds { if k.plural.starts_with(low) { more.push(Choice { word: a.word_for(k), about: about_kind(k) }) } }
+    more.sort_by { x, y => if x.word.len() == y.word.len() { x.word.cmp(y.word) } else { x.word.len().cmp(y.word.len()) } }
+    for c in more { add_choice(mut out, c) }
+    out
+}
+
+/// The names that the last word of a longer line may be: contexts or namespaces, as far as we know them.
+pub fn App.names_here(a: App, line: str) -> Vec<str> {
+    let words = line.split(" ")
+    let out: Vec<str> = []
+    if words[words.len() - 1].starts_with("@") || own_word(words[0]) == "contexts" { for c in a.contexts { out.push(c.name.clone()) }; return out }
+    for f in a.feeds { if f.kind.whole() == "v1/namespaces" && f.selector.is_empty() { for r in f.rows { out.push(r.name.clone()) }; break } }
+    out
+}
+
+/// Which choice is lit: the one picked, or else what Enter does.
+priv fn App.lit_choice(a: App, choices: Vec<Choice>) -> Option<u64> {
+    for i in 0..choices.len() { if choices[i].word == a.chosen { return .Some(i) } }
+    if choices.is_empty() || (a.command ?? "").contains(" ") || a.explain(a.meant(a.command ?? "")) is .None { .None } else { .Some(0) }
+}
+
+/// Moves to the next choice or the one before.
+pub fn App.choose(mut a: App, down: bool) {
+    let all = a.choices()
+    if all.is_empty() { return }
+    let to = if a.lit_choice(all) is .Some(i) { (i + if down { 1 } else { all.len() - 1 }) % all.len() } else if down { 0 } else { all.len() - 1 }
+    a.chosen = all[to].word.clone()
+}
+
+/// The line with the picked choice for its last word.
+pub fn App.with_choice(a: App) -> str {
+    let line = (a.command ?? "").clone()
+    if a.chosen.is_empty() { return line }
+    "${line[0..line.len() - last_word(line).len()]}${a.chosen}"
+}
+
+pub fn App.paint_command(a: App, mut g: terminal.Grid, f: Frame) {
+    let line = a.command ?? ""
+    let all = a.choices()
+    let lit = a.lit_choice(all)
+    let further = a.hint()
+    // What stands behind the cursor is where Enter leads. A name that was only guessed is not gone to.
+    let sure = !line.contains(" ") && a.explain("$line$further") is .Some(x) && a.explain(a.meant(line)) is .Some(y) && x.word == y.word
+    let typing = Typing { sign: ":", line: line.clone(), on: true, ghost: if sure { further.clone() } else { "" } }
+    if line.is_empty() { typing.ghost = " a kind or a command, then a namespace, /filter or @context" }
+    if !a.chosen.is_empty() { typing.ghost = if a.chosen.starts_with(last_word(line)) { a.chosen[last_word(line).len()..a.chosen.len()].clone() } else { "  ${a.chosen}" } }
+    if all.len() > 1 || !all.is_empty() && !sure {
+        let picked = !a.chosen.is_empty()
+        typing.hints = [hint("↑ ↓", "choose")]
+        if picked || !further.is_empty() { typing.hints.push(hint("Tab", if picked || sure { "complete" } else { "${last_word(line)}$further" })) }
+        typing.hints.push(hint("Enter", if picked || sure { "go" } else { "go as typed" }))
+        typing.hints.push(hint("Esc", "cancel"))
+    }
+    paint_typing(mut g, f, typing)
+    let room = std.num.min<u64>(CHOICES, if g.rows > 6 { g.rows - 5 } else { 0 })
+    if all.is_empty() || room == 0 || g.cols < 20 { return }
+    let shown = std.num.min<u64>(all.len(), room)
+    let at = lit ?? 0
+    let from = if at < shown { 0 } else { at + 1 - shown }
+    let word_w: u64 = 0
+    let about_w: u64 = 0
+    for i in from..from + shown { word_w = std.num.max<u64>(word_w, all[i].word.str_width()); about_w = std.num.max<u64>(about_w, all[i].about.str_width()) }
+    word_w = std.num.min<u64>(word_w, g.cols - 6)
+    let w = std.num.min<u64>(word_w + 4 + if about_w > 0 { about_w + 3 } else { 0 }, g.cols)
+    let typed = last_word(line)
+    for i in 0..shown {
+        let c: view Choice = all[from + i]
+        let y = g.rows - 1 - shown + i
+        let on = if lit == .Some(from + i) { f.look.lit } else { f.look.float }
+        on.lay(mut g, 0, y, w, 1)
+        let word = ui.tokens.fit(c.word, word_w, .Right)
+        let _ = terminal.put_str(mut g, 2, y, word, on.ink(.Strong))
+        if word.starts_with(typed) { let _ = terminal.put_str(mut g, 2, y, typed, on.bold(.Accent)) }
+        if word_w + 8 < w { let _ = terminal.put_str_fit(mut g, word_w + 5, y, w - word_w - 6, c.about, on.ink(.Muted), .Right) }
+    }
+    if all.len() > shown { f.look.float.scroll_bar_at(mut g, w - 1, g.rows - 1 - shown, shown, from, shown, all.len()) }
+}
+
+priv fn words_of(all: Vec<Choice>) -> str { let out: Vec<str> = []; for c in all { out.push(c.word.clone()) }; std.text.join(out, " ") }
+
+priv fn type_line(mut a: App, line: str) {
+    let _ = hit(mut a, terminal.KEY_ESCAPE)
+    let _ = hit(mut a, ':')
+    for c in line.chars() { let _ = hit(mut a, c) }
+}
+
+test "what is listed changes nothing until something is picked" {
+    let a = placeless()
+    for (typed, after) in [("po", "pods"), ("pu", "pulse"), ("por", "portforwards"), ("ctx", "ctx")] {
+        type_line(mut a, typed)
+        let all = a.choices()
+        assert a.lit_choice(all) == .Some(0) && all[0].word == (if after == "ctx" { "contexts" } else { after })
+        let _ = hit(mut a, terminal.KEY_TAB)
+        assert (a.command ?? "") == after
+    }
+    type_line(mut a, "por")
+    let _ = hit(mut a, terminal.KEY_ENTER)
+    assert a.pages[0].kind.plural == "portforwards"
+}
+
+test "a picked word goes where Enter and Tab go, and is forgotten once more is typed" {
+    let a = placeless()
+    a.catalog.kinds = []
+    type_line(mut a, "p")
+    assert words_of(a.choices()) == "pulse portforwards"
+    let _ = hit(mut a, terminal.KEY_DOWN)
+    assert a.chosen == "portforwards" && a.command == .Some("p")
+    let _ = hit(mut a, terminal.KEY_DOWN)
+    assert a.chosen == "pulse"
+    let _ = hit(mut a, terminal.KEY_UP)
+    let _ = hit(mut a, terminal.KEY_ENTER)
+    assert a.pages[0].kind.plural == "portforwards" && a.command is .None
+    type_line(mut a, "p")
+    let _ = hit(mut a, terminal.KEY_DOWN)
+    let _ = hit(mut a, 'u')
+    assert a.chosen.is_empty() && a.command == .Some("pu")
+    // Of a longer line, only the last word is another.
+    type_line(mut a, "ctx ")
+    assert words_of(a.choices()) == "dev prod" && a.lit_choice(a.choices()) is .None
+    let _ = hit(mut a, terminal.KEY_UP)
+    let _ = hit(mut a, terminal.KEY_TAB)
+    assert a.command == .Some("ctx prod") && a.chosen.is_empty()
+}
+
+test "a name that two groups have is listed so that it can be told apart" {
+    let a = placeless()
+    a.catalog.kinds = [a_kind("", "gadgets", "list"), a_kind("example.io", "gadgets", "list"), a_kind("", "gadgetries", "list")]
+    type_line(mut a, "gad")
+    assert words_of(a.choices()) == "gadgets gadgetries gadgets.example.io"
+}
+
+test "the list keeps to a small screen and shows what is picked" {
+    let a = placeless()
+    for i in 0..30 { a.catalog.kinds.push(a_kind("example.io", "gadget${10 + i}", "list")) }
+    type_line(mut a, "gad")
+    for _ in 0..20 { let _ = hit(mut a, terminal.KEY_DOWN) }
+    for (cols, rows) in [(40u64, 10u64), (20, 5), (12, 6), (220, 60)] {
+        let g = terminal.new_grid(cols, rows)
+        a.paint(mut g, "", "", 0)
+        assert row_of(g, rows - 1).starts_with(" :gad")
+    }
+    let g = terminal.new_grid(40, 10)
+    a.paint(mut g, "", "", 0)
+    assert row_of(g, 8).contains("gadget30")
+}
+
+priv fn foot_of(mut a: App) -> str { let g = terminal.new_grid(90, 10); a.paint(mut g, "", "", 0); row_of(g, 9) }
+
+test "a name is not promised to Enter before it is picked" {
+    let a = placeless()
+    type_line(mut a, "ctx pr")
+    assert foot_of(mut a) == " :ctx pr   ↑ ↓ choose  Tab prod  Enter go as typed  Esc cancel"
+    let _ = hit(mut a, terminal.KEY_DOWN)
+    assert foot_of(mut a) == " :ctx prod   ↑ ↓ choose  Tab complete  Enter go  Esc cancel"
+    // A first word goes where the ghost says.
+    type_line(mut a, "por")
+    assert foot_of(mut a).starts_with(" :portforwards")
+}

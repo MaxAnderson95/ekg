@@ -40,7 +40,7 @@ priv fn land(mut a: App, j: ekg.settings.Jump, about: Subject, object: std.json.
     let labels = ekg.doc.fill(j.labels, object)?
     let demands = read_demands(ekg.doc.fill(j.fields, object)?)
     let place = if j.place.is_empty() { about.namespace_name.clone() } else if j.place == "all" { "" } else { ekg.doc.fill(j.place, object)? }
-    let .Some(kind) = kind_named(a, j.to) else { a.note = "the server has no ${j.to}"; return }
+    let .Some(kind) = kind_named(a, j.to) else { a.say("the server has no ${j.to}", .Bad); return }
     let asked: Vec<str> = []
     let paths: Vec<ekg.doc.Path> = []
     let ours: Vec<Demand> = []
@@ -83,9 +83,9 @@ priv fn take_leap(mut a: App, e: ekg.net.Event) -> bool {
     if a.leap.is_empty() || !a.leap[0].fetch.on_event(e) { return false }
     if !a.leap[0].fetch.ended { return true }
     let p = a.leap.pop() ?? return true
-    if !p.fetch.is_ok() { a.note = "cannot read ${p.about.title()}: the server answered ${p.fetch.status}"; return true }
+    if !p.fetch.is_ok() { a.say("cannot read ${p.about.title()}: the server answered ${p.fetch.status}", .Bad); return true }
     let body = p.fetch.take_body()
-    try { land(mut a, p.jump, p.about, std.json.Cursor.new(body))? } catch { ekg.doc.BadPath { why } => a.note = "cannot jump from ${p.about.title()}: $why" }
+    try { land(mut a, p.jump, p.about, std.json.Cursor.new(body))? } catch { ekg.doc.BadPath { why } => a.say("cannot jump from ${p.about.title()}: $why", .Bad) }
     true
 }
 

@@ -9,7 +9,9 @@ s="ekg-drive-$$"
 trap 'tmux kill-session -t "$s" 2>/dev/null' EXIT
 # MONO=1 shows what a terminal without colours gets.
 look='-u NO_COLOR'; [ -n "${MONO:-}" ] && look='NO_COLOR=1'
-tmux new-session -d -s "$s" -x "$cols" -y "$rows" "env $look COLORTERM=truecolor TERM=tmux-256color K9S_CONFIG_DIR='${K9S_CONFIG_DIR:-}' KUBECONFIG='$KUBECONFIG' '$bin'; echo EXIT \$?; sleep 30"
+# LIGHT=1 is a terminal with a light ground, which tells so when asked.
+ground='default'; [ -n "${LIGHT:-}" ] && ground='fg=#1f2430,bg=#ffffff'
+tmux new-session -d -s "$s" -x "$cols" -y "$rows" "env $look COLORTERM=truecolor TERM=tmux-256color K9S_CONFIG_DIR='${K9S_CONFIG_DIR:-}' KUBECONFIG='$KUBECONFIG' '$bin'; echo EXIT \$?; sleep 30" \; set -w window-style "$ground"
 sleep "${WARM:-0.5}"
 for k in "$@"; do
   case "$k" in

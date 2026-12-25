@@ -26,7 +26,8 @@ vulnerability scans, the charts view, and the browser for saved screens.
 - [x] Columns as K9s for pods, nodes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs,
       services, endpoints, endpointslices, configmaps, secrets, namespaces, events, pv, pvc, storageclasses,
       serviceaccounts, roles, bindings, networkpolicies, pdb, crds, containers; server columns for the rest
-- [x] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds from config.yaml
+- [x] CPU and memory from metrics-server, against requests, limits and capacity, with thresholds from config.yaml.
+      Past the critical one, a share of a request stays yellow where K9s turns red: using more than was asked for is no failure
 - [x] Sort: shift-n/a/p/s and per-kind keys, shift-left/right column select
 - [x] Filter: regex, inverse `!`, labels `-l`, fuzzy `-f`
 - [x] Marks: space, ctrl-space range, ctrl-\ clear; actions apply to every mark

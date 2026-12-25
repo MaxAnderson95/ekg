@@ -13,13 +13,6 @@ pub struct Reader {
 pub fn Reader.of_doc(move d: Doc) -> Reader { Reader { docs: [move d] } }
 pub fn Reader.of_logs(move v: Logs) -> Reader { Reader { logs: [move v] } }
 
-/// Takes on the skin's colours.
-pub fn Reader.wear(mut r: Reader, c: ekg.settings.Colors) {
-    for d in mut r.docs { d.text.colors = c }
-    for v in mut r.logs { v.text.colors = c }
-    for t in mut r.texts { t.colors = c }
-}
-
 /// Opens without a frame, as the settings may ask of an object or a log.
 pub fn Reader.fill(mut r: Reader) {
     for d in mut r.docs { d.text.full = true }

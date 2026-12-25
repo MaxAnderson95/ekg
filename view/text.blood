@@ -5,9 +5,9 @@ namespace ekg.view
 @derive(Copy, Eq, Show)
 pub enum Dress { Plain, Yaml, Json }
 
-/// Bytes `from..to` of a line in a colour of their own.
+/// Bytes `from..to` of a line that are written in a way of their own.
 @derive(Copy)
-pub struct Ink { pub from: u64, pub to: u64, pub color: terminal.Color, pub bold: bool = false }
+pub struct Ink { pub from: u64, pub to: u64, pub tone: Tone, pub bold: bool = false }
 
 pub struct Styled {
     pub text: str = ""
@@ -15,13 +15,12 @@ pub struct Styled {
     pub inks: Vec<Ink> = []
     /// Where words from outside begin that may hold JSON; ours are before it.
     pub own: u64 = 0
+    /// Bytes that say what every line says. They count as text, but are not painted.
+    pub hide_from: u64 = 0
+    pub hide_to: u64 = 0
 }
 
-/// A key and what it does, on the bottom line; lit while it is switched on.
-pub struct Hint { pub key: str, pub text: str, pub on: bool = false }
-
 pub struct Text {
-    pub colors: ekg.settings.Colors = ekg.settings.Colors {}
     pub title: str = ""
     pub dress: Dress = .Plain
     /// More may come: reaching the end stays there while text arrives, scrolling up lets go.
@@ -37,6 +36,8 @@ pub struct Text {
     pub needle: Needle = Needle {}
     /// Beside the needle at the foot; how many lines match, when empty.
     pub tally: str = ""
+    /// Said at the top beside the title.
+    pub about: str = ""
     priv lines: Vec<Styled> = []
     /// The first line on screen, and how many rows of it are above the screen when it has several.
     priv top: u64 = 0
@@ -50,6 +51,9 @@ pub struct Text {
     priv hits: Vec<u64> = []
     priv at: u64 = 0
 }
+
+/// The keys that work on any text.
+priv fn text_hints() -> Vec<Hint> { [hint("/", "search"), hint("n N", "next"), hint("w", "wrap"), hint("c", "copy"), hint("Ctrl-S", "save"), hint("f", "full")] }
 
 pub fn Text.is_typing(t: Text) -> bool { t.typing }
 pub fn Text.is_searching(t: Text) -> bool { !t.needle.text.is_empty() }
@@ -98,7 +102,7 @@ pub fn Styled.push_foreign(mut s: Styled, line: str) {
             if raw[start - 1] == '[' {
                 while i < raw.len() && (raw[i] < 0x40 || raw[i] > 0x7e) { i += 1 }
                 if i < raw.len() && raw[i] == 'm' {
-                    if s.text.len() > from && (color != .Default || bold) { s.inks.push(Ink { from, to: s.text.len(), color, bold }) }
+                    if s.text.len() > from && (color != .Default || bold) { s.inks.push(Ink { from, to: s.text.len(), tone: .Own { color }, bold }) }
                     from = s.text.len()
                     read_colors(line[start..i], mut color, mut bold)
                 }
@@ -117,14 +121,14 @@ pub fn Styled.push_foreign(mut s: Styled, line: str) {
         s.text.push(line[i..end])
         i = end
     }
-    if s.text.len() > from && (color != .Default || bold) { s.inks.push(Ink { from, to: s.text.len(), color, bold }) }
+    if s.text.len() > from && (color != .Default || bold) { s.inks.push(Ink { from, to: s.text.len(), tone: .Own { color }, bold }) }
 }
 
-/// Adds our own words in a colour.
-pub fn Styled.push_ink(mut s: Styled, words: str, color: terminal.Color, bold: bool) {
+/// Adds our own words.
+pub fn Styled.push_ink(mut s: Styled, words: str, tone: Tone, bold: bool) {
     let from = s.text.len()
     s.text.push(words)
-    s.inks.push(Ink { from, to: s.text.len(), color, bold })
+    s.inks.push(Ink { from, to: s.text.len(), tone, bold })
 }
 
 /// How far a refresh may move a line before we stop looking for it.
@@ -237,11 +241,18 @@ priv fn Text.strips(t: Text, i: u64) -> Vec<Strip> {
     let out: Vec<Strip> = []
     let row: u64 = 0
     let rows: Vec<ekg.doc.JsonRow> = if t.pretty { ekg.doc.json_rows(line, t.lines[i].own) } else { [ekg.doc.JsonRow { to: line.len() }] }
+    let hidden = t.lines[i].hide_from
+    let seen = t.lines[i].hide_to
     for r in rows {
         // What wraps goes on under its own beginning, as far as there is room for that.
         let indent = if t.wrap { std.num.min<u64>(r.indent, t.wide / 2) } else { r.indent }
         let x = indent
         let from = r.from
+        if seen > hidden && from <= hidden && seen <= std.num.max<u64>(r.gap, r.to) && line[from..hidden].str_width() + 2 < t.wide {
+            out.push(Strip { row, x, from, to: hidden })
+            x += line[from..hidden].str_width()
+            from = seen
+        }
         if r.gap != 0 {
             loop {
                 let to = if t.wrap { std.num.min<u64>(fits(line, from, t.wide - x), r.gap) } else { r.gap }
@@ -297,7 +308,7 @@ priv fn Text.settle(mut t: Text) -> bool {
     let (top, above) = t.last_place()
     let at_end = t.top > top || t.top == top && t.above >= above
     if at_end || t.follow { t.top = top; t.above = above }
-    at_end
+    at_end || t.follow
 }
 
 /// Moves the screen by rows.
@@ -405,137 +416,151 @@ pub fn Text.on_event(mut t: Text, e: terminal.Event) -> Act {
     .Repaint
 }
 
-/// Where a YAML key ends (its colon), or 0 when the line has none.
-priv fn key_end(line: str) -> u64 {
+/// How a line of YAML is written: names apart from their values, and what is no text apart from what is.
+priv fn yaml_inks(line: str) -> Vec<Ink> {
     let raw: [u8] = line
+    let out: Vec<Ink> = []
     let i: u64 = 0
-    while i < raw.len() && (raw[i] == ' ' || raw[i] == '-') { i += 1 }
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '-' && i + 1 < raw.len() && raw[i + 1] == ' ') { i += 1 }
+    if i > 1 && raw[i - 2] == '-' { out.push(Ink { from: i - 2, to: i - 1, tone: .Muted }) }
+    if i == raw.len() { return out }
+    if raw[i] == '#' || line == "---" { out.push(Ink { from: i, to: raw.len(), tone: .Muted }); return out }
     let start = i
+    let from = i
     while i < raw.len() {
         let b = raw[i]
-        if b == ':' && (i + 1 == raw.len() || raw[i + 1] == ' ') { return if i > start { i } else { 0 } }
-        if b == ' ' || b == '"' || b == '{' { return 0 }
+        if b == ':' && i > start && (i + 1 == raw.len() || raw[i + 1] == ' ') {
+            out.push(Ink { from: start, to: i, tone: .Key })
+            out.push(Ink { from: i, to: i + 1, tone: .Muted })
+            from = std.num.min<u64>(i + 2, raw.len())
+            break
+        }
+        if b == ' ' || b == '"' || b == '{' { break }
         i += 1
     }
-    0
+    let value = line[from..raw.len()]
+    let digits: [u8] = value
+    let number = !value.is_empty() && (for b in digits { if !(b >= '0' && b <= '9' || b == '.' || b == '-') { break false } } else { true })
+    if number || value == "true" || value == "false" || value == "null" || value == "{}" || value == "[]" { out.push(Ink { from, to: raw.len(), tone: .Value }) }
+    out
 }
 
-/// The colours of the line: its own, and those of the JSON that begins before byte `until`. A
+/// The inks of the line: its own, and those of the JSON that begins before byte `until`. A
 /// program that coloured its JSON itself has the last word.
-priv fn Styled.inks_with_json(s: Styled, until: u64, p: Palette) -> Vec<Ink> {
+priv fn Styled.inks_with_json(s: Styled, until: u64) -> Vec<Ink> {
     let pieces = ekg.doc.json_pieces(s.text, s.own, until)
     if pieces.is_empty() || !s.inks.is_empty() && s.inks[s.inks.len() - 1].to > pieces[0].from { return s.inks.clone() }
     let out = s.inks.clone()
     for j in pieces {
-        out.push(Ink { from: j.from, to: j.to, color: match j.part { .Key => p.accent, .Text => p.good, .Number => p.busy, .Word => p.strong, .Mark => p.muted } })
+        out.push(Ink { from: j.from, to: j.to, tone: match j.part { .Key => .Key, .Text => .Text, .Number | .Word => .Value, .Mark => .Muted } })
     }
     out
 }
 
 /// Where a row of text goes.
 @derive(Copy)
-priv struct Slot { x: u64, y: u64, w: u64, ground: terminal.Color }
+priv struct Slot { x: u64, y: u64, w: u64, on: Surface }
 
-/// Paints bytes `from..to` of a line, then lights up what the needle found in them.
-priv fn put_row(mut g: terminal.Grid, at: Slot, text: str, inks: Vec<Ink>, from: u64, to: u64, key: u64, lit: Vec<regex.Span>, p: Palette) {
-    let base = terminal.style_fg_bg(p.text, at.ground)
+/// Bytes `from..to` of a line that stand out from whatever ink they are in.
+@derive(Copy)
+priv struct Lit { from: u64, to: u64, style: terminal.Style }
+
+/// Paints bytes `from..to` of a line, then what stands out in them.
+priv fn put_row(mut g: terminal.Grid, at: Slot, text: str, inks: Vec<Ink>, from: u64, to: u64, lit: Vec<Lit>) {
+    let base = at.on.ink(.Text)
     let x = at.x
     let end = at.x + at.w
     let done = from
-    if key > done && key <= to {
-        x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, key, terminal.style_fg_bg(p.accent, at.ground))
-        done = key
-    }
     for ink in inks {
         if ink.to <= done { continue }
         if ink.from >= to || x >= end { break }
         if ink.from > done { x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, ink.from, base); done = ink.from }
         if x >= end { break }
         let stop = std.num.min<u64>(ink.to, to)
-        let color: terminal.Color = if ink.color == .Default { p.text } else { ink.color }
-        x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, stop, terminal.style_full(color, at.ground, if ink.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }))
+        x = terminal.put_str_range(mut g, x, at.y, end - x, text, done, stop, if ink.bold { at.on.bold(ink.tone) } else { at.on.ink(ink.tone) })
         done = stop
     }
     if done < to && x < end { let _ = terminal.put_str_range(mut g, x, at.y, end - x, text, done, to, base) }
     for span in lit {
-        if span.hi <= from || span.lo >= to { continue }
-        let lo = std.num.max<u64>(span.lo, from)
+        if span.to <= from || span.from >= to { continue }
+        let lo = std.num.max<u64>(span.from, from)
         let before = text[from..lo].str_width()
-        if before >= at.w { break }
-        let _ = terminal.put_str_range(mut g, at.x + before, at.y, at.w - before, text, lo, std.num.min<u64>(span.hi, to), terminal.style_fg_bg(terminal.hex_color(0x111827), p.busy))
-    }
-}
-
-/// The line being typed, on the bottom row.
-priv fn paint_typed(mut g: terminal.Grid, typed: str, typing: bool, tally: str, p: Palette) {
-    let foot = g.rows - 1
-    terminal.clear_rect(mut g, terminal.rect(0, foot, g.cols, 1), terminal.style_fg(p.text))
-    let next = terminal.put_str(mut g, 1, foot, "/", terminal.style_fg(p.accent))
-    next = terminal.put_str_clipped(mut g, next, foot, g.cols - next - 1, typed, terminal.style_fg(p.strong))
-    if typing { terminal.set_cursor(mut g, next, foot, true) }
-    if next + tally.str_width() + 2 < g.cols { let _ = terminal.put_str(mut g, next + 2, foot, tally, terminal.style_fg(p.muted)) }
-}
-
-priv fn paint_hints(mut g: terminal.Grid, hints: Vec<Hint>, f: Frame, p: Palette) {
-    let x: u64 = 1
-    let room = if f.taken < g.cols { g.cols - f.taken } else { 0 }
-    let crumbs: view str = f.crumbs
-    let long = crumbs.str_width() + 2
-    if f.taken == 0 && long > 2 && long * 2 < g.cols { room = g.cols - long; let _ = terminal.put_str(mut g, room, g.rows - 1, crumbs, terminal.style_fg(p.muted)) }
-    for h in hints {
-        let line = "${h.key} ${h.text}"
-        if x + line.str_width() >= room { break }
-        x = terminal.put_str(mut g, x, g.rows - 1, line, terminal.style_fg(if h.on { p.accent } else { p.muted })) + 2
+        if before >= at.w { continue }
+        let _ = terminal.put_str_range(mut g, at.x + before, at.y, at.w - before, text, lo, std.num.min<u64>(span.to, to), span.style)
     }
 }
 
 pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
-    let p = palette(f.colors)
-    let none: terminal.Color = .Default
-    terminal.clear(mut g)
-    terminal.hide_cursor(mut g)
+    let l = f.look
+    l.begin(mut g)
     if g.rows < 5 || g.cols < 20 { return }
     let margin: u64 = if t.full { 0 } else { 1 }
     let bare = f.bare && !t.full && !t.typing && !t.is_searching()
     t.page = g.rows - if bare { 1 } else { 2 * margin }
-    t.wide = g.cols - 2 * margin
-    let _ = t.settle()
+    // One column stays empty before the scroll bar.
+    t.wide = g.cols - 3 * margin
+    let at_end = t.settle()
     let y = margin
     let i = t.top
     let above = t.above
     let hit = if t.hits.is_empty() { t.lines.len() } else { t.hits[t.at] }
     while y < t.page + margin && i < t.lines.len() {
         let line: view Styled = t.lines[i]
-        let ground = if i == hit { p.select } else { none }
-        let key = if t.dress is .Yaml { key_end(line.text) } else { 0 }
+        let on = if i == hit { l.lit } else { l.page }
         let left = if t.wrap { 0 } else { t.left }
-        let lit = t.needle.spans(line.text)
+        let lit: Vec<Lit> = []
         let strips = t.strips(i)
         let end = t.page + margin
         // A long line may go on far beyond the screen, and there it needs no colours.
-        let until = if t.is_flat() { fits(line.text, 0, left + t.wide) } else { line.text.len() }
+        let until = if t.is_flat() { fits(line.text, 0, left + t.wide + line.hide_to - line.hide_from) } else { line.text.len() }
         for s in strips { if s.row >= above + end - y { until = s.from; break } }
-        let inks = if t.dress is .Json { line.inks_with_json(until, p) } else { line.inks.clone() }
+        let inks = if t.dress is .Json { line.inks_with_json(until) } else if t.dress is .Yaml { yaml_inks(line.text) } else { line.inks.clone() }
+        if t.dress is .Json && level_in(line.text, line.own) is .Some(level) {
+            lit.push(Lit { from: level.from, to: level.to, style: on.bold(level.tone) })
+            if level.tone == Tone.Bad && margin > 0 && above == 0 { let _ = terminal.put_str(mut g, 0, y, "▌", on.ink(.Bad)) }
+        }
+        for span in t.needle.spans(line.text) { lit.push(Lit { from: span.lo, to: span.hi, style: if i == hit { on.block(.Accent) } else { on.found() } }) }
         for s in strips {
             if s.row < above { continue }
             let row = y + s.row - above
             if row >= end { break }
-            if ground != none && s.x == 0 { terminal.clear_rect(mut g, terminal.rect(0, row, g.cols, 1), terminal.style_fg_bg(p.text, ground)) }
+            if i == hit && s.x == 0 { on.lay(mut g, 0, row, g.cols, 1) }
             let from = if left > s.x { std.num.min<u64>(fits(line.text, s.from, left - s.x), s.to) } else { s.from }
             let x = if left > s.x { 0 } else { s.x - left }
-            if x < t.wide { put_row(mut g, Slot { x: margin + x, y: row, w: t.wide - x, ground }, line.text, inks, from, s.to, key, lit, p) }
+            if x >= t.wide { continue }
+            let w = t.wide - x
+            let to = s.to
+            if !t.full && fits(line.text, from, w) < to {
+                let short = fits(line.text, from, w - 1)
+                // It never answers less than one character, which may be too wide.
+                to = if short > to { from } else { short }
+                let _ = terminal.put_str(mut g, margin + x + line.text[from..to].str_width(), row, "…", on.ink(.Muted))
+            }
+            put_row(mut g, Slot { x: margin + x, y: row, w, on }, line.text, inks, from, to, lit)
         }
         let rows = strips[strips.len() - 1].row + 1
         y += rows - std.num.min<u64>(above, rows)
         above -= std.num.min<u64>(above, rows)
         i += 1
     }
-    if t.full { if !f.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, 0, g.rows - 1, g.cols, f.problem, terminal.style_fg_bg(p.bad, p.select)) } } else {
-        paint_header(mut g, p, t.title, if t.lines.is_empty() { "" } else { "${t.top + 1}/${t.lines.len()}" }, f)
+    if t.full {
+        if !f.problem.is_empty() { l.lit.lay(mut g, 0, g.rows - 1, g.cols, 1); let _ = terminal.put_str_clipped(mut g, 0, g.rows - 1, g.cols, f.problem, l.lit.ink(.Bad)) }
+        return
     }
-    if t.typing || t.is_searching() && !t.full {
-        paint_typed(mut g, t.needle.text, t.typing, if !t.tally.is_empty() { t.tally.clone() } else if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" }, p)
-    } else if !t.full && !bare { paint_hints(mut g, t.hints, f, p) }
+    let all = t.lines.len()
+    let tally: Vec<(str, Tone)> = []
+    if all > 0 { tally.push((if t.top == 0 && at_end { "$all line${if all == 1 { "" } else { "s" }}" } else { "${t.top + 1}-$i of $all" }, .Muted)) }
+    if !t.about.is_empty() { tally.push((t.about.clone(), .Muted)) }
+    paint_header(mut g, f, t.title, tally)
+    if t.top > 0 || !at_end { l.page.scroll_bar(mut g, margin, t.page, t.top, if at_end { all - t.top } else { std.num.max<u64>(std.num.min<u64>(i, all - 1) - t.top, 1) }, all) }
+    if all == 0 { l.say_empty(mut g, 2, f.empty, f.advice) }
+    if t.typing || t.is_searching() {
+        let typing = Typing { sign: "/", line: t.needle.text.clone(), on: t.typing, tally: if !t.tally.is_empty() { t.tally.clone() } else if t.hits.is_empty() { "no matches" } else { "${t.at + 1} of ${t.hits.len()}" } }
+        if t.needle.is_empty() { typing.tally = "" }
+        typing.hints = if t.typing { [hint("Enter", "keep"), hint("Esc", "clear")] } else { [hint("Esc", "clear")] }
+        if !t.typing { for h in t.hints { if h.key != "/" { typing.hints.push(h.clone()) } } }
+        paint_typing(mut g, f, typing)
+    } else if !bare { paint_foot(mut g, f, t.hints) }
 }
 
 priv fn press(mut t: Text, code: u32) { let _ = t.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
@@ -544,8 +569,8 @@ test "colours become inks and what breaks the grid goes" {
     let s = Styled {}
     s.push_foreign("\x1b[1;31mred\x1b[0m\tx\x1b]0;title\x07y\x1b[38;5;208mz\x1b[2K!")
     assert s.text == "red    xyz!" && s.inks.len() == 2
-    assert s.inks[0].bold && s.inks[0].to == 3 && s.inks[0].color == terminal.ansi(1)
-    assert s.inks[1].from == 9 && s.inks[1].color == terminal.palette(208)
+    assert s.inks[0].bold && s.inks[0].to == 3 && s.inks[0].tone == Tone.Own { color: terminal.ansi(1) }
+    assert s.inks[1].from == 9 && s.inks[1].tone == Tone.Own { color: terminal.palette(208) }
     let t = Text {}
     t.set("a\nb\n")
     assert t.len() == 2 && t.whole() == "a\nb\n"
@@ -561,7 +586,7 @@ test "search finds, steps and wraps around" {
     press(mut t, 'n')
     assert t.at == 1 && t.top > 0
     press(mut t, 'n')
-    assert t.at == 0 && key_end("  - name: x") == 8 && key_end("just text: no") == 0
+    assert t.at == 0
 }
 
 test "the end of wrapped text is reachable, and following lets go and takes hold" {
@@ -610,12 +635,35 @@ test "spread JSON wraps under its own beginning, and moves sideways as a whole" 
     let t = Text { dress: .Json, pretty: true, wrap: true }
     t.set("x {\"key\":\"0123456789abcdefghij\",\"b\":[1]}\n\u{1b}[31m{\"a\":1}\u{1b}[0m\n")
     let g = terminal.new_grid(24, 14)
-    t.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
-    assert row_of(g, 1) == " x {" && row_of(g, 2) == "   \"key\": \"0123456789ab" && row_of(g, 3) == "   cdefghij\"," && row_of(g, 4) == "   \"b\": [" && row_of(g, 5) == "     1"
+    t.paint(mut g, Frame {})
+    assert row_of(g, 1) == " x {" && row_of(g, 2) == "   \"key\": \"0123456789a" && row_of(g, 3) == "   bcdefghij\"," && row_of(g, 4) == "   \"b\": [" && row_of(g, 5) == "     1"
     // Its own colours go along.
-    assert row_of(g, 9) == "   \"a\": 1" && terminal.cell_style(g, 3, 9).fg == terminal.ansi(1) && terminal.cell_style(g, 3, 4).fg == palette(t.colors).accent
+    assert row_of(g, 9) == "   \"a\": 1" && terminal.cell_style(g, 3, 9).fg == terminal.ansi(1) && terminal.cell_style(g, 3, 4).fg == Look.usual(.None).page.color(.Key)
     t.wrap = false
     t.left = 4
-    t.paint(mut g, Frame { context: "", state: .Live, problem: "", now: 0 })
-    assert row_of(g, 1).is_empty() && row_of(g, 2) == " ey\": \"0123456789abcdef" && row_of(g, 4) == " 1"
+    t.paint(mut g, Frame {})
+    assert row_of(g, 1).is_empty() && row_of(g, 2) == " ey\": \"0123456789abcd…" && row_of(g, 4) == " 1"
+}
+
+test "YAML tells names, what is no text, and remarks apart" {
+    for (line, names) in [("  - name: x", 1u64), ("just text: no", 0), ("a:", 1), ("# a: b", 0), ("  uri: http://x", 1)] {
+        let n: u64 = 0
+        for ink in yaml_inks(line) { if ink.tone == Tone.Key { n += 1 } }
+        assert n == names
+    }
+    let ends: Vec<(str, Tone)> = [("n: 12", .Value), ("n: v12", .Muted), ("- true", .Value)]
+    for (line, tone) in ends { let inks = yaml_inks(line); assert inks[inks.len() - 1].tone == tone }
+}
+
+test "what every line says is kept but not painted" {
+    let t = Text {}
+    let s = Styled { hide_from: 2, hide_to: 6 }
+    s.push_foreign("t api-x hello api-y")
+    t.push(move s)
+    let g = terminal.new_grid(24, 6)
+    for wrap in [false, true] {
+        t.wrap = wrap
+        t.paint(mut g, Frame {})
+        assert row_of(g, 1) == " t x hello api-y" && t.whole() == "t api-x hello api-y\n"
+    }
 }

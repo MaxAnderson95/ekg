@@ -12,12 +12,12 @@ pub fn copied(text: str) -> str {
 }
 
 /// Asks the terminal to put the text on the clipboard, which works over SSH too. Answers what to
-/// tell the user.
-pub fn copy(mut host: terminal.Host, text: str) -> str needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+/// tell the user, and whether it went well.
+pub fn copy(mut host: terminal.Host, text: str) -> (str, bool) needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
     let bytes = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
-    if bytes.len() == 0 { return "too much to copy: save it with Ctrl-S" }
+    if bytes.len() == 0 { return ("too much to copy: save it with Ctrl-S", false) }
     let _ = host.write(bytes)
-    copied(text)
+    (copied(text), true)
 }
 
 /// `name-20261224-181500.yaml`.
@@ -72,17 +72,17 @@ pub fn folders(dump_dir: str, cluster: str, context: str) -> Vec<str> needs { st
 }
 
 /// Writes the text to a new file only the user can read, since it may hold secrets, in the first
-/// folder that takes it. Answers what to tell the user.
-pub fn save(folders: Vec<str>, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+/// folder that takes it. Answers what to tell the user, and whether it went well.
+pub fn save(folders: Vec<str>, name: str, text: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
     let trouble = ""
     for folder in folders {
         let file = stamped(name, std.time.Timestamp { ns: std.time.wall_ns() })
         try {
             write_private(folder, file, text)?
-            return "saved to $folder/$file"
+            return ("saved to $folder/$file", true)
         } catch { e => trouble = "cannot save to $folder/$file: $e" }
     }
-    trouble
+    (trouble, false)
 }
 
 test "the stamp goes before the ending" {

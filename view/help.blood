@@ -19,12 +19,12 @@ priv fn in_full(words: str) -> str {
     }
 }
 
-priv struct Help { p: Palette, narrow: bool, lines: Vec<Styled> = [] }
+priv struct Help { narrow: bool, lines: Vec<Styled> = [] }
 
 priv fn Help.heading(mut h: Help, words: str) {
     if !h.lines.is_empty() { h.lines.push(Styled {}) }
     let s = Styled {}
-    s.push_ink(words, h.p.accent, true)
+    s.push_ink(words, .Strong, true)
     h.lines.push(move s)
 }
 
@@ -38,8 +38,8 @@ priv fn Help.keys(mut h: Help, pairs: Vec<(str, str)>, wide: bool) {
             let key: view str = pairs[k].0
             let what: view str = pairs[k].1
             let room: u64 = if wide { 26 } else { 16 }
-            s.push_ink("  $key${" ".repeat(if key.str_width() + 2 < room { room - key.str_width() } else { 2 })}", h.p.strong, false)
-            s.push_ink("$what${if k + 1 < pairs.len() && !wide { " ".repeat(if what.str_width() < 34 { 34 - what.str_width() } else { 2 }) } else { "" }}", h.p.text, false)
+            s.push_ink("  $key${" ".repeat(if key.str_width() + 2 < room { room - key.str_width() } else { 2 })}", .Accent, false)
+            s.push_ink("$what${if k + 1 < pairs.len() && !wide { " ".repeat(if what.str_width() < 34 { 34 - what.str_width() } else { 2 }) } else { "" }}", .Text, false)
         }
         h.lines.push(move s)
         i += step
@@ -78,11 +78,15 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
         if !a.actions.read_only { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")) }
         out.push(("F", "port-forward"))
     }
-    for code in "esaritczuF".chars() {
-        if plan_for(k, code, false) is .Some(p) { if a.actions.read_only && !(p is .Forward) { continue }; let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
-    }
-    for code in "dkl".chars() {
-        if plan_for(k, code, true) is .Some(p) { if a.actions.read_only { continue }; let key = "Ctrl-"; std.text.push_scalar(mut key, code - 32); out.push((key, plan_words(p))) }
+    // The more often a key is needed, the earlier it comes: the bottom line has room for the first ones only.
+    for (codes, ctrl) in [("es", false), ("d", true), ("aritczuF", false), ("kl", true)] {
+        for code in codes.chars() {
+            let .Some(p) = plan_for(k, code, ctrl) else { continue }
+            if a.actions.read_only && !(p is .Forward) { continue }
+            let key = if ctrl { "Ctrl-" } else { "" }
+            std.text.push_scalar(mut key, if ctrl { code - 32 } else { code })
+            out.push((key, plan_words(p)))
+        }
     }
     if k.native() == "secrets" && k.can("get") { out.push(("x", "decode")) }
     if k.native() == "pods" { out.push(("o", "its node")) }
@@ -95,8 +99,11 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
 
 /// What fits on the bottom line of a table.
 priv fn table_hints(a: App, k: ekg.kube.Kind) -> Vec<Hint> {
-    let out: Vec<Hint> = [Hint { key: "?", text: "help" }, Hint { key: ":", text: "go to" }, Hint { key: "/", text: "filter" }]
-    for pair in keys_of(a, k) { if !pair.0.is_empty() { out.push(Hint { key: pair.0.clone(), text: pair.1.clone() }) } }
+    let out: Vec<Hint> = [hint("?", "help"), hint(":", "go to"), hint("/", "filter")]
+    for pair in keys_of(a, k) {
+        // Where Enter describes, one of the two keys is enough.
+        if !pair.0.is_empty() && !(pair.0 == "d" && out.len() > 3 && out[3].text == pair.1) { out.push(hint(pair.0, pair.1)) }
+    }
     out
 }
 
@@ -104,7 +111,7 @@ priv fn open_help(mut a: App) -> Wish {
     let top = a.pages.len() - 1
     let kind = a.pages[top].kind.clone()
     let reading = !a.pages[top].reader.is_empty()
-    let h = Help { p: palette(a.colors), narrow: a.cols < 110 }
+    let h = Help { narrow: a.cols < 110 }
     if !reading {
         let here = keys_of(a, kind)
         if !here.is_empty() { h.heading(if kind.plural == "usedby" { "Here" } else { "On ${kind.plural}" }); h.keys(here, false) }
@@ -124,7 +131,9 @@ priv fn open_help(mut a: App) -> Wish {
     }
     if reading {
         let here: Vec<(str, str)> = []
-        for x in a.pages[top].reader[0].hints() { here.push((x.key.replace("^", "Ctrl-"), in_full(x.text))) }
+        for x in a.pages[top].reader[0].hints() {
+            if x.key == SINCE_KEYS { for i in 0..SINCE.len() { here.push(("$i", in_full(SINCE[i]))) } } else { here.push((x.key.clone(), in_full(x.text))) }
+        }
         if !here.is_empty() { h.heading("On this page"); h.keys(here, false) }
         h.heading("Text")
         h.keys([("← →", "sideways"), ("Esc q", "end the search, or go back")], false)
@@ -140,10 +149,11 @@ priv fn open_help(mut a: App) -> Wish {
     for p in a.settings.plugins { if !reading && fits_scope(p, kind) && !(p.dangerous && a.actions.read_only) { mine.push((p.key.clone(), p.description.clone())) } }
     if !mine.is_empty() { h.heading("Yours"); h.keys(mine, false) }
     h.heading("Commands")
+    h.keys([("↑ ↓", "choose from what the words so far may become"), ("Tab", "complete"), ("Enter", "go")], true)
     let commands: Vec<(str, str)> = [(":pods web /api", "a kind, in a namespace, with a filter"), (":pods app=web", "with labels; quote them when they hold spaces: 'app in (a, b)'"), (":pods -f shp", "with letters in this order"), (":pods @prod", "on another cluster"), (":ns web", "go to a namespace")]
     for w in words() { commands.push((":${w.word}${if w.short.is_empty() { "" } else { " ${std.text.join(w.short, " ")}" }}", w.about.clone())) }
     h.keys(commands, true)
-    let text = Text { title: "help", dress: .Plain }
+    let text = Text { title: "help", dress: .Plain, hints: text_hints() }
     text.wrap = h.narrow
     text.set_lines(std.mem.take(mut h.lines))
     a.read(Subject { kind: own_kind("help", "help", false), namespace_name: "", name: "help" }, Reader.of_text(text))

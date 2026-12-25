@@ -10,8 +10,12 @@ priv const RETRY: u64 = 60 * SECOND
 @derive(Copy, Eq)
 pub enum Gauge { None, Pods, Cpu, CpuOfRequest, CpuOfLimit, Memory, MemoryOfRequest, MemoryOfLimit }
 
-/// How bad it is to be this full, in percent.
-pub fn strain(percent: f64, limit: ekg.settings.Limit) -> Health { if percent >= limit.critical { .Bad } else if percent >= limit.warn { .Busy } else { .Good } }
+/// How bad it is to be this full, in percent. More than was asked for is no failure, so a share of a
+/// request is never worse than `Busy`; at a limit, or with a node full, things begin to fail.
+pub fn Gauge.strain(g: Gauge, percent: f64, limits: ekg.settings.Limits) -> Health {
+    let limit = match g { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
+    if percent >= limit.critical && !(g is .CpuOfRequest | .MemoryOfRequest) { .Bad } else if percent >= limit.warn { .Busy } else { .Good }
+}
 
 /// Cores and bytes.
 @derive(Copy)
@@ -121,4 +125,10 @@ pub fn Meter.fill(m: Meter, columns: Vec<Column>, mut r: Row) {
             .None | .Pods => ""
         }
     }
+}
+
+test "more than was asked for is no failure, a full limit or node is" {
+    let limits = ekg.settings.Limits {}
+    for g in [Gauge.CpuOfRequest, .MemoryOfRequest] { assert g.strain(400.0, limits) == Health.Busy && g.strain(10.0, limits) == Health.Good }
+    for g in [Gauge.CpuOfLimit, .MemoryOfLimit, .Cpu, .Memory] { assert g.strain(100.0, limits) == Health.Bad && g.strain(10.0, limits) == Health.Good }
 }

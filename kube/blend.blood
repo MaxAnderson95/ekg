@@ -10,11 +10,14 @@ pub fn Blend.columns(b: Blend) -> Vec<Column> {
         .Workloads => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
         .Tree => [Column { title: "KIND" }, Column { title: "STATUS", tone: true }, Column { title: "READY", right: true }]
         .Pulse => [
-            Column { title: "HEALTH", tone: true, roomy: true }, Column { title: "OK", right: true, sense: .Number }, Column { title: "BUSY", right: true, sense: .Number }
-            Column { title: "BAD", right: true, sense: .Number }, Column { title: "ALL", right: true, sense: .Number }
+            Column { title: "HEALTH", tone: true }, Column { title: "FAILING", right: true, sense: .Number, counts: .Bad }, Column { title: "NOT READY", right: true, sense: .Number, counts: .Busy }
+            Column { title: "OK", right: true, sense: .Number }, Column { title: "ALL", right: true, sense: .Number }
         ]
     }
 }
+
+/// The kinds that rows may be of besides `Blend.kinds`.
+pub fn Blend.footing(b: Blend) -> Vec<str> { if b is .Tree { ["v1/serviceaccounts", "v1/persistentvolumeclaims", "v1/nodes"] } else { [] } }
 
 /// The kinds it reads, as `Catalog.find` takes them. A tree starts from one kind of the user's.
 pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
@@ -66,17 +69,21 @@ priv fn workload_rows(parts: Vec<Feed>) -> Vec<Row> {
     out
 }
 
-/// `■■■■■■■■□□` for a share of a whole.
-priv fn bar(part: f64, whole: f64) -> str {
+/// `■■■■■■■■□□` for a share of a whole, `rest` standing for what is missing from it.
+priv fn bar(part: f64, whole: f64, rest: str) -> str {
     let full: u64 = if whole <= 0.0 { 0 } else { std.num.min<u64>((part * 20.0 / whole + 0.5).to_u64(), 20) }
     // Anything wrong must show, however small its share.
     if full == 20 && part < whole { full = 19 }
-    "${"■".repeat(full)}${"□".repeat(20 - full)}"
+    "${"■".repeat(full)}${rest.repeat(20 - full)}"
 }
 
-priv fn usage_row(name: str, part: f64, whole: f64, limit: ekg.settings.Limit, words: str) -> Row {
+/// What is missing from a kind is what has a problem; what is missing from usage is only free.
+priv const TROUBLED: str = "□"
+priv const FREE: str = "·"
+
+priv fn usage_row(name: str, part: f64, whole: f64, gauge: Gauge, limits: ekg.settings.Limits, words: str) -> Row {
     let percent = if whole > 0.0 { part * 100.0 / whole } else { 0.0 }
-    Row { name: name.clone(), uid: "use/$name", health: strain(percent, limit), cells: ["${bar(part, whole)} $words", "", "", "", ""], what: "v1/nodes" }
+    Row { name: name.clone(), uid: "use/$name", health: gauge.strain(percent, limits), cells: ["${bar(part, whole, FREE)} $words", "", "", "", ""], what: "v1/nodes" }
 }
 
 priv fn usage_rows(nodes: Feed, limits: ekg.settings.Limits) -> Vec<Row> {
@@ -88,8 +95,8 @@ priv fn usage_rows(nodes: Feed, limits: ekg.settings.Limits) -> Vec<Row> {
         if nodes.meter.readings.get_cloned(row_key(r)) is .Some(n) { used.cpu += n.cpu; used.memory += n.memory }
     }
     [
-        usage_row("cpu in use", used.cpu, cpu.cpu_limit, limits.cpu, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
-        usage_row("memory in use", used.memory, cpu.memory_limit, limits.memory, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
+        usage_row("cpu in use", used.cpu, cpu.cpu_limit, .CpuOfLimit, limits, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
+        usage_row("memory in use", used.memory, cpu.memory_limit, .MemoryOfLimit, limits, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
     ]
 }
 
@@ -107,8 +114,8 @@ priv fn pulse_rows(parts: Vec<Feed>, limits: ekg.settings.Limits) -> Vec<Row> {
         let all = good + busy + bad
         if all == 0 && f.state is .Live { continue }
         let health: Health = if bad > 0 { .Bad } else if busy > 0 { .Busy } else { .Good }
-        let shown = if f.state is .Loading && all == 0 { "loading" } else if !f.problem.is_empty() && all == 0 { f.problem.clone() } else { "${bar(good.to_f64(), all.to_f64())} ${if all == 0 { 0 } else { good * 100 / all }}%" }
-        out.push(Row { name: f.kind.plural.clone(), uid: f.kind.whole(), health, cells: [shown, "$good", "$busy", "$bad", "$all"], what: f.kind.whole() })
+        let shown = if f.state is .Loading && all == 0 { "loading" } else if !f.problem.is_empty() && all == 0 { f.problem.clone() } else { "${bar(good.to_f64(), all.to_f64(), TROUBLED)} ${if all == 0 { 0 } else { good * 100 / all }}%" }
+        out.push(Row { name: f.kind.plural.clone(), uid: f.kind.whole(), health, cells: [shown, "$bad", "$busy", "$good", "$all"], what: f.kind.whole() })
     }
     out
 }
@@ -188,5 +195,5 @@ test "a tree draws its branches and skips replica sets nobody uses" {
 }
 
 test "a bar is full only when everything is" {
-    assert !bar(999.0, 1000.0).ends_with("■") && bar(5.0, 5.0).ends_with("■") && bar(0.0, 0.0).starts_with("□")
+    assert !bar(999.0, 1000.0, TROUBLED).ends_with("■") && bar(5.0, 5.0, TROUBLED).ends_with("■") && bar(0.0, 0.0, TROUBLED).starts_with("□")
 }

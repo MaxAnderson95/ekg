@@ -169,48 +169,113 @@ priv fn read_spec(src: [u8], pod: str) -> Wanted {
     w
 }
 
-priv struct Containers {
-    ready: u64 = 0
-    restarts: i64 = 0
-    /// When a container last died and was started again.
-    restarted: i64 = 0
-    running: bool = false
-    reason: str = ""
+/// How a container is doing, whichever encoding it came in.
+pub struct ContainerState {
+    /// Why it has not started, or not again.
+    pub waiting: str = ""
+    pub ended: bool = false
+    pub reason: str = ""
+    pub signal: i64 = 0
+    pub exit_code: i64 = 0
+    pub ready: bool = false
+    pub started: bool = false
 }
 
-/// Why a container is not running, or "" when it is.
-priv fn stopped_reason(state: [u8]) -> str {
-    let waiting = wire.text(wire.first(wire.first(state, 1), 1))
-    if !waiting.is_empty() { return waiting }
-    let ended = wire.first(state, 3)
-    if ended.len() == 0 { return "" }
-    let reason = wire.text(wire.first(ended, 3))
-    if !reason.is_empty() { return reason }
-    let signal = wire.number(ended, 2)
-    if signal != 0 { "Signal:$signal" } else { "ExitCode:${wire.number(ended, 1)}" }
+/// Why it is not running, or "" when it is.
+pub fn ContainerState.stopped(c: ContainerState) -> str {
+    if !c.waiting.is_empty() { return c.waiting.clone() }
+    if !c.ended { return "" }
+    if !c.reason.is_empty() { return c.reason.clone() }
+    if c.signal != 0 { "Signal:${c.signal}" } else { "ExitCode:${c.exit_code}" }
 }
 
-priv fn count_restarts(mut c: Containers, src: [u8]) {
-    c.restarts += wire.number(src, 5)
-    let died = time_at(wire.first(wire.first(src, 3), 3), 6)
-    if died > c.restarted { c.restarted = died }
+/// How bad it is for a container to have stopped for this reason.
+pub fn stopped_health(why: str) -> Health {
+    match why { "Completed" => .Done, "Waiting" | "ContainerCreating" | "PodInitializing" => .Busy, _ => .Bad }
 }
 
-priv fn count_container(mut c: Containers, src: [u8]) {
-    count_restarts(mut c, src)
-    let why = stopped_reason(wire.first(src, 2))
-    if why.is_empty() && wire.number(src, 4) != 0 { c.ready += 1; c.running = true }
+/// What the status of a pod is made of. The table reads it from protobuf and the description from JSON;
+/// what they make of it is the same.
+pub struct PodState {
+    pub phase: str = ""
+    pub reason: str = ""
+    pub gated: bool = false
+    pub is_ready: bool = false
+    pub initialized: bool = false
+    pub deleting: bool = false
+    /// How many containers have to be ready, sidecars included, and how many are.
+    pub total: u64 = 0
+    pub ready: u64 = 0
+    pub inits: u64 = 0
+    priv running: bool = false
+    priv stopped: str = ""
+    /// What the first init container that is not done holds up.
+    priv holding: str = ""
+    priv inits_seen: u64 = 0
+}
+
+/// Of a pod with so many containers, sidecars included, and so many init containers.
+pub fn PodState.new(total: u64, inits: u64, deleting: bool) -> PodState { PodState { total, inits, deleting } }
+
+pub fn PodState.add_container(mut p: PodState, c: ContainerState) {
+    let why = c.stopped()
+    if why.is_empty() && c.ready { p.ready += 1; p.running = true }
     // kubectl walks containers backwards, so the first one with a reason is the one shown.
-    if c.reason.is_empty() { c.reason = why }
+    if p.stopped.is_empty() { p.stopped = why }
 }
 
-/// What an init container still holds up, or "" when it is done. A sidecar is done once started.
-priv fn init_reason(src: [u8], sidecar: bool, done: u64, total: u64) -> str {
+/// Init containers come in the order they run. A sidecar is done once started. Answers whether it had
+/// its turn: those after the one still working have not begun.
+pub fn PodState.add_init(mut p: PodState, c: ContainerState, sidecar: bool) -> bool {
+    p.inits_seen += 1
+    if !p.holding.is_empty() { return false }
+    if c.ended && c.exit_code == 0 || sidecar && c.started {
+        if sidecar && c.ready { p.ready += 1 }
+        return true
+    }
+    let why = c.stopped()
+    p.holding = if why.is_empty() || why == "PodInitializing" { "Init:${p.inits_seen - 1}/${p.inits}" } else { "Init:$why" }
+    true
+}
+
+/// Whether init containers are still at work.
+pub fn PodState.is_starting(p: PodState) -> bool { !p.holding.is_empty() && !p.initialized }
+
+/// The STATUS that `kubectl get pods` shows, and how bad it is.
+pub fn PodState.status(p: PodState) -> (str, Health) {
+    let shown = if !p.reason.is_empty() { p.reason.clone() } else if p.gated { "SchedulingGated" } else { p.phase.clone() }
+    let starting = p.is_starting()
+    if starting { shown = p.holding.clone() }
+    else if !p.stopped.is_empty() { shown = if p.stopped == "Completed" && p.running { if p.is_ready { "Running" } else { "NotReady" } } else { p.stopped.clone() } }
+    if p.deleting {
+        if p.reason == "NodeLost" { shown = "Unknown" } else if p.phase != "Succeeded" && p.phase != "Failed" { shown = "Terminating" }
+    }
+    let health: Health = match shown {
+        "Completed" | "Succeeded" => .Done
+        "Running" => if p.ready == p.total && p.is_ready { .Good } else { .Busy }
+        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "SchedulingGated" | "NotReady" => .Busy
+        _ => if starting && shown.contains("/") { .Busy } else { .Bad }
+    }
+    (shown, health)
+}
+
+@derive(Copy)
+priv struct Restarts { count: i64 = 0, last: i64 = 0 }
+
+priv fn Restarts.add(mut r: Restarts, src: [u8]) {
+    r.count += wire.number(src, 5)
+    // When a container last died and was started again.
+    let died = time_at(wire.first(wire.first(src, 3), 3), 6)
+    if died > r.last { r.last = died }
+}
+
+/// Reads a `ContainerStatus`.
+priv fn read_state(src: [u8]) -> ContainerState {
     let state = wire.first(src, 2)
     let ended = wire.first(state, 3)
-    if ended.len() > 0 && wire.number(ended, 1) == 0 || sidecar && wire.number(src, 9) != 0 { return "" }
-    let why = stopped_reason(state)
-    if why.is_empty() || why == "PodInitializing" { "Init:$done/$total" } else { "Init:$why" }
+    let c = ContainerState { waiting: wire.text(wire.first(wire.first(state, 1), 1)), ended: ended.len() > 0, ready: wire.number(src, 4) != 0, started: wire.number(src, 9) != 0 }
+    if c.ended { c.reason = wire.text(wire.first(ended, 3)); c.signal = wire.number(ended, 2); c.exit_code = wire.number(ended, 1) }
+    c
 }
 
 pub fn pod_columns() -> Vec<Column> {
@@ -235,67 +300,42 @@ pub fn pod_row(src: [u8]) -> Row {
     let meta = read_meta(wire.first(src, 1))
     let want = read_spec(wire.first(src, 2), meta.name)
     let status = wire.first(src, 3)
-    let main = Containers {}
-    let init = Containers {}
-    let phase = ""
-    let reason = ""
+    let p = PodState.new(want.containers + want.sidecars.len(), want.inits, meta.deleting)
+    let main = Restarts {}
+    let init = Restarts {}
     let ip = ""
     let nominated = ""
     let qos = ""
-    let gated = false
-    let is_ready = false
-    let initialized = false
     let gates_open: u64 = 0
-    let holding = ""
-    let inits_seen: u64 = 0
     let at: u64 = 0
     while wire.next(status, mut at) is .Some(f) {
         match f.num {
-            1 => phase = wire.text(f.bytes)
+            1 => p.phase = wire.text(f.bytes)
             2 => {
                 let yes = wire.says(f.bytes, 2, "True")
-                if wire.says(f.bytes, 1, "Ready") { is_ready = yes }
-                else if wire.says(f.bytes, 1, "Initialized") { initialized = yes }
-                else if wire.says(f.bytes, 1, "PodScheduled") { gated = wire.says(f.bytes, 5, "SchedulingGated") }
+                if wire.says(f.bytes, 1, "Ready") { p.is_ready = yes }
+                else if wire.says(f.bytes, 1, "Initialized") { p.initialized = yes }
+                else if wire.says(f.bytes, 1, "PodScheduled") { p.gated = wire.says(f.bytes, 5, "SchedulingGated") }
                 else if yes && !want.gates.is_empty() && want.gates.contains(wire.text(wire.first(f.bytes, 1))) { gates_open += 1 }
             }
-            4 => reason = wire.text(f.bytes)
+            4 => p.reason = wire.text(f.bytes)
             6 => ip = wire.text(f.bytes)
-            8 => count_container(mut main, f.bytes)
+            8 => { main.add(f.bytes); p.add_container(read_state(f.bytes)) }
             9 => qos = wire.text(f.bytes)
             10 => {
-                // Containers after the one still working have not begun.
-                if holding.is_empty() {
-                    let sidecar = !want.sidecars.is_empty() && want.sidecars.contains(wire.text(wire.first(f.bytes, 1)))
-                    holding = init_reason(f.bytes, sidecar, inits_seen, want.inits)
-                    count_restarts(mut init, f.bytes)
-                    if sidecar { count_restarts(mut main, f.bytes); if holding.is_empty() && wire.number(f.bytes, 4) != 0 { main.ready += 1 } }
-                }
-                inits_seen += 1
+                let sidecar = !want.sidecars.is_empty() && want.sidecars.contains(wire.text(wire.first(f.bytes, 1)))
+                if p.add_init(read_state(f.bytes), sidecar) { init.add(f.bytes); if sidecar { main.add(f.bytes) } }
             }
             11 => nominated = wire.text(f.bytes)
             _ => {}
         }
     }
-    let total = want.containers + want.sidecars.len()
-    let shown = if !reason.is_empty() { reason.clone() } else if gated { "SchedulingGated" } else { phase.clone() }
-    let starting = !holding.is_empty() && !initialized
-    if starting { shown = holding.clone(); main.restarts = init.restarts; main.restarted = init.restarted }
-    else if !main.reason.is_empty() {
-        shown = if main.reason == "Completed" && main.running { if is_ready { "Running" } else { "NotReady" } } else { main.reason.clone() }
-    }
-    if meta.deleting {
-        if reason == "NodeLost" { shown = "Unknown" } else if phase != "Succeeded" && phase != "Failed" { shown = "Terminating" }
-    }
-    let health: Health = if shown == "Completed" || shown == "Succeeded" { .Done }
-        else if shown == "Running" { if main.ready == total && is_ready { .Good } else { .Busy } }
-        else if shown == "Pending" || shown == "ContainerCreating" || shown == "PodInitializing" || shown == "Terminating"
-            || shown == "SchedulingGated" || shown == "NotReady" || starting && shown.contains("/") { .Busy }
-        else { .Bad }
+    let (shown, health) = p.status()
+    if p.is_starting() { main = init }
     let b = want.budget
-    let finished = !meta.deleting && (phase == "Succeeded" || phase == "Failed")
+    let finished = !meta.deleting && (p.phase == "Succeeded" || p.phase == "Failed")
     let row = row_of(move meta, [
-        "${main.ready}/$total", shown, "${main.restarts}", moment(main.restarted), "", "", "", "", "", ""
+        "${p.ready}/${p.total}", shown, "${main.count}", moment(main.last), "", "", "", "", "", ""
         if b.cpu_request + b.cpu_limit == 0.0 { "" } else { "${cpu_text(b.cpu_request)}:${cpu_text(b.cpu_limit)}" }
         if b.memory_request + b.memory_limit == 0.0 { "" } else { "${memory_text(b.memory_request)}:${memory_text(b.memory_limit)}" }
         ip, want.node.clone(), want.account.clone(), nominated
@@ -305,4 +345,33 @@ pub fn pod_row(src: [u8]) -> Row {
     row.budget = b
     row.finished = finished
     row
+}
+
+priv fn a_pod(phase: str, containers: Vec<ContainerState>) -> PodState {
+    let p = PodState.new(containers.len(), 0, false)
+    p.phase = phase.clone()
+    p.initialized = true
+    p.is_ready = true
+    for c in containers { p.is_ready = p.is_ready && c.ready; p.add_container(c) }
+    p
+}
+
+test "a pod's status is kubectl's, and as bad as it is" {
+    let up = ContainerState { ready: true, started: true }
+    assert a_pod("Running", [up.clone(), up.clone()]).status() == ("Running", Health.Good)
+    assert a_pod("Running", [up.clone(), ContainerState { waiting: "CrashLoopBackOff" }]).status() == ("CrashLoopBackOff", Health.Bad)
+    assert a_pod("Running", [ContainerState { started: true }]).status() == ("Running", Health.Busy)
+    assert a_pod("Pending", [ContainerState { waiting: "ContainerCreating" }]).status() == ("ContainerCreating", Health.Busy)
+    assert a_pod("Succeeded", [ContainerState { ended: true, reason: "Completed" }]).status() == ("Completed", Health.Done)
+    assert a_pod("Failed", [ContainerState { ended: true, exit_code: 3 }]).status() == ("ExitCode:3", Health.Bad)
+    let leaving = a_pod("Running", [up.clone()])
+    leaving.deleting = true
+    assert leaving.status() == ("Terminating", Health.Busy)
+    // The first init container that is not done holds up the rest.
+    for (setup, words, health) in [(ContainerState { started: true }, "Init:1/3", Health.Busy), (ContainerState { ended: true, exit_code: 7, reason: "Error" }, "Init:Error", Health.Bad)] {
+        let p = PodState.new(1, 3, false)
+        p.phase = "Pending"
+        assert p.add_init(ContainerState { ended: true, reason: "Completed" }, false) && p.add_init(setup, false) && !p.add_init(ContainerState { waiting: "PodInitializing" }, false)
+        assert p.status() == (words.clone(), health)
+    }
 }
