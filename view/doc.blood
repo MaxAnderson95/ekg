@@ -262,7 +262,7 @@ pub fn Doc.paint(mut d: Doc, mut g: terminal.Grid, move f: Frame) {
     let hints: Vec<Hint> = [Hint { key: "/", text: "search" }, Hint { key: "n N", text: "next" }, Hint { key: "w", text: "wrap", on: d.text.wrap }, Hint { key: "r", text: "live", on: d.live }]
     if d.style is .Yaml { hints.push(Hint { key: "m", text: "managed fields", on: d.managed }) }
     if d.is_secret() { hints.push(Hint { key: "x", text: "decode", on: d.decoded }) }
-    for h in [("c", "copy"), ("^S", "save"), ("f", "full")] { hints.push(Hint { key: h.0.clone(), text: h.1.clone() }) }
+    for h in [("c", "copy"), ("Ctrl-S", "save"), ("f", "full")] { hints.push(Hint { key: h.0.clone(), text: h.1.clone() }) }
     d.text.hints = move hints
     d.text.paint(mut g, f)
 }

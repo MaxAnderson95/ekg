@@ -11,7 +11,8 @@ pub struct Related {
     priv sums: Vec<(str, i64, i64)> = []
 }
 
-priv struct Pair { depth: u64, key: str, words: str, tone: Tone }
+/// `aside` is said after the words, in grey.
+priv struct Pair { depth: u64, key: str, words: str, tone: Tone, aside: str = "" }
 
 /// The page being written. Pairs wait until their block ends, so that their values line up.
 priv struct Sheet {
@@ -37,8 +38,9 @@ priv fn Sheet.flush(mut s: Sheet) {
                 line.push_ink("${indent(p.depth)}${p.key}", .Muted, false)
                 line.text.push(" ".repeat(if used < widest { widest - used + 2 } else { 2 }))
             } else { line.text.push(" ".repeat(widest + 2)) }
+            if p.tone == Tone.Text { line.push_foreign(part) } else { line.push_ink(part, p.tone, first && p.tone == Tone.Bad && p.key == "Status") }
+            if first && !p.aside.is_empty() { line.push_ink("  ${p.aside}", .Muted, false) }
             first = false
-            if p.tone == Tone.Text { line.push_foreign(part) } else { line.push_ink(part, p.tone, false) }
             s.lines.push(move line)
         }
     }
@@ -83,14 +85,8 @@ priv fn Sheet.table(mut s: Sheet, depth: u64, head: Vec<str>, rows: Vec<Vec<str>
     }
 }
 
-/// How the name of a state is written; one that is well looks like any other word.
-priv fn word_tone(word: str) -> Tone {
-    match word {
-        "Pending" | "Waiting" | "ContainerCreating" | "PodInitializing" | "Terminating" | "Warning" | "Unknown" | "Released" => .Busy
-        "Failed" | "Lost" | "Error" | "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "OOMKilled" | "CreateContainerConfigError" | "NotReady" => .Bad
-        _ => .Text
-    }
-}
+/// How the name of a state is written, as in a table. A warning is no failure.
+priv fn word_tone(word: str) -> Tone { if word == "Warning" { .Busy } else { tone_of(ekg.kube.health_of(word)) } }
 
 /// The value at a path such as `spec.template`.
 priv fn look(v: std.json.Value, path: str) -> Option<view std.json.Value> {
@@ -304,9 +300,130 @@ priv fn Sheet.section(mut s: Sheet, name: str, v: std.json.Value, path: str) {
     }
 }
 
+/// The statuses of a pod's containers in one of its lists.
+priv fn status_named(o: std.json.Value, path: str, name: str) -> Option<view std.json.Value> {
+    let .Some(all) = look(o, path) else { return .None }
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) && say(one, "name") == name { return .Some(one) } }
+    .None
+}
+
+priv fn whole(v: std.json.Value, path: str) -> i64 { std.num.parse_i64(say(v, path)) ?? 0 }
+
+priv fn read_state(status: std.json.Value) -> ekg.kube.ContainerState {
+    let ended = look(status, "state.terminated") is .Some(_)
+    ekg.kube.ContainerState {
+        waiting: say(status, "state.waiting.reason"), ended, reason: say(status, "state.terminated.reason"), signal: whole(status, "state.terminated.signal"), exit_code: whole(status, "state.terminated.exitCode")
+        ready: say(status, "ready") == "true", started: say(status, "started") == "true"
+    }
+}
+
+priv struct Condition { kind: str, holds: bool, reason: str, message: str }
+
+priv fn conditions_of(o: std.json.Value) -> Vec<Condition> {
+    let out: Vec<Condition> = []
+    let .Some(all) = look(o, "status.conditions") else { return out }
+    for i in 0..all.len() { if all.at_view(i) is .Some(c) { out.push(Condition { kind: say(c, "type"), holds: say(c, "status") == "True", reason: say(c, "reason"), message: say(c, "message").replace("\n", " ") }) } }
+    out
+}
+
+priv fn holding(all: Vec<Condition>) -> Vec<str> { let out: Vec<str> = []; for c in all { if c.holds { out.push(c.kind.clone()) } }; out }
+
+priv fn is_sidecar(container: std.json.Value) -> bool { say(container, "restartPolicy") == "Always" }
+
+/// The same status a table shows for the pod.
+priv fn pod_state(o: std.json.Value) -> ekg.kube.PodState {
+    let p = ekg.kube.PodState.new(len_of(o, "spec.containers"), len_of(o, "spec.initContainers"), !say(o, "metadata.deletionTimestamp").is_empty())
+    p.phase = say(o, "status.phase")
+    p.reason = say(o, "status.reason")
+    for c in conditions_of(o) { match c.kind { "Ready" => p.is_ready = c.holds, "Initialized" => p.initialized = c.holds, "PodScheduled" => p.gated = c.reason == "SchedulingGated", _ => {} } }
+    if look(o, "spec.initContainers") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            if is_sidecar(c) { p.total += 1 }
+            if status_named(o, "status.initContainerStatuses", say(c, "name")) is .Some(at) { let _ = p.add_init(read_state(at), is_sidecar(c)) }
+        }
+    }
+    if look(o, "status.containerStatuses") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(at) { p.add_container(read_state(at)) } } }
+    p
+}
+
+/// What is wrong with a container, when something is.
+priv fn Sheet.complaint(mut s: Sheet, name: str, status: std.json.Value, sidecar: bool, init: bool) {
+    let c = read_state(status)
+    let why = c.stopped()
+    let running = look(status, "state.running") is .Some(_)
+    // An init container that runs does its work, and one that waits for its turn is not to blame.
+    if running && (c.ready || init && !sidecar) || !running && (why.is_empty() || ekg.kube.stopped_health(why) != ekg.kube.Health.Bad) { return }
+    let words = "$name: ${if running { "running, not ready" } else { why }}"
+    if c.ended { words.push(", exit code ${c.exit_code}") }
+    let last = say(status, "lastState.terminated.reason")
+    if !c.ended && look(status, "lastState.terminated") is .Some(_) {
+        // "Error" says no more than the exit code does.
+        if !last.is_empty() && last != "Error" { words.push(", $last") }
+        words.push(", exit code ${count(status, "lastState.terminated.exitCode")}")
+    }
+    let times = whole(status, "restartCount")
+    if times > 0 { words.push(", $times restart${if times == 1 { "" } else { "s" }}") }
+    // How long the back-off lasts is no news.
+    let more = say(status, "state.waiting.message").replace("\n", " ")
+    if !more.is_empty() && why != "CrashLoopBackOff" { words.push("\n$more") }
+    s.toned(0, "Why", words, if running { .Busy } else { .Bad })
+}
+
+/// How the object is doing, in the words and the tone of its table, and why it is not well.
+priv fn Sheet.standing(mut s: Sheet, o: std.json.Value) {
+    let conditions = conditions_of(o)
+    let phase = say(o, "status.phase")
+    let deleting = !say(o, "metadata.deletionTimestamp").is_empty()
+    match say(o, "kind") {
+        "Pod" => {
+            let (words, health) = pod_state(o).status()
+            s.pairs.push(Pair { depth: 0, key: "Status", words: words.clone(), tone: tone_of(health), aside: if words == phase { "" } else { "phase $phase" } })
+            s.toned(0, "Why", say(o, "status.message"), tone_of(health))
+            for c in conditions { if c.kind == "PodScheduled" && !c.holds { s.toned(0, "Why", c.message, .Busy) } }
+            for part in [("spec.initContainers", "status.initContainerStatuses"), ("spec.containers", "status.containerStatuses")] {
+                let .Some(all) = look(o, part.0) else { continue }
+                for i in 0..all.len() { if all.at_view(i) is .Some(c) && status_named(o, part.1, say(c, "name")) is .Some(at) { s.complaint(say(c, "name"), at, is_sidecar(c), part.0 == "spec.initContainers") } }
+            }
+        }
+        "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController" => {
+            let kind = say(o, "kind")
+            let wanted = whole(o, "spec.replicas")
+            let progressing = for c in conditions { if c.kind == "Progressing" { break if c.holds { "True" } else { "False" } } } else { "" }
+            let health = if kind == "Deployment" { ekg.kube.deployment_health(whole(o, "status.availableReplicas"), wanted, progressing) } else { ekg.kube.replica_health(whole(o, "status.readyReplicas"), wanted) }
+            let updated = if kind == "ReplicaSet" { "" } else { ", ${count(o, "status.updatedReplicas")} up to date" }
+            s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, ${count(o, "status.readyReplicas")} ready, ${count(o, "status.availableReplicas")} available", tone_of(health))
+            for c in conditions { if c.kind == "ReplicaFailure" && c.holds || c.kind == "Progressing" && !c.holds { s.toned(0, "Why", "${c.reason}: ${c.message}", .Bad) } }
+        }
+        "DaemonSet" => {
+            let health = ekg.kube.replica_health(whole(o, "status.numberReady"), whole(o, "status.desiredNumberScheduled"))
+            s.toned(0, "Pods", "${count(o, "status.desiredNumberScheduled")} wanted, ${count(o, "status.currentNumberScheduled")} placed, ${count(o, "status.updatedNumberScheduled")} up to date, ${count(o, "status.numberReady")} ready, ${count(o, "status.numberAvailable")} available, ${count(o, "status.numberMisscheduled")} misplaced", tone_of(health))
+        }
+        "Job" => {
+            let (word, health) = ekg.kube.job_state(holding(conditions), deleting, whole(o, "status.failed"))
+            s.toned(0, "Status", word, tone_of(health))
+            for c in conditions { if c.kind == "Failed" && c.holds { s.toned(0, "Why", "${c.reason}: ${c.message}", .Bad) } }
+        }
+        "Node" => {
+            let trouble: Vec<str> = []
+            for kind in ekg.kube.NODE_TROUBLE { if holding(conditions).contains(kind) { trouble.push(kind.clone()) } }
+            let ready = for c in conditions { if c.kind == "Ready" { break if c.holds { "True" } else { "False" } } } else { "" }
+            let (words, health) = ekg.kube.node_state(ready, say(o, "spec.unschedulable") == "true", trouble)
+            s.toned(0, "Status", words, tone_of(health))
+            for c in conditions { if c.kind == "Ready" && !c.holds || trouble.contains(c.kind) { s.toned(0, "Why", c.message, .Bad) } }
+        }
+        "PersistentVolumeClaim" | "PersistentVolume" | "Namespace" => {
+            let words = if deleting { "Terminating" } else { phase.clone() }
+            s.pairs.push(Pair { depth: 0, key: "Status", words: words.clone(), tone: tone_of(ekg.kube.health_of(words)), aside: if words == phase { "" } else { "phase $phase" } })
+        }
+        _ => {}
+    }
+}
+
 priv fn about(mut s: Sheet, o: std.json.Value) {
     s.toned(0, "Name", say(o, "metadata.name"), .Strong)
     s.pair(0, "Namespace", say(o, "metadata.namespace"))
+    s.standing(o)
     s.pair(0, "Kind", "${say(o, "kind")} (${say(o, "apiVersion")})")
     s.pair(0, "Created", s.moment(say(o, "metadata.creationTimestamp")))
     let leaving = say(o, "metadata.deletionTimestamp")
@@ -346,7 +463,7 @@ priv fn Sheet.container_state(mut s: Sheet, key: str, v: std.json.Value) {
         }
         let more = say(at, "message")
         if !more.is_empty() { words.push("\n$more") }
-        let tone: Tone = if kind == "running" { .Text } else if kind == "terminated" { if count(at, "exitCode") == "0" { .Text } else { .Bad } } else if reason == "ContainerCreating" || reason == "PodInitializing" || reason.is_empty() { .Busy } else { .Bad }
+        let tone: Tone = if kind == "running" { .Text } else if kind == "terminated" { if count(at, "exitCode") == "0" { .Muted } else { .Bad } } else { tone_of(ekg.kube.stopped_health(if reason.is_empty() { "Waiting" } else { reason })) }
         s.toned(2, key, words, tone)
     }
 }
@@ -425,11 +542,7 @@ priv fn Sheet.containers(mut s: Sheet, spec: std.json.Value, o: std.json.Value) 
         s.heading(0, part.0)
         for i in 0..all.len() {
             let .Some(c) = all.at_view(i) else { continue }
-            let mine: Option<view std.json.Value> = .None
-            if look(o, part.2) is .Some(statuses) {
-                for k in 0..statuses.len() { if statuses.at_view(k) is .Some(one) && say(one, "name") == say(c, "name") { mine = .Some(one) } }
-            }
-            s.container(c, mine)
+            s.container(c, status_named(o, part.2, say(c, "name")))
         }
     }
 }
@@ -483,10 +596,6 @@ priv fn Sheet.placement(mut s: Sheet, spec: std.json.Value) {
 }
 
 priv fn pod(mut s: Sheet, o: std.json.Value) {
-    let phase = say(o, "status.phase")
-    let reason = say(o, "status.reason")
-    s.toned(0, "Status", if reason.is_empty() { phase.clone() } else { "$phase, $reason" }, word_tone(phase))
-    s.pair(0, "Message", say(o, "status.message"))
     s.pair(0, "Node", say(o, "spec.nodeName"))
     let ips: Vec<str> = []
     if look(o, "status.podIPs") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(a) { ips.push(say(a, "ip")) } } }
@@ -504,9 +613,7 @@ priv fn workload(mut s: Sheet, o: std.json.Value) {
     let labels = say(o, "spec.selector.matchLabels")
     s.pair(0, "Selector", if labels.is_empty() { say(o, "spec.selector") } else { labels })
     let kind = say(o, "kind")
-    if kind == "DaemonSet" {
-        s.pair(0, "Pods", "${count(o, "status.desiredNumberScheduled")} wanted, ${count(o, "status.currentNumberScheduled")} placed, ${count(o, "status.updatedNumberScheduled")} up to date, ${count(o, "status.numberReady")} ready, ${count(o, "status.numberAvailable")} available, ${count(o, "status.numberMisscheduled")} misplaced")
-    } else if kind == "Job" {
+    if kind == "Job" {
         s.pair(0, "Pods", "${count(o, "status.active")} active, ${count(o, "status.succeeded")} succeeded, ${count(o, "status.failed")} failed")
         s.pair(0, "Completions", say(o, "spec.completions"))
         s.pair(0, "Parallelism", say(o, "spec.parallelism"))
@@ -524,11 +631,6 @@ priv fn workload(mut s: Sheet, o: std.json.Value) {
         let names: Vec<str> = []
         if look(o, "status.active") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(a) { names.push(say(a, "name")) } } }
         s.pair(0, "Active", std.text.join(names, ", "))
-    } else {
-        let ready = count(o, "status.readyReplicas")
-        let wanted = count(o, "spec.replicas")
-        let updated = if kind == "ReplicaSet" { "" } else { ", ${count(o, "status.updatedReplicas")} up to date" }
-        s.toned(0, "Pods", "$wanted wanted, ${count(o, "status.replicas")} there$updated, $ready ready, ${count(o, "status.availableReplicas")} available", if ready == wanted { .Text } else { .Busy })
     }
     for part in ["strategy", "updateStrategy"] {
         let how = say(o, "spec.$part.rollingUpdate")
@@ -567,7 +669,6 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
     let roles: Vec<str> = []
     if look(o, "metadata.labels") is .Some(labels) { for key in ekg.doc.keys(labels) { if key.starts_with("node-role.kubernetes.io/") { roles.push(key[24..key.len()].clone()) } } }
     s.pair(0, "Roles", std.text.join(roles, ", "))
-    if say(o, "spec.unschedulable") == "true" { s.toned(0, "Scheduling", "off: cordoned", .Busy) }
     let taints: Vec<str> = []
     if look(o, "spec.taints") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(t) { taints.push("${say(t, "key")}${if say(t, "value").is_empty() { "" } else { "=${say(t, "value")}" }}:${say(t, "effect")}") } } }
     s.pair(0, "Taints", std.text.join(taints, "\n"))
@@ -596,8 +697,6 @@ priv fn node(mut s: Sheet, o: std.json.Value, r: Related) {
 }
 
 priv fn claim(mut s: Sheet, o: std.json.Value) {
-    let phase = say(o, "status.phase")
-    s.toned(0, "Status", phase, word_tone(phase))
     s.pair(0, "Volume", say(o, "spec.volumeName"))
     s.pair(0, "Storage class", say(o, "spec.storageClassName"))
     s.pair(0, "Asked for", say(o, "spec.resources.requests.storage"))
@@ -822,4 +921,12 @@ test "a kind we do not know shows all it has" {
     let json = "{\"kind\":\"Odd\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"deep\":{\"er\":{\"down\":7}},\"rows\":[{\"a\":1},{\"a\":2,\"b\":\"q\"}],\"list\":[\"m\",\"n\"]},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"Why\"}]}}"
     let got = told(json, false)?
     for want in ["Down", "7", "A  B", "m, n", "Ready  False", "Why"] { assert got.contains(want) }
+}
+
+test "a description says how a pod is doing as its table does, and why" {
+    let crashing = "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"containers\":[{\"name\":\"web\"},{\"name\":\"side\"}]},\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Initialized\",\"status\":\"True\"}],\"containerStatuses\":[{\"name\":\"side\",\"ready\":true,\"state\":{\"running\":{}}},{\"name\":\"web\",\"restartCount\":4,\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\",\"message\":\"back-off 40s\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]}}"
+    let got = told(crashing, false)?
+    assert got.contains("CrashLoopBackOff  phase Running") && got.contains("web: CrashLoopBackOff, OOMKilled, exit code 137, 4 restarts") && !got.contains("side: ")
+    let gone = "{\"kind\":\"Job\",\"metadata\":{\"name\":\"x\"},\"status\":{\"failed\":1,\"conditions\":[{\"type\":\"Failed\",\"status\":\"True\",\"reason\":\"BackoffLimitExceeded\",\"message\":\"too often\"}]}}"
+    assert told(gone, false)?.contains("BackoffLimitExceeded: too often")
 }

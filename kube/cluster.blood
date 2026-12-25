@@ -40,23 +40,24 @@ priv fn gpus(status: [u8]) -> str {
     if n == 0.0 { "" } else { "${n.to_i64()}" }
 }
 
+/// The conditions of a node that are bad when they hold. Under pressure it still says Ready, and evicts pods.
+pub const NODE_TROUBLE: [str; 4] = ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"]
+
+/// The words for how a node is doing. `ready` is the status of that condition, `trouble` what else holds.
+pub fn node_state(ready: str, cordoned: bool, trouble: Vec<str>) -> (str, Health) {
+    let words: Vec<str> = [match ready { "True" => "Ready", "" => "Unknown", _ => "NotReady" }]
+    if cordoned { words.push("SchedulingDisabled") }
+    for t in trouble { words.push(t.clone()) }
+    (std.text.join(words, ","), if ready != "True" || !trouble.is_empty() { .Bad } else if cordoned { .Busy } else { .Good })
+}
+
 pub fn node_row(src: [u8]) -> Row {
     let meta = read_meta(wire.first(src, 1))
     let spec = wire.first(src, 2)
     let status = wire.first(src, 3)
-    let words: Vec<str> = []
-    let health: Health = .Good
-    match condition(status, 4, "Ready") {
-        "True" => words.push("Ready")
-        "" => { words.push("Unknown"); health = .Bad }
-        _ => { words.push("NotReady"); health = .Bad }
-    }
-    let cordoned = wire.number(spec, 4) != 0
-    if cordoned { words.push("SchedulingDisabled"); if health is .Good { health = .Busy } }
-    // A node under pressure still says Ready, and evicts pods.
-    for kind in ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"] {
-        if condition(status, 4, kind) == "True" { words.push(kind.clone()); health = .Bad }
-    }
+    let trouble: Vec<str> = []
+    for kind in NODE_TROUBLE { if condition(status, 4, kind) == "True" { trouble.push(kind.clone()) } }
+    let (state, health) = node_state(condition(status, 4, "Ready"), wire.number(spec, 4) != 0, trouble)
     let inner: Vec<str> = []
     let outer: Vec<str> = []
     let at: u64 = 0
@@ -69,7 +70,7 @@ pub fn node_row(src: [u8]) -> Row {
     let budget = Budget { cpu_limit: amount(status, 2, "cpu"), memory_limit: amount(status, 2, "memory") }
     let roles = node_roles(meta.labels)
     let row = row_of(move meta, [
-        std.text.join(words, ","), roles, "${wire.count(spec, 5)}", wire.text(wire.first(info, 7)), ""
+        state, roles, "${wire.count(spec, 5)}", wire.text(wire.first(info, 7)), ""
         "", cpu_text(budget.cpu_limit), "", "", memory_text(budget.memory_limit), "", amount_text(status, 2, "pods"), gpus(status)
         std.text.join(inner, ","), std.text.join(outer, ","), wire.text(wire.first(info, 10)), wire.text(wire.first(info, 5))
         wire.text(wire.first(info, 4)), wire.text(wire.first(info, 6))

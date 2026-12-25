@@ -38,8 +38,35 @@ priv fn template_cells(template: [u8]) -> (str, str) {
 }
 
 /// None of the wanted replicas is worse than some of them.
-priv fn replica_health(have: i64, want: i64) -> Health {
+pub fn replica_health(have: i64, want: i64) -> Health {
     if want == 0 && have == 0 { .Done } else if have == want { .Good } else if have == 0 { .Bad } else { .Busy }
+}
+
+/// The same for a deployment, which may have given up on the missing ones; `progressing` is the status of
+/// that condition.
+pub fn deployment_health(available: i64, want: i64, progressing: str) -> Health { if available != want && progressing == "False" { .Bad } else { replica_health(available, want) } }
+
+/// The word for how a job is doing, from the conditions that hold and how many of its pods failed.
+pub fn job_state(conditions: Vec<str>, deleting: bool, failed: i64) -> (str, Health) {
+    let word = "Running"
+    for kind in ["SuccessCriteriaMet", "FailureTarget", "Suspended"] { if conditions.contains(kind) { word = kind.clone() } }
+    if deleting { word = "Terminating" }
+    for kind in ["Failed", "Complete"] { if conditions.contains(kind) { word = kind.clone() } }
+    let health: Health = match word {
+        "Complete" | "SuccessCriteriaMet" | "Suspended" => .Done
+        "Failed" | "FailureTarget" => .Bad
+        // Pods that failed while others go on are worth a look.
+        _ => if word == "Running" && failed == 0 { .Good } else { .Busy }
+    }
+    (word, health)
+}
+
+/// The conditions in the repeated field `num` that hold.
+priv fn true_conditions(status: [u8], num: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while wire.next(status, mut at) is .Some(f) { if f.num == num && wire.says(f.bytes, 2, "True") { out.push(wire.text(wire.first(f.bytes, 1))) } }
+    out
 }
 
 /// The status of condition `kind` in the repeated field `num`; empty when it is not reported.
@@ -75,7 +102,7 @@ pub fn deployment_row(src: [u8]) -> Row {
     let available = wire.number(status, 4)
     let (names, images) = template_cells(wire.first(spec, 3))
     let pods = selector_text(wire.first(spec, 2))
-    let health = if available != want && condition(status, 6, "Progressing") == "False" { Health.Bad } else { replica_health(available, want) }
+    let health = deployment_health(available, want, if available == want { "" } else { condition(status, 6, "Progressing") })
     let row = row_of(move meta, ["${wire.number(status, 7)}/$want", "${wire.number(status, 3)}", "$available", names, images, pods.clone()], health)
     row.pods = pods
     row
@@ -168,20 +195,11 @@ pub fn job_row(src: [u8]) -> Row {
     let done = wire.number(status, 5)
     let side_by_side = wire.number(spec, 1)
     let progress = if wire.count(spec, 2) > 0 { "$done/${wire.number(spec, 2)}" } else if side_by_side > 1 { "$done/1 of $side_by_side" } else { "$done/1" }
-    let word = "Running"
-    for kind in ["SuccessCriteriaMet", "FailureTarget", "Suspended"] { if condition(status, 1, kind) == "True" { word = kind.clone() } }
-    if meta.deleting { word = "Terminating" }
-    for kind in ["Failed", "Complete"] { if condition(status, 1, kind) == "True" { word = kind.clone() } }
+    let (word, health) = job_state(true_conditions(status, 1), meta.deleting, wire.number(status, 6))
     let begun = time_at(status, 2)
     let ended = time_at(status, 3)
     if ended == 0 && word == "Failed" { ended = failed_at(status) }
     let took = if begun == 0 { "" } else if ended == 0 { moment(begun) } else { "${ended - begun}" }
-    let health: Health = match word {
-        "Complete" | "SuccessCriteriaMet" | "Suspended" => .Done
-        "Failed" | "FailureTarget" => .Bad
-        // Pods that failed while others go on are worth a look.
-        _ => if word == "Running" && wire.number(status, 6) == 0 { .Good } else { .Busy }
-    }
     let (names, images) = template_cells(wire.first(spec, 6))
     let pods = selector_text(wire.first(spec, 4))
     let row = row_of(move meta, [word, progress, took, names, images, pods.clone()], health)

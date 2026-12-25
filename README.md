@@ -5,7 +5,7 @@
 
 A Kubernetes terminal UI for people who know [K9s](https://k9scli.io) and wish it were faster. It has the same keys and the same commands, and it reads your K9s settings. It is written from scratch in [Blood](https://github.com/anomalyco/blood), shares no code with K9s, and is not affiliated with it.
 
-![Pods in every namespace: failing ones in red, busy ones in yellow, everything else plain, and the name of the cluster at the top right](dev/screen.png)
+![Pods in every namespace: failing ones in red, those not ready in yellow, finished ones in grey, everything else plain, and the name of the cluster at the top right](dev/screen.png)
 
 ## How fast
 
@@ -68,7 +68,7 @@ Press `?` on any page for the keys that work there. The ones to start with:
 
 While you type a command, ekg lists what it may become, with short names and API groups. `↑` and `↓` choose; Enter and Tab do what they would without the list until you do.
 
-The top line counts what is failing, busy and well, and always ends with the cluster you are on, after `read-only` when nothing can be changed. The bottom line shows as many keys as fit.
+The top line counts what is failing, not ready and well, and always ends with the cluster you are on, after `read-only` when nothing can be changed. The bottom line shows as many keys as fit.
 
 JSON in logs is coloured, also behind a timestamp or a level, and `p` spreads it over several rows. The filter still goes by the line as the program wrote it. Lines without JSON stay as they are. A line that calls itself an error or a warning has that word coloured, and errors a mark in the margin. In the logs of several pods, what all their names begin with is left out on screen; the filter, `c` and `Ctrl-S` have the whole names.
 

@@ -115,7 +115,7 @@ priv fn read_status(mut c: Container, src: [u8]) {
         c.started = wire.number(wire.first(running, 1), 1)
         return
     }
-    let why = stopped_reason(state)
+    let why = read_state(src).stopped()
     if !why.is_empty() { c.state = why }
     c.started = wire.number(wire.first(ended, 5), 1)
     c.run = wire.text(wire.first(ended, 7))
@@ -178,9 +178,7 @@ pub fn container_rows(p: Pod) -> Vec<Row> {
         let c: view Container = p.containers[i]
         let kind: str = match c.role { .Init => "init", .Sidecar => "sidecar", .Main => "main", .Debug => "debug" }
         let health: Health = if c.running { if c.ready || c.role is .Debug { .Good } else { .Busy } }
-            else if c.state == "Completed" { .Done }
-            else if c.state == "Waiting" || c.state == "ContainerCreating" || c.state == "PodInitializing" { .Busy }
-            else { .Bad }
+            else { stopped_health(c.state) }
         out.push(Row {
             namespace_name: p.meta.namespace_name.clone(), name: c.name.clone(), uid: c.name.clone(), version: p.meta.version.clone(), created: c.started, health
             budget: Budget { cpu_request: worth_named(c.requests, "cpu"), cpu_limit: worth_named(c.limits, "cpu"), memory_request: worth_named(c.requests, "memory"), memory_limit: worth_named(c.limits, "memory") }

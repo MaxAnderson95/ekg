@@ -15,7 +15,7 @@ the guide and its internals are not.
 - `kube/follow.blood`: `Follow`, many containers' logs as one, a stream each, picked up again after restarts and lost connections. `containers.blood` reads a pod's containers.
 - `view/look.blood`: how everything looks. The rules are at its head: what each tone and surface means. Pages name a tone and a surface, never a colour, and a new page follows the rules or changes them there.
 - `view/frame.blood`: the bar above a page and the one below: title, tally, trouble, cluster, keys that fit, what is typed, news. `view/complete.blood`: the list over a command being typed. `view/level.blood`: which log lines call themselves errors.
-- `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`.
+- `view/reader.blood`: the page over the tables, either `doc.blood` (YAML, or laid out by `describe.blood`) or `logs.blood`. The status a description opens with comes from the same functions in `kube/` as the table's (`PodState`, `job_state`, `node_state`).
 - `view/ahead.blood`: `Ahead`, the object under a resting cursor fetched before anyone asks, so `y`, `d` and `l` open at once on a slow link. Never a secret.
 - `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice. Every patch and delete carries the uid of the object on screen.
 - `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.

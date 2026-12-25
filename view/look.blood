@@ -6,7 +6,8 @@
 /// - `Accent` is for what the user does: keys to press, what is typed, marked, matched or sorted by.
 ///   Nothing else has it.
 /// - What is well looks like any other text. Only `Busy` and `Bad` have a colour, always along with a
-///   word that says the same; `Good` is for news and for being safe.
+///   word that says the same; `Good` is for news and for being safe. `Bad` is bold where something
+///   fails, and not where a number only comes close to its limit. What is over is `Muted`.
 /// - Four surfaces: the page is the data, the bar above and below it is about the page, `lit` is where
 ///   the user is, and `float` lies on top. A surface knows which inks can be read on it, so inks of
 ///   one are never put on another.
@@ -51,6 +52,8 @@ priv const VISIBLE: f64 = 1.15
 
 /// What we take the terminal's own ground for until it tells.
 priv const DARK: u32 = 0x101318
+/// How far the row under the cursor stands out from a dark ground.
+priv const CURSOR: f64 = 1.45
 priv const LIGHT: u32 = 0xFFFFFF
 
 priv fn part(c: u32, shift: u32) -> f64 { ((c >> shift) & 255).to_f64() }
@@ -116,6 +119,8 @@ pub fn Look.of(c: ekg.settings.Colors, heard: Option<u32>) -> Look {
     let select = if c.select < 0 { ground } else { c.select.to_u32() }
     // Some skins give the cursor the page's own ground, where it could not be seen.
     if contrast(select, ground) < VISIBLE { select = mix(ground, text, if is_light(ground) { 0.22 } else { 0.25 }) }
+    // Ours was picked for a ground as dark as ours, and has to stand out as well on a lighter one.
+    if c.ground < 0 && !is_light(ground) { for i in 0..8 { if contrast(select, ground) >= CURSOR { break }; select = mix(select, text, 0.04) } }
     let on_select = if c.select_text < 0 { text } else { c.select_text.to_u32() }
     let bar = surface(c, mix(ground, text, 0.08), text, strong)
     Look {

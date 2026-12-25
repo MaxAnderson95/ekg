@@ -53,7 +53,7 @@ pub struct Text {
 }
 
 /// The keys that work on any text.
-priv fn text_hints() -> Vec<Hint> { [hint("/", "search"), hint("n N", "next"), hint("w", "wrap"), hint("c", "copy"), hint("^S", "save"), hint("f", "full")] }
+priv fn text_hints() -> Vec<Hint> { [hint("/", "search"), hint("n N", "next"), hint("w", "wrap"), hint("c", "copy"), hint("Ctrl-S", "save"), hint("f", "full")] }
 
 pub fn Text.is_typing(t: Text) -> bool { t.typing }
 pub fn Text.is_searching(t: Text) -> bool { !t.needle.text.is_empty() }
@@ -497,7 +497,8 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
     let margin: u64 = if t.full { 0 } else { 1 }
     let bare = f.bare && !t.full && !t.typing && !t.is_searching()
     t.page = g.rows - if bare { 1 } else { 2 * margin }
-    t.wide = g.cols - 2 * margin
+    // One column stays empty before the scroll bar.
+    t.wide = g.cols - 3 * margin
     let at_end = t.settle()
     let y = margin
     let i = t.top
@@ -526,7 +527,16 @@ pub fn Text.paint(mut t: Text, mut g: terminal.Grid, f: Frame) {
             if i == hit && s.x == 0 { on.lay(mut g, 0, row, g.cols, 1) }
             let from = if left > s.x { std.num.min<u64>(fits(line.text, s.from, left - s.x), s.to) } else { s.from }
             let x = if left > s.x { 0 } else { s.x - left }
-            if x < t.wide { put_row(mut g, Slot { x: margin + x, y: row, w: t.wide - x, on }, line.text, inks, from, s.to, lit) }
+            if x >= t.wide { continue }
+            let w = t.wide - x
+            let to = s.to
+            if !t.full && fits(line.text, from, w) < to {
+                let short = fits(line.text, from, w - 1)
+                // It never answers less than one character, which may be too wide.
+                to = if short > to { from } else { short }
+                let _ = terminal.put_str(mut g, margin + x + line.text[from..to].str_width(), row, "…", on.ink(.Muted))
+            }
+            put_row(mut g, Slot { x: margin + x, y: row, w, on }, line.text, inks, from, to, lit)
         }
         let rows = strips[strips.len() - 1].row + 1
         y += rows - std.num.min<u64>(above, rows)
@@ -626,13 +636,13 @@ test "spread JSON wraps under its own beginning, and moves sideways as a whole" 
     t.set("x {\"key\":\"0123456789abcdefghij\",\"b\":[1]}\n\u{1b}[31m{\"a\":1}\u{1b}[0m\n")
     let g = terminal.new_grid(24, 14)
     t.paint(mut g, Frame {})
-    assert row_of(g, 1) == " x {" && row_of(g, 2) == "   \"key\": \"0123456789ab" && row_of(g, 3) == "   cdefghij\"," && row_of(g, 4) == "   \"b\": [" && row_of(g, 5) == "     1"
+    assert row_of(g, 1) == " x {" && row_of(g, 2) == "   \"key\": \"0123456789a" && row_of(g, 3) == "   bcdefghij\"," && row_of(g, 4) == "   \"b\": [" && row_of(g, 5) == "     1"
     // Its own colours go along.
     assert row_of(g, 9) == "   \"a\": 1" && terminal.cell_style(g, 3, 9).fg == terminal.ansi(1) && terminal.cell_style(g, 3, 4).fg == Look.usual(.None).page.color(.Key)
     t.wrap = false
     t.left = 4
     t.paint(mut g, Frame {})
-    assert row_of(g, 1).is_empty() && row_of(g, 2) == " ey\": \"0123456789abcdef" && row_of(g, 4) == " 1"
+    assert row_of(g, 1).is_empty() && row_of(g, 2) == " ey\": \"0123456789abcd…" && row_of(g, 4) == " 1"
 }
 
 test "YAML tells names, what is no text, and remarks apart" {

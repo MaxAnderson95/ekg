@@ -78,11 +78,15 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
         if !a.actions.read_only { out.push(("s", "shell")); out.push(("a", "attach")); out.push(("t", "copy files")) }
         out.push(("F", "port-forward"))
     }
-    for code in "esaritczuF".chars() {
-        if plan_for(k, code, false) is .Some(p) { if a.actions.read_only && !(p is .Forward) { continue }; let key = ""; std.text.push_scalar(mut key, code); out.push((key, plan_words(p))) }
-    }
-    for code in "dkl".chars() {
-        if plan_for(k, code, true) is .Some(p) { if a.actions.read_only { continue }; let key = "Ctrl-"; std.text.push_scalar(mut key, code - 32); out.push((key, plan_words(p))) }
+    // The more often a key is needed, the earlier it comes: the bottom line has room for the first ones only.
+    for (codes, ctrl) in [("es", false), ("d", true), ("aritczuF", false), ("kl", true)] {
+        for code in codes.chars() {
+            let .Some(p) = plan_for(k, code, ctrl) else { continue }
+            if a.actions.read_only && !(p is .Forward) { continue }
+            let key = if ctrl { "Ctrl-" } else { "" }
+            std.text.push_scalar(mut key, if ctrl { code - 32 } else { code })
+            out.push((key, plan_words(p)))
+        }
     }
     if k.native() == "secrets" && k.can("get") { out.push(("x", "decode")) }
     if k.native() == "pods" { out.push(("o", "its node")) }
@@ -128,7 +132,7 @@ priv fn open_help(mut a: App) -> Wish {
     if reading {
         let here: Vec<(str, str)> = []
         for x in a.pages[top].reader[0].hints() {
-            if x.key == SINCE_KEYS { for i in 0..SINCE.len() { here.push(("$i", in_full(SINCE[i]))) } } else { here.push((x.key.replace("^", "Ctrl-"), in_full(x.text))) }
+            if x.key == SINCE_KEYS { for i in 0..SINCE.len() { here.push(("$i", in_full(SINCE[i]))) } } else { here.push((x.key.clone(), in_full(x.text))) }
         }
         if !here.is_empty() { h.heading("On this page"); h.keys(here, false) }
         h.heading("Text")

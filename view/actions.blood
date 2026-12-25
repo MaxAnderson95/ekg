@@ -141,9 +141,9 @@ pub fn Actions.wants(s: Actions, k: ekg.kube.Kind, code: u32, ctrl: bool) -> boo
 /// Whether keys belong to a question on screen.
 pub fn Actions.is_open(s: Actions) -> bool { !s.dialog.is_empty() || !s.reading.is_empty() || !s.panel.is_empty() }
 
-/// Whether there is a question the terminal is too small for.
 /// Whether a dialog is on the screen.
 pub fn Actions.is_asking(s: Actions) -> bool { !s.dialog.is_empty() && !s.is_hidden() }
+/// Whether there is a question the terminal is too small for.
 priv fn Actions.is_hidden(s: Actions) -> bool { !s.dialog.is_empty() && s.dialog[0].is_question() && !s.dialog[0].fits(s.cols, s.rows) }
 
 /// Whether typed text is wanted.
@@ -233,7 +233,7 @@ priv fn Actions.ask(mut s: Actions) {
     let d: Dialog = match s.plan {
         .Delete => {
             let d = Dialog.warn("Delete $what?", move names, "Delete")
-            d.add_choice("What it owns", ["Delete in the background", "Delete first", "Leave behind", "Up to the server"], 0)
+            d.add_choice("Dependents", ["Delete in the background", "Delete first", "Leave behind", "Up to the server"], 0)
             d.add_check("Force: skip the grace period", false)
             d
         }

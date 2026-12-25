@@ -241,7 +241,7 @@ priv fn Logs.set_hints(mut v: Logs) {
     v.text.hints = [
         hint("/", "filter"), Hint { key: "s", text: "scroll", on: v.text.follow }, Hint { key: "w", text: "wrap", on: v.text.wrap }, Hint { key: "p", text: "pretty", on: v.text.pretty }
         Hint { key: "t", text: "time", on: v.times }, Hint { key: "a", text: "all", on: v.follow.all }, Hint { key: SINCE_KEYS, text: if at < SINCE.len() { SINCE[at] } else { "since" }, on: true }
-        hint("m", "mark"), hint("C", "clear"), hint("c", "copy"), hint("^S", "save"), hint("f", "full")
+        hint("m", "mark"), hint("C", "clear"), hint("c", "copy"), hint("Ctrl-S", "save"), hint("f", "full")
     ]
 }
 

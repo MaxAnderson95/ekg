@@ -60,8 +60,9 @@ priv fn paint_header(mut g: terminal.Grid, f: Frame, whole: str, tally: Vec<(str
 
     // The kind in full weight, where it is in less. Everywhere goes without saying when room is short.
     let title = whole.clone()
-    let first = if tally.is_empty() { 0 } else { tally[0].0.str_width() + 2 }
-    if title.ends_with(EVERYWHERE) && title.str_width() + first + 2 > end { title = title[0..title.len() - EVERYWHERE.len()].clone() }
+    let counts: u64 = 0
+    for piece in tally { if piece.1 != Tone.Muted { counts += piece.0.str_width() + 2 } }
+    if title.ends_with(EVERYWHERE) && title.str_width() + counts + 2 > end { title = title[0..title.len() - EVERYWHERE.len()].clone() }
     let cut = title.find(" in ") ?? title.len()
     let shown = ui.tokens.fit(title, end - 1, .Middle)
     let x = if shown == title {

@@ -10,11 +10,14 @@ pub fn Blend.columns(b: Blend) -> Vec<Column> {
         .Workloads => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
         .Tree => [Column { title: "KIND" }, Column { title: "STATUS", tone: true }, Column { title: "READY", right: true }]
         .Pulse => [
-            Column { title: "HEALTH", tone: true }, Column { title: "BAD", right: true, sense: .Number, counts: .Bad }, Column { title: "BUSY", right: true, sense: .Number, counts: .Busy }
+            Column { title: "HEALTH", tone: true }, Column { title: "FAILING", right: true, sense: .Number, counts: .Bad }, Column { title: "NOT READY", right: true, sense: .Number, counts: .Busy }
             Column { title: "OK", right: true, sense: .Number }, Column { title: "ALL", right: true, sense: .Number }
         ]
     }
 }
+
+/// The kinds that rows may be of besides `Blend.kinds`.
+pub fn Blend.footing(b: Blend) -> Vec<str> { if b is .Tree { ["v1/serviceaccounts", "v1/persistentvolumeclaims", "v1/nodes"] } else { [] } }
 
 /// The kinds it reads, as `Catalog.find` takes them. A tree starts from one kind of the user's.
 pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
@@ -78,9 +81,9 @@ priv fn bar(part: f64, whole: f64, rest: str) -> str {
 priv const TROUBLED: str = "□"
 priv const FREE: str = "·"
 
-priv fn usage_row(name: str, part: f64, whole: f64, limit: ekg.settings.Limit, words: str) -> Row {
+priv fn usage_row(name: str, part: f64, whole: f64, gauge: Gauge, limits: ekg.settings.Limits, words: str) -> Row {
     let percent = if whole > 0.0 { part * 100.0 / whole } else { 0.0 }
-    Row { name: name.clone(), uid: "use/$name", health: strain(percent, limit), cells: ["${bar(part, whole, FREE)} $words", "", "", "", ""], what: "v1/nodes" }
+    Row { name: name.clone(), uid: "use/$name", health: gauge.strain(percent, limits), cells: ["${bar(part, whole, FREE)} $words", "", "", "", ""], what: "v1/nodes" }
 }
 
 priv fn usage_rows(nodes: Feed, limits: ekg.settings.Limits) -> Vec<Row> {
@@ -92,8 +95,8 @@ priv fn usage_rows(nodes: Feed, limits: ekg.settings.Limits) -> Vec<Row> {
         if nodes.meter.readings.get_cloned(row_key(r)) is .Some(n) { used.cpu += n.cpu; used.memory += n.memory }
     }
     [
-        usage_row("cpu in use", used.cpu, cpu.cpu_limit, limits.cpu, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
-        usage_row("memory in use", used.memory, cpu.memory_limit, limits.memory, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
+        usage_row("cpu in use", used.cpu, cpu.cpu_limit, .CpuOfLimit, limits, "${cpu_share(used.cpu, cpu.cpu_limit)}% of ${cpu.cpu_limit.to_i64()} cores")
+        usage_row("memory in use", used.memory, cpu.memory_limit, .MemoryOfLimit, limits, "${memory_share(used.memory, cpu.memory_limit)}% of ${memory_text(cpu.memory_limit)}")
     ]
 }
 

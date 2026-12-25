@@ -217,6 +217,9 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, l: Look) {
     if h > g.rows { h = g.rows }
     let x = (g.cols - w) / 2
     let y = (g.rows - h) / 3
+    // A problem gets a row of its own where there is one, and the box stays where it is.
+    let airy = !d.problem.is_empty() && y + h < g.rows
+    if airy { h += 1 }
     box.lay(mut g, x, y, w, h)
     terminal.draw_box(mut g, terminal.rect(x, y, w, h), .Rounded, if d.danger { box.ink(.Bad) } else { box.rule() })
     let _ = terminal.put_str_clipped(mut g, x + 2, y, inner, " ${d.title} ", box.bold(.Strong))
@@ -242,15 +245,12 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, l: Look) {
             on.lay(mut g, left, at, wide, 1)
             if f.kind is .Choice {
                 let many = f.options.len() > 1
-                let tally = if many { "${f.pick + 1} of ${f.options.len()}" } else { "" }
                 let shown = if f.pick < f.options.len() { f.options[f.pick].clone() } else { "" }
-                // What is picked matters more than how many there are.
-                if many && shown.str_width() + tally.len() + 6 > wide { tally = "" }
                 let next = if many { terminal.put_str(mut g, left, at, "‹ ", on.bold(.Accent)) } else { left }
                 let rest = left + wide - next
-                let spare = if !many { 0 } else if tally.is_empty() { 2 } else { tally.len() + 4 }
+                let spare: u64 = if many { 2 } else { 0 }
                 next = terminal.put_str(mut g, next, at, ui.tokens.fit(shown, if rest > spare { rest - spare } else { 1 }, .Right), on.ink(.Strong))
-                if many { let _ = terminal.put_str(mut g, next, at, " ›", on.bold(.Accent)); let _ = terminal.put_str(mut g, left + wide - tally.len(), at, tally, on.ink(.Muted)) }
+                if many { let _ = terminal.put_str(mut g, next, at, " ›", on.bold(.Accent)) }
             } else {
                 // Keep the caret in sight when the value is longer than the box.
                 let from: u64 = 0
@@ -262,8 +262,8 @@ pub fn Dialog.paint(d: Dialog, mut g: terminal.Grid, l: Look) {
         }
         at += 1
     }
-    at += 1
-    if !d.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, x + 2, at - 1, inner, d.problem, box.bold(.Bad)) }
+    if !d.problem.is_empty() { let _ = terminal.put_str_clipped(mut g, x + 2, at, inner, d.problem, box.bold(.Bad)) }
+    at += if airy { 2 } else { 1 }
     let no = if d.verb.is_empty() { " Close " } else { " Cancel " }
     let yes = " ${d.verb} "
     let start = x + w - 2 - no.str_width() - if d.verb.is_empty() { 0 } else { yes.str_width() + 1 }

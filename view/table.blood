@@ -15,6 +15,10 @@ pub struct Wanted { pub back: u64, pub text: str, pub same: bool }
 @derive(Copy)
 priv struct Place { at: u64, wide: bool = true, hidden: bool = false, right: bool = false }
 
+/// The two words for what is not well, wherever it is counted.
+priv const FAILING: str = "failing"
+priv const NOT_READY: str = "not ready"
+
 pub struct Table {
     pub title: str
     /// Between the name and the age.
@@ -43,7 +47,7 @@ pub struct Table {
     /// How many rows belong here, before the filter.
     priv total: u64 = 0
     /// What the title calls rows that are neither well nor failing; empty when it is not to count them.
-    pub unsettled: str = "busy"
+    pub unsettled: str = NOT_READY
     /// How many of the rows shown are in each state.
     priv good: u64 = 0
     priv busy: u64 = 0
@@ -452,7 +456,7 @@ pub fn age_text(seconds: i64) -> str {
 
 priv const GAP: u64 = 2
 /// How far apart columns go when there is room. Further, and a row is hard to follow.
-priv const AIRY: u64 = 5
+priv const AIRY: u64 = 4
 
 /// A cell whose text is the time since a moment, or a number of seconds, reads as an age.
 priv fn readable(s: str, sense: ekg.kube.Sense, now: i64) -> str {
@@ -515,6 +519,21 @@ priv fn take_from(mut widths: Vec<u64>, which: Vec<u64>, floor: u64, mut total: 
     }
 }
 
+/// Says things in fewer letters where a column knows how, and narrows it to them.
+priv fn Table.shorten(t: Table, mut cells: Vec<Vec<str>>, mut widths: Vec<u64>, titles: Vec<str>) {
+    for k in 0..t.columns.len() {
+        if t.columns[k].briefly.is_empty() || widths[k + 2] == 0 { continue }
+        // As wide as any of the short words, so that nothing moves when other rows come into sight.
+        let w = titles[k + 2].str_width()
+        for (_, short) in t.columns[k].briefly { w = std.num.max<u64>(w, short.str_width()) }
+        for line in mut cells {
+            for (long, short) in t.columns[k].briefly { if line[k + 2] == long { line[k + 2] = short.clone(); break } }
+            w = std.num.max<u64>(w, line[k + 2].str_width())
+        }
+        widths[k + 2] = w
+    }
+}
+
 /// Gives up columns, then the ends of cells, until a table that is not in the wide view fits. Answers
 /// whether anything had to be cut short.
 priv fn Table.squeeze(t: Table, mut widths: Vec<u64>, mut total: u64, cols: u64, titles: Vec<str>) -> bool {
@@ -569,16 +588,21 @@ priv fn total_of(widths: Vec<u64>) -> u64 {
 /// How much there is and how it is doing, the worst first.
 priv fn Table.tally(t: Table) -> Vec<(str, Tone)> {
     let shown = t.order.len()
+    // A page that shows only some of its rows says so even when that is all of them.
+    let part = t.troubled || !t.filter.is_empty() && !t.typing || shown != t.total
     // Of a page that sums up others, the number of rows says nothing.
-    if t.unsettled.is_empty() && shown == t.total && t.marks.is_empty() { return [] }
-    let out: Vec<(str, Tone)> = [(if shown == t.total { "$shown" } else { "$shown of ${t.total}" }, .Strong)]
+    if t.unsettled.is_empty() && !part && t.marks.is_empty() { return [] }
+    let out: Vec<(str, Tone)> = [if t.troubled { ("$shown of ${t.total} with problems", .Accent) } else { (if shown == t.total { "$shown" } else { "$shown of ${t.total}" }, .Strong) }]
     if !t.marks.is_empty() { out.push(("${t.marks.len()} marked", .Accent)) }
     let told = !t.unsettled.is_empty() && (for c in t.columns { if c.tone { break true } } else { false })
     if !told { return out }
-    if t.bad > 0 { out.push(("${t.bad} failing", .Bad)) }
-    if t.busy > 0 { out.push(("${t.busy} ${t.unsettled}", .Busy)) }
-    if t.good > 0 && t.unsettled == "busy" { out.push((if t.good == shown { if shown > 1 { "all ok" } else { "ok" } } else { "${t.good} ok" }, .Muted)) }
-    if t.done > 0 { out.push(("${t.done} finished", .Muted)) }
+    let states: [(u64, str, Tone); 4] = [(t.bad, FAILING, .Bad), (t.busy, t.unsettled.clone(), .Busy), (if t.unsettled == NOT_READY { t.good } else { 0 }, "ok", .Muted), (t.done, "finished", .Muted)]
+    for (n, word, tone) in states {
+        if n == 0 { continue }
+        // A single row is counted by its state alone, and "all" is said of a whole list only.
+        if shown == 1 && !part && out.len() == 1 { out.clear() }
+        out.push((if n == shown && n > 1 && !part { "all $word" } else { "$n $word" }, tone))
+    }
     out
 }
 
@@ -586,16 +610,17 @@ priv fn Table.tally(t: Table) -> Vec<(str, Tone)> {
 /// in use from what is free.
 priv fn paint_share(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, tone: Tone, on: Surface) {
     let words = s.find(" ") ?? s.len()
-    if w < s.str_width() && words < s.len() {
-        // The front of a bar would look like a full one.
-        let _ = terminal.put_str_fit(mut g, x, y, w, s[words + 1..s.len()], if tone == Tone.Bad { on.bold(tone) } else { on.ink(tone) }, .Right)
-        return
-    }
     let rest = s.find("□") ?? s.find("·") ?? words
     let of_kind = s[rest..words].starts_with("□")
+    let ink = if tone == Tone.Bad && of_kind { on.bold(tone) } else { on.ink(tone) }
+    if w < s.str_width() && words < s.len() {
+        // The front of a bar would look like a full one.
+        let _ = terminal.put_str_fit(mut g, x, y, w, s[words + 1..s.len()], ink, .Right)
+        return
+    }
     let at = terminal.put_str_range(mut g, x, y, w, s, 0, rest, on.ink(if of_kind || tone == Tone.Text { .Muted } else { tone }))
     at = terminal.put_str_range(mut g, at, y, x + w - at, s, rest, words, if of_kind { on.ink(tone) } else { on.rule() })
-    let _ = terminal.put_str_range(mut g, at, y, x + w - at, s, words, s.len(), if tone == Tone.Bad { on.bold(tone) } else { on.ink(tone) })
+    let _ = terminal.put_str_range(mut g, at, y, x + w - at, s, words, s.len(), ink)
 }
 
 pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, f: Frame) {
@@ -640,24 +665,25 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
         if !t.is_shown(k) || away { widths[k] = 0 }
     }
     let elastic = t.elastic()
-    let way = "${g.cols} $count ${t.wide} ${t.skip} ${t.troubled} ${t.filter}"
+    // While a filter is typed, everything stays where it was before it.
+    let way = "${g.cols} $count ${t.wide} ${t.skip} ${t.troubled} ${if t.typing { "" } else { t.filter }}"
     let steady = widths.clone()
     if way == t.widest_for && t.widest.len() == count {
         // A sentence is as long as it is; the columns before it are what must not move.
-        for k in 0..count { if widths[k] > 0 && !(t.is_wordy() && k == elastic) { steady[k] = std.num.max<u64>(widths[k], t.widest[k]) } }
+        for k in 0..count { if widths[k] > 0 && (t.typing || !(t.is_wordy() && k == elastic)) { steady[k] = std.num.max<u64>(widths[k], t.widest[k]) } }
     }
     let total = total_of(steady)
+    t.widest = steady.clone()
+    if total > g.cols && !t.wide { t.shorten(mut cells, mut steady, titles); total = total_of(steady) }
     // The wide view keeps everything and scrolls; the other gives up what matters least.
-    if !t.wide {
-        t.widest = steady.clone()
-        if t.squeeze(mut steady, mut total, g.cols, titles) && !t.is_wordy() {
-            // Too tight to remember anything.
-            t.widest = widths.clone()
-            steady = widths.clone()
-            total = total_of(steady)
-            let _ = t.squeeze(mut steady, mut total, g.cols, titles)
-        }
-    } else { t.widest = steady.clone() }
+    if !t.wide && t.squeeze(mut steady, mut total, g.cols, titles) && !t.is_wordy() && !t.typing {
+        // Too tight to remember anything.
+        t.widest = widths.clone()
+        steady = widths.clone()
+        t.shorten(mut cells, mut steady, titles)
+        total = total_of(steady)
+        let _ = t.squeeze(mut steady, mut total, g.cols, titles)
+    }
     t.widest_for = move way
     widths = move steady
     t.cut_off = t.wide && total > g.cols
@@ -696,7 +722,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
             // Under its parent, a row of a tree is in the parent's namespace.
             if k == 0 && i > 0 && !r.branch.is_empty() && spans.is_empty() { at += w + gap; continue }
             let s = std.mem.take(mut cells[i][k])
-            let tone: Tone = if k > 1 && k < count - 1 { t.tone_at(k - 2, r, s, f.limits) } else if k != 1 { Tone.Muted } else if marked { .Accent } else if r.branch.is_empty() { .Strong } else if r.health is .Done { .Muted } else { .Text }
+            let tone: Tone = if k > 1 && k < count - 1 { t.tone_at(k - 2, r, s, f.limits) } else if k != 1 { Tone.Muted } else if marked { .Accent } else if r.health is .Done { .Muted } else if r.branch.is_empty() { .Strong } else { .Text }
             if s.starts_with("■") || s.starts_with("□") || s.starts_with("·") { paint_share(mut g, at, y, w, s, tone, on); at += w + gap; continue }
             let len = s.str_width()
             let shift: u64 = if t.is_right(k) && len < w { w - len } else { 0 }
@@ -713,7 +739,7 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
                 at += w + gap
                 continue
             }
-            let heavy = tone == Tone.Bad || is_tree && k == 1 && r.branch.is_empty()
+            let heavy = tone == Tone.Bad && t.sense(k) != ekg.kube.Sense.Percent || is_tree && k == 1 && r.branch.is_empty()
             let _ = terminal.put_str(mut g, at + shift, y, shown, if heavy { on.bold(tone) } else { on.ink(tone) })
             if !spans.is_empty() && k < starts.len() { paint_matches(mut g, at + shift, y, s, shown, spans, starts[k], on.found()) }
             at += w + gap
@@ -727,8 +753,8 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
     }
 
     // Without a row, only what needs none.
-    let hints = f.hints.clone()
-    if t.order.is_empty() { hints.truncate(3) }
+    let hints: Vec<Hint> = if t.troubled { [Hint { key: "Ctrl-Z", text: "show all", on: true }] } else { [] }
+    for i in 0..(if t.order.is_empty() { std.num.min<u64>(3, f.hints.len()) } else { f.hints.len() }) { hints.push(f.hints[i].clone()) }
     if t.typing || !t.filter.is_empty() {
         let typing = Typing { sign: "/", line: t.filter.clone(), on: t.typing, hints: if t.typing { [hint("Enter", "keep"), hint("Esc", "clear")] } else { [hint("Esc", "clear")] } }
         if !t.sieve.problem.is_empty() { typing.tally = "not a pattern yet: ${t.sieve.problem}"; typing.tone = .Bad }
@@ -741,13 +767,12 @@ pub fn Table.paint(mut t: Table, mut g: terminal.Grid, rows: Vec<ekg.kube.Row>, 
 /// How a cell between the name and the age is written; `k` counts from the first of those.
 priv fn Table.tone_at(t: Table, k: u64, r: ekg.kube.Row, s: str, limits: ekg.settings.Limits) -> Tone {
     let c: view ekg.kube.Column = t.columns[k]
-    // What a pod in a tree stands on.
-    if c.tone || r.health is .Done && !r.branch.is_empty() { return tone_of(r.health) }
+    // What is over, and what a pod in a tree stands on, is quiet all along the row.
+    if c.tone || r.health is .Done { return tone_of(r.health) }
     if s == "n/a" || s == "<none>" || s == "0" { return .Muted }
     if c.counts != ekg.kube.Health.Good { return tone_of(c.counts) }
     if c.sense != ekg.kube.Sense.Percent { return .Text }
-    let limit = match c.gauge { .Memory | .MemoryOfRequest | .MemoryOfLimit => limits.memory, _ => limits.cpu }
-    tone_of(ekg.kube.strain(worth(c.sense, s, 0) ?? 0.0, limit))
+    tone_of(c.gauge.strain(worth(c.sense, s, 0) ?? 0.0, limits))
 }
 
 test "age reads like kubectl's" {
@@ -824,4 +849,63 @@ test "a view orders the columns, and what it leaves out waits for the wide view"
     t.within = .Every
     t.lay_out([ekg.kube.Column { title: "STATUS" }])
     assert t.across() == [0, 1, 2, 3] && t.sorting() == (0, false)
+}
+
+priv fn head_of(mut t: Table, rows: Vec<ekg.kube.Row>, cols: u64) -> (str, str, str) {
+    let g = terminal.new_grid(cols, 12)
+    t.paint(mut g, rows, Frame { cluster: "c" })
+    (row_of(g, 0), row_of(g, 1), row_of(g, 11))
+}
+
+test "a page that shows only some of its rows says so" {
+    let t = Table.new("pods")
+    t.lay_out([ekg.kube.Column { title: "STATUS", tone: true }])
+    let rows: Vec<ekg.kube.Row> = []
+    for (name, health) in [("aa", ekg.kube.Health.Good), ("ab", .Good), ("b", .Busy)] { rows.push(ekg.kube.Row { name: name.clone(), uid: name.clone(), health, cells: ["Up"] }) }
+    t.arrange(rows)
+    assert head_of(mut t, rows, 80).0.starts_with(" pods  3  1 not ready  2 ok  ")
+    t.filter = "a"
+    t.arrange(rows)
+    assert head_of(mut t, rows, 80).0.starts_with(" pods  2 of 3  2 ok  ")
+    t.filter = ""
+    tap(mut t, rows, 'z', terminal.MOD_CTRL)
+    let (head, _, foot) = head_of(mut t, rows, 80)
+    assert head.starts_with(" pods  1 of 3 with problems  1 not ready  ") && foot.starts_with(" Ctrl-Z show all")
+    tap(mut t, rows, 'z', terminal.MOD_CTRL)
+    let _ = try rows.pop()
+    t.arrange(rows)
+    assert head_of(mut t, rows, 80).0.starts_with(" pods  2  all ok  ")
+    let _ = try rows.pop()
+    t.arrange(rows)
+    assert head_of(mut t, rows, 80).0.starts_with(" pods  1 ok  ")
+}
+
+test "columns stay where they are while a filter is typed" {
+    let t = Table.new("pods")
+    t.lay_out([ekg.kube.Column { title: "READY" }, ekg.kube.Column { title: "STATUS", tone: true }])
+    let rows: Vec<ekg.kube.Row> = [sample("api"), sample("a-name-that-is-much-longer")]
+    t.arrange(rows)
+    for cols in [60u64, 200] {
+        let before = head_of(mut t, rows, cols).1
+        tap(mut t, rows, '/', 0)
+        tap(mut t, rows, 'p', 0)
+        tap(mut t, rows, 'i', 0)
+        assert t.order.len() == 1 && head_of(mut t, rows, cols).1 == before
+        tap(mut t, rows, terminal.KEY_ENTER, 0)
+        assert head_of(mut t, rows, cols).1 != before
+        tap(mut t, rows, terminal.KEY_ESCAPE, 0)
+        assert head_of(mut t, rows, cols).1 == before
+    }
+}
+
+test "kinds go by their short names when the table does not fit" {
+    let t = Table.new("xray")
+    t.lay_out([ekg.kube.Column { title: "KIND", briefly: [("Deployment", "deploy")] }])
+    let rows: Vec<ekg.kube.Row> = [ekg.kube.Row { name: "n".repeat(30), uid: "n", cells: ["Deployment"] }]
+    t.arrange(rows)
+    for (cols, word) in [(52u64, "deploy"), (80, "Deployment")] {
+        let g = terminal.new_grid(cols, 12)
+        t.paint(mut g, rows, Frame { cluster: "c" })
+        assert row_of(g, 2).contains("${"n".repeat(30)}  ") && row_of(g, 2).ends_with("  $word")
+    }
 }

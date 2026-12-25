@@ -103,10 +103,19 @@ pub fn App.paint_command(a: App, mut g: terminal.Grid, f: Frame) {
     let line = a.command ?? ""
     let all = a.choices()
     let lit = a.lit_choice(all)
-    let typing = Typing { sign: ":", line: line.clone(), on: true, ghost: a.hint() }
+    let further = a.hint()
+    // What stands behind the cursor is where Enter leads. A name that was only guessed is not gone to.
+    let sure = !line.contains(" ") && a.explain("$line$further") is .Some(x) && a.explain(a.meant(line)) is .Some(y) && x.word == y.word
+    let typing = Typing { sign: ":", line: line.clone(), on: true, ghost: if sure { further.clone() } else { "" } }
     if line.is_empty() { typing.ghost = " a kind or a command, then a namespace, /filter or @context" }
     if !a.chosen.is_empty() { typing.ghost = if a.chosen.starts_with(last_word(line)) { a.chosen[last_word(line).len()..a.chosen.len()].clone() } else { "  ${a.chosen}" } }
-    if all.len() > 1 { typing.hints = [hint("↑ ↓", "choose"), hint("Tab", "complete"), hint("Enter", "go"), hint("Esc", "cancel")] }
+    if all.len() > 1 || !all.is_empty() && !sure {
+        let picked = !a.chosen.is_empty()
+        typing.hints = [hint("↑ ↓", "choose")]
+        if picked || !further.is_empty() { typing.hints.push(hint("Tab", if picked || sure { "complete" } else { "${last_word(line)}$further" })) }
+        typing.hints.push(hint("Enter", if picked || sure { "go" } else { "go as typed" }))
+        typing.hints.push(hint("Esc", "cancel"))
+    }
     paint_typing(mut g, f, typing)
     let room = std.num.min<u64>(CHOICES, if g.rows > 6 { g.rows - 5 } else { 0 })
     if all.is_empty() || room == 0 || g.cols < 20 { return }
@@ -198,4 +207,17 @@ test "the list keeps to a small screen and shows what is picked" {
     let g = terminal.new_grid(40, 10)
     a.paint(mut g, "", "", 0)
     assert row_of(g, 8).contains("gadget30")
+}
+
+priv fn foot_of(mut a: App) -> str { let g = terminal.new_grid(90, 10); a.paint(mut g, "", "", 0); row_of(g, 9) }
+
+test "a name is not promised to Enter before it is picked" {
+    let a = placeless()
+    type_line(mut a, "ctx pr")
+    assert foot_of(mut a) == " :ctx pr   ↑ ↓ choose  Tab prod  Enter go as typed  Esc cancel"
+    let _ = hit(mut a, terminal.KEY_DOWN)
+    assert foot_of(mut a) == " :ctx prod   ↑ ↓ choose  Tab complete  Enter go  Esc cancel"
+    // A first word goes where the ghost says.
+    type_line(mut a, "por")
+    assert foot_of(mut a).starts_with(" :portforwards")
 }
