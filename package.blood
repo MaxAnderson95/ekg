@@ -2,7 +2,7 @@ Package {
     name: "ekg"
     version: "0.1.0"
     entry: "ekg.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.24"
     ffi: Ffi {
         symbols: ["SSL_*", "ERR_*", "BIO_*", "PEM_*", "X509_*", "EVP_PKEY_free", "TLS_client_method"]
         macos: Link {
