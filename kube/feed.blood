@@ -109,6 +109,7 @@ pub struct Feed {
     priv version: str = ""
     /// The connection our streams belong to.
     priv generation: u64 = 0
+    priv places: u64 = 0
     priv page: Fetch = Fetch {}
     priv full: Fetch = Fetch {}
     priv watch: Fetch = Fetch {}
@@ -180,6 +181,29 @@ pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend
     for k in kinds { parts.push(Feed.new(k, if k.namespaced { namespace_name.clone() } else { "" }, "")) }
     for p in mut parts { p.aside = blend is .All || blend is .Everything; p.is_part = blend.is_flat() }
     Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: move columns }, parts: move parts, blend, limits, ordered: blend is .Pulse || blend is .Tree }
+}
+
+/// Takes the kinds of a table made anew, when the server turned out to have others than when this one was
+/// made. What both have goes on undisturbed.
+pub fn Feed.take_kinds(mut f: Feed, mut l: Link, move fresh: Feed) {
+    let same = f.parts.len() == fresh.parts.len()
+    if same { for i in 0..f.parts.len() { if f.parts[i].kind.whole() != fresh.parts[i].kind.whole() { same = false } } }
+    if same { return }
+    for p in mut fresh.parts {
+        for i in 0..f.parts.len() {
+            if f.parts[i].kind.whole() != p.kind.whole() { continue }
+            let known = f.parts.remove(i) catch { _ => break }
+            p = move known
+            break
+        }
+        p.relisted = true
+    }
+    for p in mut f.parts { p.stop(mut l) }
+    f.parts = std.mem.take(mut fresh.parts)
+    f.layout = fresh.layout.clone()
+    f.rows.clear()
+    f.index.clear()
+    f.unsettled = true
 }
 
 /// Brings blended rows up to date. Runs once for a batch of events, since it goes through all.
@@ -378,6 +402,13 @@ priv fn cancel_all(mut f: Feed, mut l: Link) {
     f.watch = Fetch {}
 }
 
+/// Another server's version, or one another user saw, is no place to carry on from.
+priv fn Feed.heed_move(mut f: Feed, l: Link) {
+    if f.places == l.places { return }
+    f.places = l.places
+    f.version = ""
+}
+
 /// Whether `keep_up` would ask for the whole list now.
 priv fn Feed.wants_list(f: Feed, l: Link) -> bool {
     if f.generation == f.era(l) { f.again is .List && l.now >= f.due } else { f.version.is_empty() }
@@ -387,6 +418,8 @@ priv fn Feed.wants_list(f: Feed, l: Link) -> bool {
 /// only the changes since the last one we saw, so the rows never leave the screen.
 pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.keep_up(mut l) }
+    for p in mut f.parts { p.heed_move(l) }
+    f.heed_move(l)
     let listing: u64 = 0
     // What a part has open from before is of no more use, and must not go on beside the lists that begin now.
     for p in mut f.parts { if p.generation != p.era(l) { cancel_all(mut p, mut l) } else if p.full.stream != 0 { listing += 1 } }
@@ -683,3 +716,29 @@ test "lists are asked for a few at a time, the first and those asked for again" 
         l.close()
     }
 }
+
+test "a table takes over the kinds that turned up and keeps the others" {
+    let kinds: Vec<Kind> = []
+    for name in ["a", "b", "c"] { kinds.push(Kind { plural: name.clone(), name: name.clone(), verbs: ["list", "watch"] }) }
+    let made = table_of(kinds[0..2].to_vec())
+    provide { std.sys.Host, ekg.net.tls.Native } {
+        let l = Link.new(Config.empty(), "dev")
+        for p in mut made.parts { p.version = "5"; put(mut p, Row { name: "x", uid: p.kind.plural.clone() }) }
+        made.unsettled = true
+        made.settle()
+        assert made.rows.len() == 2
+        made.take_kinds(mut l, table_of(kinds[0..2].to_vec()))
+        assert !made.unsettled
+        made.take_kinds(mut l, table_of(kinds[1..3].to_vec()))
+        made.settle()
+        assert made.parts.len() == 2 && made.parts[0].version == "5" && made.parts[1].version.is_empty()
+        assert made.rows.len() == 1 && made.rows[0].uid == "b"
+        // Another server, or another user: nothing carries on from what the one before said.
+        l.places = 2
+        made.keep_up(mut l)
+        assert made.parts[0].version.is_empty()
+        l.close()
+    }
+}
+
+priv fn table_of(kinds: Vec<Kind>) -> Feed { Feed.blended(Kind { plural: "everything" }, "", "", .Everything, Blend.columns(.Everything), kinds, ekg.settings.Limits {}) }

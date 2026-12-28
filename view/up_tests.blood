@@ -157,3 +157,19 @@ test "tables stay in the order they were last used in" {
         assert std.text.join(order, " ").ends_with("pods cronjobs widgets deployments")
     }
 }
+
+test "open tables take over kinds found when the server is asked again" {
+    provide { std.sys.Host, ekg.net.tls.Native } {
+        let l = ekg.kube.Link.new(ekg.kube.Config.empty(), "")
+        let a = app_on_cluster()
+        for line in ["aliases", "everything"] { let _ = a.run(line) }
+        let last = a.feeds.len() - 1
+        let before = a.feeds[last].load_aside()
+        a.catalog.kinds.push(ekg.kube.Kind { group: "example.com", plural: "gears", name: "Gear", verbs: ["list", "watch"] })
+        follow_catalog(mut a, mut l)
+        assert a.feeds[last].load_aside() == before + 1
+        let listed = for r in a.feeds[last - 1].rows { if r.name == "gears" { break true } } else { false }
+        assert listed
+        l.close()
+    }
+}

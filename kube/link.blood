@@ -47,6 +47,10 @@ pub linear struct Link {
     /// Whether `send_aside` takes anything, and which `generation` began that. What was sent aside before is gone.
     priv aside_open: bool
     pub aside_generation: u64
+    /// Where we last signed in, and a count of how often that was another server or user than before. What
+    /// one of them answered says nothing about the next.
+    priv place: Option<ekg.net.Target>
+    pub places: u64
     /// How many requests each may have: fewer than `SHARE` once a server was found to take fewer.
     priv share: u64
     /// What none of them has room for yet, when the next may be opened, when one last failed, how often in a row and why.
@@ -72,7 +76,7 @@ pub linear struct Link {
 pub fn Link.new(config: Config, context: str) -> Link {
     Link {
         context: context.clone(), generation: 0, problem: "", config: config.clone(), client: std.Vec.new_linear<ekg.net.Client>(), retired: std.Vec.new_linear<ekg.net.Client>(), access: .None
-        aside: std.Vec.new_linear<ekg.net.Client>(), aside_open: false, aside_generation: 0, share: SHARE, unplaced: [], aside_due: 0, aside_failed: 0, aside_tries: 0, aside_problem: ""
+        aside: std.Vec.new_linear<ekg.net.Client>(), aside_open: false, aside_generation: 0, place: .None, places: 0, share: SHARE, unplaced: [], aside_due: 0, aside_failed: 0, aside_tries: 0, aside_problem: ""
         retire_by: 0, last_id: 0, dialed_at: 0, asked_at: 0, now: 0,
         asking: false, serial: 0, tries: 0, retry_at: 0
     }
@@ -301,7 +305,9 @@ pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Cha
         match answer.got {
             .Ok(access) => {
                 // A fresh token serves the open connections; a fresh certificate needs new ones.
-                let same = if l.access is .Some(a) { a.target.tls.cert == access.target.tls.cert && a.target.host == access.target.host && a.target.port == access.target.port } else { false }
+                let same = if l.access is .Some(a) { a.target.shares_connection(access.target) } else { false }
+                if !(if l.place is .Some(p) { p.is_same_place(access.target) } else { false }) { l.places += 1 }
+                l.place = .Some(access.target.clone())
                 let token = access.target.token.clone()
                 l.access = .Some(access.clone())
                 if same { for i in 0..l.aside.len() { l.aside[i].set_token(token) } } else { drop_aside(mut l) }

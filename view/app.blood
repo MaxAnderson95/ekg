@@ -370,6 +370,7 @@ pub fn App.on_network(mut a: App, mut l: ekg.kube.Link, events: Vec<ekg.net.Even
         if !taken && (a.actions.on_network(mut l, e) || take_leap(mut a, e) || take_guards(mut a, mut l, e)) { taken = true; changed = true }
         if !taken && a.catalog.on_event(e) && !a.waiting.is_empty() && !a.catalog.held().is_empty() { a.say("asking the server what it has: ${a.catalog.held()}, trying again", .Busy); changed = true }
     }
+    if a.catalog.revision != known { follow_catalog(mut a, mut l) }
     if a.catalog.revision != known && !a.waiting.is_empty() {
         let again = std.mem.take(mut a.waiting)
         a.note = ""

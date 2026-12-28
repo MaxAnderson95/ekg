@@ -59,14 +59,10 @@ priv fn open_own(mut a: App, plural: str, singular: str, namespaced: bool, place
 
 /// The feed behind a page of ours.
 priv fn own_feed(a: App, p: Page) -> ekg.kube.Feed {
+    if blend_named(p.kind.plural) is .Some(b) { return blend_of(a, p.kind, p.namespace_name, p.selector, b) }
     let about = p.selector.split(" ")
     let place = p.namespace_name.clone()
     match p.kind.plural {
-        "pulse" => blend_of(a, p, .Pulse)
-        "workloads" => blend_of(a, p, .Workloads)
-        "all" => blend_of(a, p, .All)
-        "everything" => blend_of(a, p, .Everything)
-        "xray" => blend_of(a, p, .Tree)
         "releases" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Releases { namespace_name: place.clone() })
         "revisions" => ekg.kube.Feed.asking(p.kind, place, p.selector, .History { namespace_name: place.clone(), name: p.selector.clone() })
         "users" => ekg.kube.Feed.asking(p.kind, place, p.selector, .Subjects { kind: "User" })
@@ -80,15 +76,34 @@ priv fn own_feed(a: App, p: Page) -> ekg.kube.Feed {
     }
 }
 
-priv fn blend_of(a: App, p: Page, blend: ekg.kube.Blend) -> ekg.kube.Feed {
-    let kinds = blend.kinds(a.catalog, p.namespace_name, p.selector)
+/// Which of our pages are made of several live lists.
+priv fn blend_named(plural: str) -> Option<ekg.kube.Blend> {
+    match plural { "pulse" => .Some(.Pulse), "workloads" => .Some(.Workloads), "all" => .Some(.All), "everything" => .Some(.Everything), "xray" => .Some(.Tree), _ => .None }
+}
+
+/// Brings open tables made of the server's kinds up to date with what it has now.
+priv fn follow_catalog(mut a: App, mut l: ekg.kube.Link) {
+    if !a.catalog.is_known() { return }
+    for i in 0..a.feeds.len() {
+        let kind = a.feeds[i].kind.clone()
+        if kind.group != OWN { continue }
+        if kind.plural == "aliases" { a.feeds[i].rows = alias_rows(a); a.feeds[i].revision += 1 }
+        if blend_named(kind.plural) is .Some(b) {
+            let fresh = blend_of(a, kind, a.feeds[i].namespace_name, a.feeds[i].selector, b)
+            a.feeds[i].take_kinds(mut l, move fresh)
+        }
+    }
+}
+
+priv fn blend_of(a: App, kind: ekg.kube.Kind, place: str, selector: str, blend: ekg.kube.Blend) -> ekg.kube.Feed {
+    let kinds = blend.kinds(a.catalog, place, selector)
     let columns = blend.columns()
     if columns[0].title == "KIND" {
         let named = kinds.clone()
         for word in blend.footing() { if a.catalog.find(word) is .Some(k) { named.push(k) } }
         for k in named { columns[0].briefly.push((k.name.clone(), if k.short.is_empty() { k.singular.clone() } else { k.short[0].clone() })) }
     }
-    ekg.kube.Feed.blended(p.kind, p.namespace_name, p.selector, blend, columns, kinds, a.settings.limits)
+    ekg.kube.Feed.blended(kind, place, selector, blend, columns, kinds, a.settings.limits)
 }
 
 priv fn alias_columns() -> Vec<ekg.kube.Column> {
