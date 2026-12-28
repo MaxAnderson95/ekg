@@ -889,7 +889,7 @@ priv fn crumbs_of(pages: Vec<Page>) -> str {
 /// Why a table has no rows, and what to do about it.
 priv fn App.emptiness(a: App, page: Page, feed: ekg.kube.Feed, trouble: str) -> (str, str) {
     let what: view str = page.kind.plural
-    if !trouble.is_empty() { return ("Cannot reach ${a.context}", if trouble.ends_with("trying again") { "ekg keeps trying. :ctx lists the other clusters." } else { ":ctx lists the other clusters." }) }
+    if !trouble.is_empty() { return ("Cannot reach ${a.context}", "ekg keeps trying. :ctx lists the other clusters.") }
     if !feed.problem.is_empty() { return ("Cannot show ${page.table.title}", if feed.problem.contains("not allowed") { "Another namespace (:ns) or cluster (:ctx) may let you." } else { "" }) }
     if feed.standing() is .Loading { return ("Loading $what", "") }
     if page.kind.group == OWN && (what == "all" || what == "everything") { return ("Nothing here", if page.namespace_name.is_empty() { "" } else { "0 looks in all namespaces." }) }

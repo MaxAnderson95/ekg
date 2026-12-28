@@ -29,13 +29,12 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
 } {
     let died: Vec<str> = []
     let opened: Vec<str> = []
-    children.is_elsewhere = link.is_elsewhere
     let changed = children.listen(mut opened, mut died)
     match app.errand() {
         .Nothing => {}
         .Open(tunnel) => {
-            let why = children.no_forward(tunnel)
-            if why.is_empty() { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000) } else { app.actions.refuse_forward(why) }
+            let port = kubectl.taken_port(tunnel)
+            if port.is_empty() { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000) } else { app.actions.refuse_forward("Something on this machine already listens on port $port.") }
             changed = true
         }
         .Lose { id, why } => { if children.lose(id, why) is .Some(line) { died.push(line) }; changed = true }
