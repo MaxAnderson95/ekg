@@ -340,6 +340,20 @@ pub fn Client.wind_down(mut c: Client) -> Vec<(u32, Request)> {
     unsent
 }
 
+/// Ends every read: those with half an answer are reported as broken off, and the rest answered, to be
+/// sent elsewhere.
+pub fn Client.give_up(mut c: Client, mut events: Vec<Event>) -> Vec<(u32, Request)> {
+    let unanswered: Vec<(u32, Request)> = []
+    for f in c.flights { if f.answered { events.push(.Reset { stream: f.id }) } else { unanswered.push((f.id, f.request.clone())) } }
+    for w in c.waiting { unanswered.push((w.id, w.request.clone())) }
+    c.flights.clear()
+    c.waiting.clear()
+    unanswered
+}
+
+/// How many requests it has to see to.
+pub fn Client.load(c: Client) -> u64 { c.flights.len() + c.waiting.len() }
+
 pub fn Client.is_idle(c: Client) -> bool { c.flights.is_empty() && c.waiting.is_empty() }
 
 priv fn flight_of(c: Client, stream: u32) -> Option<u64> {

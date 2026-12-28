@@ -41,11 +41,11 @@ priv fn way_up(a: App, p: Page) -> str { if page_above(a, p) is .Some(up) { "${u
 test "every page a command opens has a way up to the contexts" {
     provide { std.sys.MemFs() } {
         let a = app_on_cluster()
-        for line in ["pods", "pods web /x", "deployments web", "cronjobs web", "widgets web", "workloads web", "pulse web", "releases web", "xray deployments web"] {
+        for line in ["pods", "pods web /x", "deployments web", "cronjobs web", "widgets web", "workloads web", "all web", "everything web", "pulse web", "releases web", "xray deployments web"] {
             let _ = a.run(line)
             assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "namespaces web"
         }
-        for line in ["pods all", "widgets all", "nodes", "clusterroles", "namespaces", "workloads all", "pulse all", "releases all", "xray pods all", "portforwards", "aliases", "users", "groups", "can bob", "can g:devs", "can s:web/bot"] {
+        for line in ["pods all", "widgets all", "nodes", "clusterroles", "namespaces", "workloads all", "all all", "everything", "everything all", "pulse all", "releases all", "xray pods all", "portforwards", "aliases", "users", "groups", "can bob", "can g:devs", "can s:web/bot"] {
             let _ = a.run(line)
             assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "contexts b"
         }
@@ -124,5 +124,15 @@ test "the cursor waits for the namespace it came from, unless the user moves fir
         let _ = hit(mut a, 'j')
         deliver(mut a, "namespaces", namespaces_named(["a", "b", "web"]))
         assert row_here(a) == "b"
+    }
+}
+
+test "everything is everything until a namespace is named" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        for (line, there) in [("everything", "everything"), ("all", "all in web"), ("everything shop", "everything in shop"), ("all", "all in shop"), ("everything", "everything")] {
+            let _ = a.run(line)
+            assert screen_of(a) == there
+        }
     }
 }

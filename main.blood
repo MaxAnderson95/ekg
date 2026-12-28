@@ -135,10 +135,10 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         if run_errands(mut app, mut children, mut host, mut screen, mut link, mut config, asks, answers) { dirty = true; continue }
         let fds = std.os.poll_batch(0, std.os.POLLIN)
         let count: u64 = 1
-        if link.waits_on() is .Some(socket) {
+        for socket in link.waits_on() {
             let want: i16 = if socket.1 { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
-            fds.items[1] = std.os.PollFd { fd: socket.0, events: want, revents: 0 }
-            count = 2
+            fds.items[count] = std.os.PollFd { fd: socket.0, events: want, revents: 0 }
+            count += 1
         }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
         if (children.is_busy() || leave_by != 0) && wait > 50 { wait = 50 }

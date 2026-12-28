@@ -877,6 +877,7 @@ priv fn App.emptiness(a: App, page: Page, feed: ekg.kube.Feed, trouble: str) -> 
     if !trouble.is_empty() { return ("Cannot reach ${a.context}", "ekg keeps trying. :ctx lists the other clusters.") }
     if !feed.problem.is_empty() { return ("Cannot show ${page.table.title}", if feed.problem.contains("not allowed") { "Another namespace (:ns) or cluster (:ctx) may let you." } else { "" }) }
     if feed.standing() is .Loading { return ("Loading $what", "") }
+    if page.kind.group == OWN && (what == "all" || what == "everything") { return ("Nothing here", if page.namespace_name.is_empty() { "" } else { "0 looks in all namespaces." }) }
     let title = page.table.title.replace("in all namespaces", "in any namespace")
     if !title.starts_with(what) { return ("Nothing here", "Esc goes back.") }
     ("No $title", if !page.namespace_name.is_empty() && page.selector.is_empty() { "0 looks in all namespaces." } else { "" })
@@ -904,7 +905,7 @@ pub fn App.paint(mut a: App, mut g: terminal.Grid, context: str, trouble: str, n
         if !a.bare {
             let kind = a.pages[top].kind.clone()
             // On a mixed table, the keys are those of the row's own kind.
-            if kind.plural == "workloads" || kind.plural == "xray" { if a.pages[top].table.selected(a.feeds[i].rows) is .Some(r) { kind = kind_of(a, i, r) } }
+            if is_mixed(kind) { if a.pages[top].table.selected(a.feeds[i].rows) is .Some(r) { kind = kind_of(a, i, r) } }
             f.hints = table_hints(a, kind)
         }
         a.pages[top].table.paint(mut g, a.feeds[i].rows, f)
@@ -1059,7 +1060,7 @@ test "without a context, the user picks one with the cursor or by name" {
 }
 
 test "without a context, what needs a cluster says so and changes nothing" {
-    for line in ["pods", "ns web", "nope", "pulse", "helm", "workloads", "xray deploy", "aliases", "users", "groups", "can bob"] {
+    for line in ["pods", "ns web", "nope", "pulse", "helm", "workloads", "all", "everything", "xray deploy", "aliases", "users", "groups", "can bob"] {
         let a = placeless()
         assert enter_line(mut a, line) is .Repaint
         assert a.note.starts_with("pick a context first") && a.waiting.is_empty() && a.pages.len() == 1 && a.pages[0].kind.plural == "contexts"
