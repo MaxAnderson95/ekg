@@ -191,6 +191,13 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         if ready == 0 && !more && wait >= 1000 { dirty = true }
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
+        if link.take_move() {
+            if leave_by != 0 { return app.actions.unanswered() }
+            keep.forget(link.context)
+            app.begin_anew()
+            events.clear()
+            dirty = true
+        }
         if app.on_network(mut link, events) { news = true }
         events.clear()
         if link.trouble() != trouble { trouble = link.trouble(); dirty = true }

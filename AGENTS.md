@@ -38,7 +38,7 @@ the guide and its internals are not.
 - Nothing on the main thread waits: no blocking read, no DNS, no child process. Slow work goes to a helper thread the way `sign_in_desk` does it.
 - `App.tend` runs before every sleep and is the only place that starts requests for pages. A request started anywhere else waits up to a second.
 - After a reconnect (`Link.generation` changed) old streams are gone: ask again, keep what is on screen.
-- After `Link.places` changed, the server or the user is another one: a version from before is no place to carry on from.
+- When a changed kubeconfig makes the context lead to another server or user (`Link.take_move`), the app starts afresh there (`App.begin_anew`). Nothing kept from before may outlive that.
 - Tables made of the server's kinds follow them when they are read again (`follow_catalog`).
 - Whatever is asked for again after a failure waits longer each time (`ekg.net.pause`).
 - A child process gets our context and our identity on its command line (`Config.kubectl_flags`, `Config.helm_flags`), because the kubeconfig can change under us.

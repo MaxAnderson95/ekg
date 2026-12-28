@@ -32,6 +32,8 @@ pub fn Blend.kinds(b: Blend, c: Catalog, namespace_name: str, root: str) -> Vec<
         for k in c.kinds { if (if b is .All { k.in_all } else { !is_echo(k) }) && (k.namespaced || namespace_name.is_empty()) { out.push(k.clone()) } }
         return out
     }
+    // Without its root, the branches would stand there as roots.
+    if b is .Tree && c.find(root) is .None { return out }
     for word in b.words(root) { if c.find(word) is .Some(k) { out.push(k) } }
     out
 }

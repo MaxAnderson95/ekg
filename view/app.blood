@@ -436,6 +436,14 @@ pub fn App.enter_context(mut a: App, context: str, namespace_name: str, view: st
     if a.feeds.len() > 1 { let _ = try a.feeds.remove(0) }
 }
 
+/// Starts the page we are on afresh, because the context now leads to another server or user.
+pub fn App.begin_anew(mut a: App) {
+    let left = a.actions.unanswered()
+    let line = a.past[a.present - 1].clone()
+    a.enter_context(a.context.clone(), a.namespace_name.clone(), line, a.favorites.clone(), a.colors.clone())
+    a.actions.moved(left)
+}
+
 /// Runs what the user typed or pressed a hotkey for, and remembers it for `[`, `]` and `-`.
 priv fn App.command_line(mut a: App, line: str) -> Wish {
     a.past.truncate(a.present)

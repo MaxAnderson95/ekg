@@ -738,6 +738,13 @@ pub fn Actions.take_spent(mut s: Actions) -> bool { std.mem.replace(mut s.spent,
 /// A port-forward died by itself.
 pub fn Actions.lost_forward(mut s: Actions, line: str) { s.tell("A port-forward ended", [line.clone()]) }
 
+/// The kubeconfig changed, and its context leads elsewhere. `left` is what the old place never answered.
+pub fn Actions.moved(mut s: Actions, left: str) {
+    let lines: Vec<str> = ["The kubeconfig has changed: this context now leads to another cluster or user.", "Everything is read again from there."]
+    if !left.is_empty() { lines.push("ekg $left.") }
+    s.tell("Somewhere else now", move lines)
+}
+
 /// Forgets questions and answers about a cluster we have left.
 pub fn Actions.entered_context(mut s: Actions) { s = Actions { chores: s.chores.clone(), cols: s.cols, rows: s.rows, read_only: s.read_only, shell_image: s.shell_image.clone(), shell_namespace: s.shell_namespace.clone(), forward_address: s.forward_address.clone(), now: s.now } }
 

@@ -116,12 +116,12 @@ pub struct Target {
 
 /// Whether both lead to the same server, as the same user or acting as the same one.
 pub fn Target.is_same_place(t: Target, other: Target) -> bool {
-    t.host == other.host && t.port == other.port && t.base == other.base && t.act_as == other.act_as && t.act_groups == other.act_groups && t.act_uid == other.act_uid && t.act_extra == other.act_extra
+    t.host == other.host && t.port == other.port && t.base == other.base && t.tls.ca == other.tls.ca && t.act_as == other.act_as && t.act_groups == other.act_groups && t.act_uid == other.act_uid && t.act_extra == other.act_extra
 }
 
 /// Whether a connection made for one serves the other as well, given its token.
 pub fn Target.shares_connection(t: Target, other: Target) -> bool {
-    t.is_same_place(other) && t.proxy == other.proxy && t.tls.ca == other.tls.ca && t.tls.cert == other.tls.cert && t.tls.key == other.tls.key && t.tls.server_name == other.tls.server_name && t.tls.insecure == other.tls.insecure
+    t.is_same_place(other) && t.proxy == other.proxy && t.tls.cert == other.tls.cert && t.tls.key == other.tls.key && t.tls.server_name == other.tls.server_name && t.tls.insecure == other.tls.insecure
 }
 
 priv fn io_error(what: str, e: std.sys.IoError) -> Error {
@@ -601,7 +601,10 @@ test "a connection is kept only for the same place, user and certificate" {
     group.act_groups = ["devs"]
     let extra = t.clone()
     extra.act_extra = [("scopes", "view")]
-    for other in [path, user, group, extra] { assert !t.is_same_place(other) && !t.shares_connection(other) }
+    // A cluster made anew at the same address.
+    let anew = t.clone()
+    anew.tls.ca = "a"
+    for other in [path, user, group, extra, anew] { assert !t.is_same_place(other) && !t.shares_connection(other) }
     let certificate = t.clone()
     certificate.tls.cert = "d"
     assert t.is_same_place(certificate) && !t.shares_connection(certificate)
