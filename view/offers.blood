@@ -193,7 +193,7 @@ pub fn App.act_on_own(mut a: App, code: u32, ctrl: bool) -> bool {
         Offer { title: "Delete what ${row.name} describes?", lines: ["Its objects are deleted from ${a.context}. The file stays."], verb: "Delete", danger: true, session: run("kubectl", ["delete", "-f", row.uid.clone()], "deleted ${row.name}") }
     }
     else if page == "dir" && !ctrl && code == 'e' && row.cells[0] != "folder" {
-        Offer { title: "", quiet: false, changes: false, session: run("sh", ["-c", r#"eval "$KUBE_EDITOR \"\$1\"""#, "sh", row.uid.clone()], "edited ${row.name}") }
+        Offer { title: "", quiet: false, changes: false, session: if ekg.home.on_windows() { run(ekg.kubectl.EDITOR, [row.uid.clone()], "edited ${row.name}") } else { run("sh", ["-c", r#"eval "$KUBE_EDITOR \"\$1\"""#, "sh", row.uid.clone()], "edited ${row.name}") } }
     }
     else { return false }
     a.offer(o)

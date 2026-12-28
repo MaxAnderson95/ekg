@@ -26,15 +26,14 @@ pub struct Plugin {
 
 /// Where K9s looks for loose plugin files, whatever `K9S_CONFIG_DIR` says.
 pub fn plugin_folders() -> Vec<str> needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
     let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
     let out: Vec<str> = []
-    for base in (if shared.is_empty() { "/usr/local/share:/usr/share" } else { shared }).split(":") { if !base.is_empty() { out.push("$base/k9s/plugins") } }
+    let bases: Vec<str> = if !shared.is_empty() { std.path.split_paths(shared) } else if ekg.home.on_windows() { [std.sys.Env.var("APPDATA") ?? "", std.sys.Env.var("ProgramData") ?? ""] } else { ["/usr/local/share", "/usr/share"] }
+    for base in bases { if !base.is_empty() { out.push("$base/k9s/plugins") } }
     for pair in [("XDG_DATA_HOME", ".local/share"), ("XDG_CONFIG_HOME", ".config")] {
-        let base = std.sys.Env.var(pair.0) ?? ""
-        out.push(if base.is_empty() { "$home/${pair.1}/k9s/plugins" } else { "$base/k9s/plugins" })
+        out.push("${ekg.home.base(pair.0, pair.1)}/k9s/plugins")
     }
-    out.push("$home/Library/Application Support/k9s/plugins")
+    out.push("${ekg.home.folder()}/Library/Application Support/k9s/plugins")
     out
 }
 

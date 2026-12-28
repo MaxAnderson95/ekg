@@ -4,12 +4,13 @@ Package {
     entry: "ekg.main"
     toolchain: "0.0.24"
     ffi: Ffi {
-        symbols: ["SSL_*", "ERR_*", "BIO_*", "PEM_*", "X509_*", "EVP_PKEY_free", "TLS_client_method"]
-        macos: Link {
-            libs: ["ssl", "crypto"]
-            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
-        }
-        linux: Link { libs: ["ssl", "crypto"] }
+        symbols: ["SSL_*", "ERR_*", "BIO_*", "PEM_*", "X509_*", "EVP_PKEY_free", "TLS_client_method", "SetConsoleCtrlHandler", "GetStdHandle", "WaitForMultipleObjects", "WSACreateEvent", "WSAResetEvent", "WSAEventSelect"]
+        // `dev/openssl.sh` puts a static OpenSSL there.
+        macos: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/openssl/lib"] }
+        linux: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/openssl/lib"] }
+        // Blood links the C runtime's DLLs, which not every machine has. The static one before them
+        // answers for every symbol, so they are never needed.
+        windows: Link { libs: ["libssl", "libcrypto", "libcmt", "libvcruntime", "libucrt", "crypt32", "advapi32", "user32"], ld_flags: ["-Lvendor/openssl/lib"] }
     }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

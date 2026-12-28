@@ -19,7 +19,7 @@ pub struct Ask { config: Config, context: str, serial: u64 }
 pub struct Answer { serial: u64, got: Result<Access, str> }
 
 /// Does the slow sign-in work (credential plugins, DNS) on another thread until `asks` closes.
-pub fn sign_in_desk(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Process, std.sys.Dns } {
+pub fn sign_in_desk(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Process, std.sys.Dns, std.sys.TlsRoots } {
     loop {
         let ask = asks.recv() catch { _ => return }
         let got: Result<Access, str> = try { .Ok(ask.config.access(ask.context)?) } catch { Error { detail } => .Err(detail) }
@@ -186,11 +186,11 @@ pub fn Link.trouble(l: Link) -> str {
     else if !l.unplaced.is_empty() && l.aside.len() == MOST_ASIDE && l.roomy() is .None { "the server takes too few requests at once to show everything" } else { "" }
 }
 
-/// The sockets to poll, at most `MOST_ASIDE` and one, and whether each also waits to write.
-pub fn Link.waits_on(l: Link) -> Vec<(i32, bool)> {
+/// The sockets to wait on, at most `MOST_ASIDE` and one, and whether each also waits to write.
+pub fn Link.waits_on(l: Link) -> Vec<(u64, bool)> {
     if l.client.is_empty() { return [] }
-    let out = [(l.client[0].raw_fd(), l.client[0].wants_write())]
-    for i in 0..l.aside.len() { out.push((l.aside[i].raw_fd(), l.aside[i].wants_write())) }
+    let out = [(l.client[0].socket(), l.client[0].wants_write())]
+    for i in 0..l.aside.len() { out.push((l.aside[i].socket(), l.aside[i].wants_write())) }
     out
 }
 

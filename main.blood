@@ -25,7 +25,7 @@ priv fn arrive(mut app: view.App, config: kube.Config, settings: ekg.settings.Se
 /// alive meanwhile, and the screen starts afresh after it. Answers whether to paint again.
 priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host: terminal.Host, mut screen: terminal.Screen, mut link: kube.Link, mut config: kube.Config, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>) -> bool needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
-    std.sys.Process, std.sys.ProcSys, std.sys.Stdio
+    std.sys.Process, std.sys.ProcSys, std.sys.Stdio, kubectl.Console, ekg.wait.Native
 } {
     let died: Vec<str> = []
     let opened: Vec<str> = []
@@ -69,9 +69,9 @@ priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(pat
 
 /// Lists the folders and manifests in a local folder for `:dir`.
 priv fn show_folder(mut app: view.App, path: str) needs { std.sys.Fs, std.sys.Env } {
-    let whole = if path.starts_with("~") { "${std.sys.Env.var("HOME") ?? ""}${path[1..path.len()]}" } else { path.clone() }
+    let whole = home.expanded(path, home.folder())
     let rows: Vec<kube.Row> = []
-    if whole != "/" { rows.push(kube.Row { name: "..", uid: if whole == "." || whole.ends_with("..") { "$whole/.." } else { std.path.parent(whole) ?? "." }, cells: ["folder"] }) }
+    if !std.path.is_root_in(std.path.host_flavor(), whole) { rows.push(kube.Row { name: "..", uid: if whole == "." || whole.ends_with("..") { "$whole/.." } else { home.parent(whole) ?? "." }, cells: ["folder"] }) }
     let found = std.sys.Fs.list(whole) catch { e => { app.say("cannot open $whole: ${e.kind}", .Bad); return } }
     for f in found {
         let kind: str = if f.kind is .Dir || f.kind is .Symlink && is_folder("$whole/${f.name}") { "folder" } else if f.name.ends_with(".yaml") || f.name.ends_with(".yml") || f.name.ends_with(".json") { "manifest" } else { "" }
@@ -91,7 +91,7 @@ priv const FRAME_NS: u64 = 10_000_000
 /// Answers what the user has to know once the screen is gone.
 priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, settings: ekg.settings.Settings, given: Flags, asks: std.sync.Channel<kube.Ask>, answers: std.sync.Channel<kube.Answer>, mut children: kubectl.Children) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup
-    std.sys.Process, std.sys.ProcSys, std.sys.Stdio
+    std.sys.Process, std.sys.ProcSys, std.sys.Stdio, kubectl.Console, ekg.wait.Native
 } {
     let config = known.clone()
     let flags = given.clone()
@@ -115,6 +115,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
     // News from the server not painted yet, and when the last paint was.
     let news = false
     let painted: u64 = 0
+    let waiter = ekg.wait.Waiter.new()
     loop {
         if leave_by != 0 && (app.actions.is_settled() || std.perf.now_ns() > leave_by) { return app.actions.unanswered() }
         let name = app.wants_memory()
@@ -133,21 +134,14 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         app.tend(mut link, std.perf.now_ns())
         if run_errands(mut app, mut children, mut host, mut screen, mut link, mut config, asks, answers) { dirty = true; continue }
-        let fds = std.os.poll_batch(0, std.os.POLLIN)
-        let count: u64 = 1
-        for socket in link.waits_on() {
-            let want: i16 = if socket.1 { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
-            fds.items[count] = std.os.PollFd { fd: socket.0, events: want, revents: 0 }
-            count += 1
-        }
         let wait: i32 = if more { 0 } else if screen.esc_due != 0 { 20 } else { link.patience(std.perf.now_ns()) }
         if (children.is_busy() || leave_by != 0) && wait > 50 { wait = 50 }
         if children.is_feeding() && wait > 1 { wait = 1 }
         if news && wait > 10 { wait = 10 }
         wait = std.num.min<i32>(wait, app.patience(std.perf.now_ns()))
         // A window-size signal interrupts the wait; the read below then reports the new size.
-        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), wait) catch { _ => -1 }
-        if ready < 0 || fds.items[0].revents != 0 || screen.esc_due != 0 {
+        let woke = waiter.wait(link.waits_on(), wait)
+        if woke is .Keys || screen.esc_due != 0 {
             let got = host.read(host.now() + 1, mut keys)
             if got < 0 { return "" }
             let input: [u8] = keys[0..got.to_u64()]
@@ -189,7 +183,7 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
             }
             if dirty { continue }
         }
-        if ready == 0 && !more && wait >= 1000 { dirty = true }
+        if woke is .Nothing && !more && wait >= 1000 { dirty = true }
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
         if app.on_network(mut link, events) { news = true }
         events.clear()
@@ -221,7 +215,7 @@ priv fn tell(what: str, shell: str, folders: Vec<str>) -> u8 needs { std.sys.Std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.ProcSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.tls.Native, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.ProcSys, kubectl.Console, ekg.wait.Native } {
         std.sys.Process.ignore_sigpipe()
         let flags = cli.parse_versioned<Flags>("ekg", VERSION, std.os.args()) catch { u => return cli.report(move u) }
         let folders = settings.folders()
@@ -231,7 +225,7 @@ pub fn main() -> u8 {
         config.overrides = kube.Overrides {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
-            cert_file: (flags.client_certificate ?? "").clone(), key_file: (flags.client_key ?? "").clone(), ca_file: (flags.certificate_authority ?? "").clone()
+            cert_file: home.whole(flags.client_certificate ?? ""), key_file: home.whole(flags.client_key ?? ""), ca_file: home.whole(flags.certificate_authority ?? "")
         }
         let told = settings.load(folders, settings.plugin_folders())
         told.headless = told.headless || flags.headless

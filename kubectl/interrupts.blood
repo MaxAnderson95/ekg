@@ -1,0 +1,23 @@
+/// Leaves Ctrl-C to a child that shares our terminal, which sends it to both of us.
+namespace ekg.kubectl
+
+pub extern service Console {
+    @target(os: "windows")
+    priv fn set_handler(handler: u64, add: i32) -> i32 = "SetConsoleCtrlHandler"
+}
+
+/// What the signals did before.
+@derive(Copy)
+priv struct Interrupts { int: u64 = 0, quit: u64 = 0 }
+
+/// Call it once the child runs: a child inherits this, and it is to be the one that listens.
+priv fn ignore_interrupts() -> Interrupts needs { std.sys.ProcSys, Console } {
+    if std.os.target() is .Windows { let _ = Console.set_handler(0, 1); return Interrupts {} }
+    Interrupts { int: std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN), quit: std.sys.ProcSys.signal(std.os.SIGQUIT, std.sys.SIG_IGN) }
+}
+
+priv fn heed_interrupts(was: Interrupts) needs { std.sys.ProcSys, Console } {
+    if std.os.target() is .Windows { let _ = Console.set_handler(0, 0); return }
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, was.int)
+    let _ = std.sys.ProcSys.signal(std.os.SIGQUIT, was.quit)
+}

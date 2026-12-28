@@ -94,14 +94,12 @@ pub struct Place {
 /// Where K9s keeps its files, most specific first. `K9S_CONFIG_DIR` is for all of them.
 pub fn folders() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    let home = std.sys.Env.var("HOME") ?? ""
     let own = std.sys.Env.var("K9S_CONFIG_DIR") ?? ""
     if !own.is_empty() { return [own] }
     for pair in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share")] {
-        let base = std.sys.Env.var(pair.0) ?? ""
-        out.push(if base.is_empty() { "$home/${pair.1}/k9s" } else { "$base/k9s" })
+        out.push("${ekg.home.base(pair.0, pair.1)}/k9s")
     }
-    out.push("$home/Library/Application Support/k9s")
+    out.push("${ekg.home.folder()}/Library/Application Support/k9s")
     out
 }
 
@@ -270,7 +268,7 @@ pub fn Settings.colors(mut s: Settings, skin: str) -> Colors needs { std.sys.Fs 
 
 priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw: [u8] = body
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.make_dir_all(ekg.home.parent(path) ?? "/")?
     std.sys.Fs.write(path, raw.to_vec())?
 }
 

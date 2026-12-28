@@ -92,7 +92,7 @@ priv fn decoded(value: str) -> str {
 
 /// Paths in a kubeconfig are relative to the file that names them.
 priv fn beside(dir: str, path: str) -> str {
-    if path.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(dir, path) }
+    if path.is_empty() || ekg.home.is_whole(path) { path.clone() } else { ekg.home.join(dir, path) }
 }
 
 priv fn merge(mut c: Config, body: str, dir: str) fails { Error } {
@@ -234,10 +234,10 @@ pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails 
 
 /// The same for files whose last context may be gone.
 priv fn read_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let home = std.sys.Env.var("HOME") ?? ""
     let listed = if file.is_empty() { std.sys.Env.var("KUBECONFIG") ?? "" } else { file.clone() }
-    let files: Vec<str> = if listed.is_empty() { ["$home/.kube/config"] } else { listed.split(":") }
-    let c = Config { source: std.text.join(files, ":") }
+    let files: Vec<str> = if listed.is_empty() { ["${ekg.home.folder()}/.kube/config"] } else { std.path.split_paths(listed) }
+    for f in mut files { f = ekg.home.whole(f) }
+    let c = Config { source: std.text.join(files, if ekg.home.on_windows() { ";" } else { ":" }) }
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() ?? ""
         let value = entry.value.to_str() ?? ""
@@ -247,7 +247,7 @@ priv fn read_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails
     for f in files {
         if f.is_empty() { continue }
         let body = std.sys.Fs.read_text(f) catch { _ => continue }
-        merge(mut c, body, std.path.parent(f) ?? ".")?
+        merge(mut c, body, ekg.home.parent(f) ?? ".")?
         read += 1
     }
     if read == 0 && file.is_empty() { inside_cluster(mut c); if !c.contexts.is_empty() { return c } }
@@ -357,7 +357,7 @@ test "a proxy from the environment, and who it is not for" {
 
 /// Resolves a context to an address and credentials. May run a credential plugin and look up a
 /// host, so it can take a while.
-pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Dns } fails { Error } {
+pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys.Process, std.sys.Dns, std.sys.TlsRoots } fails { Error } {
     let .Some(i) = c.find(name) else { fail Error { detail: "no context named $name" } }
     let ctx: view Context = c.contexts[i]
     let o: view Overrides = c.overrides
@@ -394,8 +394,10 @@ pub fn Config.access(c: Config, name: str) -> Access needs { std.sys.Fs, std.sys
         }
     }
     if !o.cert_file.is_empty() { cert = read_pem("", o.cert_file)?; key = read_pem("", if o.key_file.is_empty() { o.cert_file.clone() } else { o.key_file.clone() })? }
+    let ca = if o.ca_file.is_empty() { read_pem(cluster.ca, cluster.ca_file)? } else { read_pem("", o.ca_file)? }
+    if ca.is_empty() && !(cluster.insecure || o.insecure) { ca = ekg.net.system_authorities(c.env) }
     let tls = ekg.net.tls.Config {
-        ca: if o.ca_file.is_empty() { read_pem(cluster.ca, cluster.ca_file)? } else { read_pem("", o.ca_file)? }, cert, key
+        ca, cert, key
         server_name: if cluster.tls_name.is_empty() { host.clone() } else { cluster.tls_name.clone() }, insecure: cluster.insecure || o.insecure
     }
     let proxy = if cluster.proxy.is_empty() { proxy_for(c.env, host) } else { cluster.proxy.clone() }

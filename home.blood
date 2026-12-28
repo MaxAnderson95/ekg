@@ -1,0 +1,69 @@
+/// Where the user's files are on this system.
+namespace ekg.home
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// The user's own folder; empty when nothing says where that is.
+pub fn folder() -> str needs { std.sys.Env } { std.sys.home_dir() ?? "" }
+
+/// The folder an XDG variable names, else its usual place `under` the user's own. Windows has one
+/// place for all of them, which is also where K9s keeps its files there.
+pub fn base(variable: str, under: str) -> str needs { std.sys.Env } {
+    let named = std.sys.Env.var(variable) ?? ""
+    if !named.is_empty() { return named }
+    let local = if on_windows() { std.sys.Env.var("LOCALAPPDATA") ?? "" } else { "" }
+    if local.is_empty() { "${folder()}/$under" } else { local }
+}
+
+pub fn is_whole(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+// Blood's plain `std.path.parent` and its siblings know only `/`. These go by the system we are on.
+
+pub fn parent(path: str) -> str fails { std.NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+
+pub fn file_name(path: str) -> str fails { std.NotFound } { std.path.file_name_in(std.path.host_flavor(), path)? }
+
+pub fn join(folder: str, path: str) -> str { std.path.join_in(std.path.host_flavor(), folder, path) }
+
+/// A path that means the same file in whatever folder a child process starts.
+pub fn whole(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let here = std.sys.Fs.resolve(".") ?? ""
+    // `C:x` is the file next to us when we are on that drive.
+    let on_ours = has_drive(path) && !is_whole(path) && has_drive(here) && std.text.ascii_lower_str(path[0..1].clone()) == std.text.ascii_lower_str(here[0..1].clone())
+    join(here, if on_ours { path[2..path.len()].clone() } else { path.clone() })
+}
+
+/// A path as the user would write it.
+pub fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+
+/// Whether a path names a drive, which only one on Windows can.
+pub fn has_drive(path: str) -> bool {
+    let raw: [u8] = path
+    on_windows() && raw.len() > 1 && raw[1] == ':'
+}
+
+/// `~` and `~/x` with the user's own folder in its place.
+pub fn expanded(path: str, home: str) -> str {
+    if path == "~" || path.starts_with("~/") || on_windows() && path.starts_with("~\\") { "$home${path[1..path.len()]}" } else { path.clone() }
+}
+
+test "paths are taken apart the way the system writes them" {
+    let (file, above): (str, str) = if on_windows() { ("C:\\Users\\me\\.kube\\config", "C:\\Users\\me\\.kube") } else { ("/home/me/.kube/config", "/home/me/.kube") }
+    assert (parent(file) ?? "") == above && (file_name(file) ?? "") == "config"
+    assert join(above, "config") == file && tidy("$above/config") == file
+    assert !has_drive("éxport") && !has_drive("") && has_drive(file) == on_windows()
+}
+
+test "a relative path is made whole, any other stays" {
+    provide { std.sys.Host } {
+        let there: str = if on_windows() { "C:\\a\\b" } else { "/a/b" }
+        assert is_whole(whole("a.yaml")) && (file_name(whole("a.yaml")) ?? "") == "a.yaml" && whole(there) == there && whole("").is_empty()
+        let here = whole("a.yaml")
+        if on_windows() { assert whole("${here[0..2]}a.yaml") == here }
+    }
+}
+
+test "only a tilde of its own is the user's folder" {
+    assert expanded("~", "/h") == "/h" && expanded("~/a", "/h") == "/h/a" && expanded("~a", "/h") == "~a" && expanded("/~", "/h") == "/~"
+}

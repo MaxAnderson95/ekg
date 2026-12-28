@@ -1,0 +1,36 @@
+/// The certificate authorities the system trusts, for the few servers whose kubeconfig brings none.
+/// Our OpenSSL is part of the program and knows no folder of the machine it runs on.
+namespace ekg.net
+
+priv fn is_set(env: Vec<str>, name: str) -> bool { for e in env { if e.starts_with("$name=") && e.len() > name.len() + 1 { return true } } else { false } }
+
+/// PEM lines hold 64 characters; OpenSSL refuses long ones.
+priv fn as_pem(der: [u8]) -> str {
+    let code = std.enc.base64_str(der, .Standard)
+    let out = "-----BEGIN CERTIFICATE-----\n"
+    let at: u64 = 0
+    while at < code.len() { let end = std.num.min<u64>(at + 64, code.len()); out.push("${code[at..end]}\n"); at = end }
+    out.push("-----END CERTIFICATE-----\n")
+    out
+}
+
+/// PEM text of them all. Empty when `$SSL_CERT_FILE` or `$SSL_CERT_DIR` names others, which OpenSSL
+/// reads itself, or when there are none to be had: the handshake then says what it misses.
+pub fn system_authorities(env: Vec<str>) -> str needs { std.sys.TlsRoots } {
+    if is_set(env, "SSL_CERT_FILE") || is_set(env, "SSL_CERT_DIR") { return "" }
+    match std.sys.TlsRoots.system_roots() catch { _ => return "" } {
+        .Pem { bytes } => std.text.from_utf8_lossy(bytes.view_of())
+        .Der { certs, denied, .. } => {
+            let out = ""
+            for c in certs { if !denied.contains(c) { out.push(as_pem(c.view_of())) } }
+            out
+        }
+    }
+}
+
+test "a certificate becomes PEM with short lines" {
+    let text = as_pem([7; 100])
+    let lines = text.trim().split("\n")
+    assert lines.len() == 5 && lines[1].len() == 64 && lines[2].len() == 64 && lines[3].len() == 8
+    assert is_set(["SSL_CERT_FILE=/x"], "SSL_CERT_FILE") && !is_set(["SSL_CERT_FILE="], "SSL_CERT_FILE") && !is_set(["SSL_CERT_FILES=/x"], "SSL_CERT_FILE")
+}

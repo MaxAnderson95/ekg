@@ -25,20 +25,25 @@ Switching is that quick because ekg asks for a kind's list as soon as you have t
 
 ## Requirements
 
-- Linux, or macOS 27 or later, and a terminal with 256 colours or more
-- OpenSSL 3 or 4; on a Mac, Homebrew's (`brew install openssl`)
+- Linux or Windows on x86-64 with AVX2, or macOS 27 or later on Apple silicon
+- A terminal with 256 colours or more; on Windows, Windows Terminal
 - `kubectl` on the `PATH` for shells, attaching, editing, copying files and port-forwards
 - `helm` on the `PATH` to roll back or uninstall a release (looking at releases does not need it)
 
 ## Install
 
-There are no releases yet. Build it with the Blood toolchain named in `package.blood`. On a Mac the program uses Homebrew's OpenSSL where it lies, so build it again when Homebrew moves to another major version. `MACOSX_DEPLOYMENT_TARGET` makes the build target macOS 27, as Homebrew's OpenSSL does; Linux ignores it:
+Each [release](https://github.com/MaxAnderson95/ekg/releases) has one program for each system, with everything it needs inside, and `SHA256SUMS`. Unpack it and put `ekg` in a folder on your `PATH`.
+
+To build it yourself, take the Blood toolchain named in `package.blood`, and on Linux `musl-tools` as well. `dev/openssl.sh` builds the OpenSSL that goes into the program, once. `dev/release.sh` leaves the program in `build/`:
 
 ```sh
 blood pkg fetch
-MACOSX_DEPLOYMENT_TARGET=27.0 blood build -o ekg
-install ekg ~/.local/bin/
+dev/openssl.sh
+dev/release.sh
+install build/ekg ~/.local/bin/
 ```
+
+On Windows, run them in Git Bash from a Visual Studio x64 prompt, with LLVM and NASM installed.
 
 ## Use
 
@@ -52,7 +57,7 @@ ekg completion zsh         # also bash and fish
 
 When the kubeconfig sets no current context, or one that does not exist, ekg starts on the list of contexts and goes on once you pick one. It never changes the current context in the file.
 
-`c` copies. On a Mac it goes to the clipboard through `pbcopy`. On Linux, and over SSH, ekg asks the terminal to do it (OSC 52), which a tmux with its usual settings does not pass on.
+`c` copies. On a Mac it goes to the clipboard through `pbcopy`. On Linux and Windows, and over SSH, ekg asks the terminal to do it (OSC 52), which a tmux with its usual settings does not pass on.
 
 Press `?` on any page for the keys that work there. The ones to start with:
 
