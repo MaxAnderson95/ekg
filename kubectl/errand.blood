@@ -133,6 +133,18 @@ pub fn editor_of(env: Vec<str>) -> str {
     "${if ekg.home.on_windows() { "notepad" } else { "vi" }}$aside"
 }
 
+/// The words of a command line, with what double quotes hold kept in one piece.
+priv fn words_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let quoted = false
+    for c in line.chars() {
+        if c == '"' { quoted = !quoted } else if c == ' ' && !quoted { if !word.is_empty() { out.push(std.mem.take(mut word)) } } else { word.push_char(c) }
+    }
+    if !word.is_empty() || out.is_empty() { out.push(word) }
+    out
+}
+
 /// Lines of kubectl's that say nothing about what went wrong.
 priv fn is_noise(line: str) -> bool {
     line.is_empty() || line.starts_with("command terminated with exit code") || line.starts_with("Defaulted container")

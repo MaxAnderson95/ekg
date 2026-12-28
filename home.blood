@@ -26,7 +26,13 @@ pub fn file_name(path: str) -> str fails { std.NotFound } { std.path.file_name_i
 pub fn join(folder: str, path: str) -> str { std.path.join_in(std.path.host_flavor(), folder, path) }
 
 /// A path that means the same file in whatever folder a child process starts.
-pub fn whole(path: str) -> str needs { std.sys.Fs } { if path.is_empty() { "" } else { join(std.sys.Fs.resolve(".") ?? "", path) } }
+pub fn whole(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let here = std.sys.Fs.resolve(".") ?? ""
+    // `C:x` is the file next to us when we are on that drive.
+    let on_ours = has_drive(path) && !is_whole(path) && has_drive(here) && std.text.ascii_lower_str(path[0..1].clone()) == std.text.ascii_lower_str(here[0..1].clone())
+    join(here, if on_ours { path[2..path.len()].clone() } else { path.clone() })
+}
 
 /// A path as the user would write it.
 pub fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
@@ -53,6 +59,8 @@ test "a relative path is made whole, any other stays" {
     provide { std.sys.Host } {
         let there: str = if on_windows() { "C:\\a\\b" } else { "/a/b" }
         assert is_whole(whole("a.yaml")) && (file_name(whole("a.yaml")) ?? "") == "a.yaml" && whole(there) == there && whole("").is_empty()
+        let here = whole("a.yaml")
+        if on_windows() { assert whole("${here[0..2]}a.yaml") == here }
     }
 }
 

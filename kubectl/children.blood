@@ -62,7 +62,7 @@ priv fn why_not(program: str, e: std.sys.IoError) -> str { if e.kind is .NotFoun
 /// The command line of a session, pointed at the context we are on when it is one that takes one.
 priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Command {
     if s.theirs { return c.their_command(context, s) }
-    let words: Vec<str> = if s.program == EDITOR { editor_of(c.env).split(" ") } else { [s.program.clone()] }
+    let words: Vec<str> = if s.program == EDITOR { words_in(editor_of(c.env)) } else { [s.program.clone()] }
     let cmd = std.sys.command(words[0])
     for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
     // `kubectl config` edits the file and has nothing to connect to.
@@ -380,8 +380,8 @@ test "a tunnel's row shows where it listens, then why it died" {
 
 test "a quiet command gets all of its input, however much more than a pipe holds" {
     provide { std.sys.Host } {
-        // Both count lines.
-        let (path, program, args): (str, str, Vec<str>) = if ekg.home.on_windows() { ("C:\\Windows\\System32", "find", ["/c", "/v", ""]) } else { ("/usr/bin:/bin", "wc", ["-l"]) }
+        // Both count lines. The Unix one starts late, so that the pipe is full by then.
+        let (path, program, args): (str, str, Vec<str>) = if ekg.home.on_windows() { ("C:\\Windows\\System32", "find", ["/c", "/v", ""]) } else { ("/usr/bin:/bin", "sh", ["-c", "sleep 0.2; wc -l"]) }
         let c = Children { config: ekg.kube.Config.empty(), env: ["PATH=$path"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
         c.quietly("", Session { visit: .Clip, program, args, banner: "", about: "", input: "012345678\n".repeat(100_000) })
         // Blood gives a child on Windows everything at once, however long that takes.
@@ -396,9 +396,9 @@ test "a quiet command gets all of its input, however much more than a pipe holds
 }
 
 test "the editor's own words go before the file" {
-    let c = Children { config: ekg.kube.Config.empty(), env: ["KUBE_EDITOR=code --wait"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+    let c = Children { config: ekg.kube.Config.empty(), env: ["KUBE_EDITOR=\"C:\\Program Files\\Code.exe\" --wait"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
     let cmd = c.command("", Session { visit: .Run, program: EDITOR, args: ["web.yaml"], banner: "", about: "" })
-    assert cmd.program == "code" && cmd.args[0] == "--wait" && cmd.args[cmd.args.len() - 1] == "web.yaml"
+    assert cmd.program == "C:\\Program Files\\Code.exe" && cmd.args[0] == "--wait" && cmd.args[cmd.args.len() - 1] == "web.yaml"
     let Children { running, .. } = move c
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }
