@@ -125,7 +125,7 @@ priv fn run_own(mut a: App, word: str, args: Vec<str>, filter: str, line: str) -
     if !is_local(word) && a.lacks_context() { return .Repaint }
     let first = if args.is_empty() { "" } else { args[0].clone() }
     // These are made from the server's kinds, so those have to be known.
-    if (word == "pulse" || word == "aliases" || is_mixed(own_kind(word, "", true))) && !a.catalog.is_complete() {
+    if (word == "pulse" || word == "aliases" || is_mixed(own_kind(word, "", true))) && !a.catalog.is_known() {
         a.waiting = line.clone()
         a.say("asking the server what it has", .Busy)
         return .Repaint

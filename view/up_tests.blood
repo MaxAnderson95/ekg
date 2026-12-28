@@ -147,3 +147,13 @@ test "u works in the namespace under the cursor, also where kinds mix" {
         assert a.namespace_name == "shop"
     }
 }
+
+test "tables stay in the order they were last used in" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        for line in ["pods", "deployments", "cronjobs", "widgets", "deployments"] { let _ = a.run(line) }
+        let order: Vec<str> = []
+        for f in a.feeds { order.push(f.kind.plural.clone()) }
+        assert std.text.join(order, " ").ends_with("pods cronjobs widgets deployments")
+    }
+}

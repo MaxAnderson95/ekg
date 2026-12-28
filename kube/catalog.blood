@@ -55,6 +55,9 @@ pub fn Catalog.held(c: Catalog) -> str { if c.core.held.is_empty() { c.groups.he
 /// Whether the server has told us everything, so that an unknown word is really unknown.
 pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
 
+/// Whether its kinds are all the server had, even if it is being asked again after a reconnect.
+pub fn Catalog.is_known(c: Catalog) -> bool { c.is_complete() || !c.found_core.is_empty() && !c.found_groups.is_empty() }
+
 /// Knows pods from the start, so the first screen needs no discovery, and namespaces, which lie above it.
 pub fn Catalog.new() -> Catalog {
     Catalog { kinds: [
@@ -184,4 +187,15 @@ test "reads discovery and finds kinds by any of their names" {
     assert c.of_object("Deployment", "apps/v1beta1") is .Some(_) && c.of_object("Deployment", "v1") is .None
     assert Kind { group: "apps", plural: "deployments" }.native() == "deployments" && Kind { group: "serving.knative.dev", plural: "services" }.native().is_empty()
     assert c.find("nolist") is .None && c.complete("dep") == "deployments"
+}
+
+test "the kinds stay known while the server is asked again" {
+    let c = Catalog.new()
+    assert !c.is_known()
+    c.found_core = [Kind { plural: "pods" }]
+    c.revision = 1
+    c.groups.stream = 3
+    assert !c.is_known()
+    c.found_groups = [Kind { group: "apps", plural: "deployments" }]
+    assert c.is_known() && !c.is_complete()
 }

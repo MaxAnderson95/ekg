@@ -241,7 +241,8 @@ priv fn settle_flat(mut f: Feed) -> bool {
 /// Has the table this is a part of look at a row again.
 priv fn touch(mut f: Feed, key: str) {
     if !f.is_part || f.relisted { return }
-    // A table out of sight takes nothing over, for hours maybe. From here on, all rows are the lesser work.
+    // A table out of sight takes nothing over, for hours maybe. Making all rows again once is the price of
+    // not remembering more and more.
     if f.touched.len() > f.rows.len() + 64 { f.relisted = true; f.touched.clear() } else { f.touched.push(key.clone()) }
 }
 
@@ -367,9 +368,19 @@ priv fn note_hold(mut f: Feed, why: str, what: str) {
     f.revision += 1
 }
 
+/// Which connection its requests belong to.
+priv fn Feed.era(f: Feed, l: Link) -> u64 { if f.aside { l.aside_generation } else { l.generation } }
+
+priv fn cancel_all(mut f: Feed, mut l: Link) {
+    for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
+    f.page = Fetch {}
+    f.full = Fetch {}
+    f.watch = Fetch {}
+}
+
 /// Whether `keep_up` would ask for the whole list now.
 priv fn Feed.wants_list(f: Feed, l: Link) -> bool {
-    if f.generation == l.generation { f.again is .List && l.now >= f.due } else { f.version.is_empty() }
+    if f.generation == f.era(l) { f.again is .List && l.now >= f.due } else { f.version.is_empty() }
 }
 
 /// Asks for what is missing after a new connection: everything the first time, and afterwards
@@ -377,7 +388,8 @@ priv fn Feed.wants_list(f: Feed, l: Link) -> bool {
 pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.keep_up(mut l) }
     let listing: u64 = 0
-    for p in f.parts { if p.generation == l.generation && p.full.stream != 0 { listing += 1 } }
+    // What a part has open from before is of no more use, and must not go on beside the lists that begin now.
+    for p in mut f.parts { if p.generation != p.era(l) { cancel_all(mut p, mut l) } else if p.full.stream != 0 { listing += 1 } }
     for p in mut f.parts {
         if p.aside && p.wants_list(l) { if listing >= AT_ONCE { continue }; listing += 1 }
         p.keep_up(mut l)
@@ -385,18 +397,16 @@ pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for b in mut f.beside { b.keep_up(mut l) }
     for c in mut f.census { c.keep_up(mut l) }
     if f.kind.verbs.is_empty() { return }
-    if f.generation == l.generation {
+    if f.generation == f.era(l) {
         if f.again is .Nothing || l.now < f.due { return }
         let what = f.again
         f.again = .Nothing
         if what is .List { start(mut f, mut l) } else { open_watch(mut f, mut l) }
         return
     }
-    f.generation = l.generation
+    f.generation = f.era(l)
     f.again = .Nothing
-    for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
-    f.page = Fetch {}
-    f.full = Fetch {}
+    cancel_all(mut f, mut l)
     if f.version.is_empty() { start(mut f, mut l) } else { open_watch(mut f, mut l) }
 }
 
@@ -599,10 +609,7 @@ pub fn Feed.on_event(mut f: Feed, mut l: Link, e: ekg.net.Event) -> bool {
 
 /// Stops the feed's requests; the rows stay.
 pub fn Feed.stop(mut f: Feed, mut l: Link) {
-    for id in [f.page.stream, f.full.stream, f.watch.stream] { l.cancel(id) }
-    f.page = Fetch {}
-    f.full = Fetch {}
-    f.watch = Fetch {}
+    cancel_all(mut f, mut l)
     f.again = .Nothing
     f.meter.stop(mut l)
     for r in mut f.report { r.stop(mut l) }
@@ -659,13 +666,20 @@ test "lists are asked for a few at a time, the first and those asked for again" 
     let f = Feed.blended(Kind { plural: "everything" }, "", "", .Everything, Blend.columns(.Everything), kinds, ekg.settings.Limits {})
     provide { std.sys.Host, ekg.net.tls.Native } {
         let l = Link.new(Config.empty(), "dev")
-        l.generation = 1
+        l.aside_generation = 1
         for p in mut f.parts { p.generation = 1; p.version = "5"; p.again = .List }
         for i in 0..3 { f.parts[i].again = .Nothing; f.parts[i].full.stream = 9 }
         f.keep_up(mut l)
         let left: u64 = 0
         for p in f.parts { if p.again is .List { left += 1 } }
         assert left == 60 - AT_ONCE
+        // Asked for afresh while a later batch is on its way, which then has to go.
+        for i in 30..50 { f.parts[i].full.stream = 9 }
+        f.refresh()
+        f.keep_up(mut l)
+        let begun: u64 = 0
+        for p in f.parts { assert p.full.stream != 9; if p.generation == 1 { begun += 1 } }
+        assert begun == AT_ONCE
         l.close()
     }
 }

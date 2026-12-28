@@ -149,8 +149,9 @@ pub fn App.use_feed(mut a: App) {
     let top = a.pages.len() - 1
     if !a.pages[top].reader.is_empty() { return }
     if find_feed(a, a.pages[top]) is .Some(i) {
-        let last = a.feeds.len() - 1
-        if i != last { a.feeds.swap(i, last) }
+        // The others stay in the order they were used in.
+        let feed = a.feeds.remove(i) catch { _ => return }
+        a.feeds.push(move feed)
     } else { let feed = feed_for(a, a.pages[top]); a.feeds.push(move feed) }
     a.pages[top].seen = 0
 }
