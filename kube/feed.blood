@@ -118,7 +118,7 @@ pub struct Feed {
     priv parts: Vec<Feed> = []
     priv blend: Blend = .Workloads
     priv limits: ekg.settings.Limits = ekg.settings.Limits {}
-    /// One of hundreds: it asks where those do, and for the whole list without a first page.
+    /// One of as many as the server likes: it asks where those do, and for the whole list without a first page.
     priv aside: bool = false
     priv unsettled: bool = false
     /// For a part of a flat table: the keys of the rows that changed since it last settled, or that all may have.
@@ -178,7 +178,7 @@ pub fn Feed.asking(kind: Kind, namespace_name: str, selector: str, question: Que
 pub fn Feed.blended(kind: Kind, namespace_name: str, selector: str, blend: Blend, move columns: Vec<Column>, kinds: Vec<Kind>, limits: ekg.settings.Limits) -> Feed {
     let parts: Vec<Feed> = []
     for k in kinds { parts.push(Feed.new(k, if k.namespaced { namespace_name.clone() } else { "" }, "")) }
-    for p in mut parts { p.aside = blend is .Everything; p.is_part = blend.is_flat() }
+    for p in mut parts { p.aside = blend is .All || blend is .Everything; p.is_part = blend.is_flat() }
     Feed { kind: kind.clone(), namespace_name: namespace_name.clone(), selector: selector.clone(), layout: Layout { columns: move columns }, parts: move parts, blend, limits, ordered: blend is .Pulse || blend is .Tree }
 }
 
@@ -239,7 +239,14 @@ priv fn settle_flat(mut f: Feed) -> bool {
 }
 
 /// Has the table this is a part of look at a row again.
-priv fn touch(mut f: Feed, key: str) { if f.is_part && !f.relisted { f.touched.push(key.clone()) } }
+priv fn touch(mut f: Feed, key: str) {
+    if !f.is_part || f.relisted { return }
+    // A table out of sight takes nothing over, for hours maybe. From here on, all rows are the lesser work.
+    if f.touched.len() > f.rows.len() + 64 { f.relisted = true; f.touched.clear() } else { f.touched.push(key.clone()) }
+}
+
+/// How many requests it may have open aside.
+pub fn Feed.load_aside(f: Feed) -> u64 { let n: u64 = 0; for p in f.parts { if p.aside { n += 1 } }; n }
 
 /// Has a list of nodes say how many pods each runs.
 pub fn Feed.with_census(mut f: Feed, pods: Kind) { f.census = [Feed.new(pods, "", "")]; f.unsettled = true }
@@ -360,15 +367,20 @@ priv fn note_hold(mut f: Feed, why: str, what: str) {
     f.revision += 1
 }
 
+/// Whether `keep_up` would ask for the whole list now.
+priv fn Feed.wants_list(f: Feed, l: Link) -> bool {
+    if f.generation == l.generation { f.again is .List && l.now >= f.due } else { f.version.is_empty() }
+}
+
 /// Asks for what is missing after a new connection: everything the first time, and afterwards
 /// only the changes since the last one we saw, so the rows never leave the screen.
 pub fn Feed.keep_up(mut f: Feed, mut l: Link) {
     for r in mut f.report { r.keep_up(mut l) }
     let listing: u64 = 0
+    for p in f.parts { if p.generation == l.generation && p.full.stream != 0 { listing += 1 } }
     for p in mut f.parts {
-        if p.aside && p.generation != l.generation && listing >= AT_ONCE { continue }
+        if p.aside && p.wants_list(l) { if listing >= AT_ONCE { continue }; listing += 1 }
         p.keep_up(mut l)
-        if p.full.stream != 0 { listing += 1 }
     }
     for b in mut f.beside { b.keep_up(mut l) }
     for c in mut f.census { c.keep_up(mut l) }
@@ -630,4 +642,30 @@ test "a flat table follows its parts row by row, and only what shows counts as a
     f.unsettled = true
     f.settle()
     assert f.rows.len() == 1 && f.rows[0].uid == "r" && f.revision == 4
+}
+
+test "a flat table out of sight keeps no more changes than rows are worth" {
+    let pods = Kind { plural: "pods", name: "Pod" }
+    let f = Feed.blended(Kind { plural: "workloads" }, "", "", .Workloads, Blend.columns(.Workloads), [pods], ekg.settings.Limits {})
+    for i in 0..1000 { put(mut f.parts[0], Row { namespace_name: "web", name: "x", uid: "p", version: "$i" }); assert f.parts[0].touched.len() < 100 }
+    f.unsettled = true
+    f.settle()
+    assert f.rows.len() == 1 && f.rows[0].version == "999" && f.parts[0].touched.is_empty()
+}
+
+test "lists are asked for a few at a time, the first and those asked for again" {
+    let kinds: Vec<Kind> = []
+    for i in 0..60 { kinds.push(Kind { plural: "k$i", verbs: ["list", "watch"] }) }
+    let f = Feed.blended(Kind { plural: "everything" }, "", "", .Everything, Blend.columns(.Everything), kinds, ekg.settings.Limits {})
+    provide { std.sys.Host, ekg.net.tls.Native } {
+        let l = Link.new(Config.empty(), "dev")
+        l.generation = 1
+        for p in mut f.parts { p.generation = 1; p.version = "5"; p.again = .List }
+        for i in 0..3 { f.parts[i].again = .Nothing; f.parts[i].full.stream = 9 }
+        f.keep_up(mut l)
+        let left: u64 = 0
+        for p in f.parts { if p.again is .List { left += 1 } }
+        assert left == 60 - AT_ONCE
+        l.close()
+    }
 }

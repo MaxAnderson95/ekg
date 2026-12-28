@@ -136,3 +136,14 @@ test "everything is everything until a namespace is named" {
         }
     }
 }
+
+test "u works in the namespace under the cursor, also where kinds mix" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        let _ = a.run("all all")
+        a.catalog.kinds.push(ekg.kube.Kind { plural: "namespaces", singular: "namespace", namespaced: false, verbs: ["list", "watch", "get"] })
+        deliver(mut a, "all", [ekg.kube.Row { name: "shop", uid: "s", what: "v1/namespaces", cells: ["Namespace", "Active", ""] }])
+        let _ = hit(mut a, 'u')
+        assert a.namespace_name == "shop"
+    }
+}

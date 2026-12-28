@@ -88,8 +88,8 @@ priv fn is_leftover(f: Feed, r: u64) -> bool { f.kind.plural == "replicasets" &&
 pub fn Blend.row(b: Blend, f: Feed, r: u64) -> Option<Row> {
     if b is .Workloads && is_leftover(f, r) { return .None }
     let row = mixed(f, r)
-    if !(b is .Everything) { return .Some(row) }
-    row.cells.push(f.kind.group.clone())
+    if b is .Workloads { return .Some(row) }
+    if b is .Everything { row.cells.push(f.kind.group.clone()) }
     // An event is over: what it warned of shows on the object itself.
     if f.kind.native() == "events" { row.cells[1] = f.cell(r, "TYPE"); row.health = .Done }
     // Most kinds have no state, and "OK" would claim that somebody had looked.
@@ -238,12 +238,13 @@ test "all is what the server says it is, and everything leaves out only what is 
     }
 }
 
-test "a table of everything claims no state for what has none" {
+test "a table of the server's kinds claims no state for what has none" {
     let state: Vec<Column> = [Column { title: "PHASE", tone: true }]
     let widgets = Feed.fixed("widgets", state, [Row { name: "w", uid: "w", cells: ["Failed"], health: .Bad }])
     widgets.kind.group = "example.io"
     let events = Feed.fixed("events", [Column { title: "TYPE", tone: true }], [Row { name: "e", uid: "e", cells: ["Warning"], health: .Busy }])
     let maps = Feed.fixed("configmaps", [], [Row { name: "m", uid: "m" }])
+    assert Blend.row(.All, maps, 0) is .Some(r) && r.cells[1].is_empty() && r.cells.len() == 3
     let rows: Vec<Row> = []
     for f in [widgets, events, maps] { if Blend.row(.Everything, f, 0) is .Some(r) { rows.push(r) } }
     assert rows[0].cells[1] == "Failed" && rows[0].cells[3] == "example.io" && rows[0].health == Health.Bad

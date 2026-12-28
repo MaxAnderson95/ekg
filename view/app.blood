@@ -211,6 +211,20 @@ priv fn App.anticipate(mut a: App, line: str) {
 /// What the program around the app has to do.
 pub enum Wish { Nothing, Repaint, Quit, Context { name: str, line: str }, Copy { text: str }, Save { name: str, text: str }, Folder { path: str }, File { path: str } }
 
+priv fn drop_feed(mut a: App, mut l: ekg.kube.Link, i: u64) {
+    a.feeds[i].stop(mut l)
+    let _ = try a.feeds.remove(i)
+}
+
+/// The table to let go, the longest unused first, when all of them ask for more aside than there is room for.
+priv fn App.crowded(a: App, l: ekg.kube.Link) -> Option<u64> {
+    let load: u64 = 0
+    for f in a.feeds { load += f.load_aside() }
+    if load <= l.room_aside() { return .None }
+    for i in 0..a.feeds.len() - 1 { if a.feeds[i].load_aside() > 0 { return .Some(i) } }
+    .None
+}
+
 /// Asks for whatever the pages need and nobody has asked for yet. Runs before every wait, so a
 /// new page's request leaves at once.
 pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
@@ -218,10 +232,9 @@ pub fn App.tend(mut a: App, mut l: ekg.kube.Link, now: u64) {
     a.actions.keep_up(mut l)
     keep_leaping(mut a, mut l)
     keep_guards(mut a, mut l)
-    while a.feeds.len() > WARM {
-        a.feeds[0].stop(mut l)
-        let _ = try a.feeds.remove(0)
-    }
+    while a.feeds.len() > WARM { drop_feed(mut a, mut l, 0) }
+    // The page on screen must not wait for room that tables nobody looks at have taken.
+    while a.crowded(l) is .Some(i) { drop_feed(mut a, mut l, i) }
     for i in 0..a.feeds.len() { a.feeds[i].keep_up(mut l) }
     for r in mut a.leaving { r.pause(mut l) }
     a.leaving.clear()
@@ -714,7 +727,7 @@ priv fn App.answer(mut a: App, e: terminal.Event) -> Wish {
                 if code == 'r' { return a.enter() }
                 return open_release(mut a, if code == 'v' { .Values } else if code == 'y' { .Manifest } else { .Notes })
             }
-            if code == 'u' && a.pages[top].kind.native() == "namespaces" { return a.use_namespace() }
+            if code == 'u' && a.under_cursor() is .Some(s) && s.kind.native() == "namespaces" { return a.use_namespace() }
             if code == 'u' { return open_users(mut a) }
             if code == 'w' { return a.warp() }
             if code == 'c' || code == 'n' { return a.copy_name(code == 'n') }
