@@ -236,6 +236,7 @@ pub fn load_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails 
 priv fn read_config(file: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let listed = if file.is_empty() { std.sys.Env.var("KUBECONFIG") ?? "" } else { file.clone() }
     let files: Vec<str> = if listed.is_empty() { ["${ekg.home.folder()}/.kube/config"] } else { std.path.split_paths(listed) }
+    for f in mut files { f = ekg.home.whole(f) }
     let c = Config { source: std.text.join(files, if ekg.home.on_windows() { ";" } else { ":" }) }
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() ?? ""

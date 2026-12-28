@@ -2,7 +2,7 @@
 /// Our OpenSSL is part of the program and knows no folder of the machine it runs on.
 namespace ekg.net
 
-priv fn is_set(env: Vec<str>, name: str) -> bool { for e in env { if e.starts_with(name) && e.len() > name.len() + 1 && e[name.len()..name.len() + 1] == "=" { return true } } else { false } }
+priv fn is_set(env: Vec<str>, name: str) -> bool { for e in env { if e.starts_with("$name=") && e.len() > name.len() + 1 { return true } } else { false } }
 
 /// PEM lines hold 64 characters; OpenSSL refuses long ones.
 priv fn as_pem(der: [u8]) -> str {

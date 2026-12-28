@@ -225,7 +225,7 @@ pub fn main() -> u8 {
         config.overrides = kube.Overrides {
             cluster: (flags.cluster ?? "").clone(), user: (flags.user ?? "").clone(), token: (flags.token ?? "").clone(), act_as: (flags.r#as ?? "").clone()
             act_groups: flags.as_group.clone(), insecure: flags.insecure_skip_tls_verify
-            cert_file: (flags.client_certificate ?? "").clone(), key_file: (flags.client_key ?? "").clone(), ca_file: (flags.certificate_authority ?? "").clone()
+            cert_file: home.whole(flags.client_certificate ?? ""), key_file: home.whole(flags.client_key ?? ""), ca_file: home.whole(flags.certificate_authority ?? "")
         }
         let told = settings.load(folders, settings.plugin_folders())
         told.headless = told.headless || flags.headless

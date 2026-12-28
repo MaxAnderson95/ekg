@@ -62,7 +62,9 @@ priv fn why_not(program: str, e: std.sys.IoError) -> str { if e.kind is .NotFoun
 /// The command line of a session, pointed at the context we are on when it is one that takes one.
 priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Command {
     if s.theirs { return c.their_command(context, s) }
-    let cmd = std.sys.command(s.program)
+    let words: Vec<str> = if s.program == EDITOR { editor_of(c.env).split(" ") } else { [s.program.clone()] }
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
     // `kubectl config` edits the file and has nothing to connect to.
     if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
     if s.program == "helm" { for a in c.config.helm_flags(context) catch { _ => [] } { std.sys.arg(mut cmd, a) } }
@@ -100,7 +102,6 @@ priv fn Children.steering(c: Children, context: str, s: Session) -> Vec<str> {
 
 priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys.Command {
     let cmd = std.sys.command(if s.pipes.is_empty() { s.program } else { "sh" })
-    if s.program == EDITOR { let words = editor_of(c.env).split(" "); cmd = std.sys.command(words[0]); for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) } }
     if !s.pipes.is_empty() { for a in ["-c", "\"$0\" \"$@\" | ${std.text.join(s.pipes, " | ")}", s.program.clone()] { std.sys.arg(mut cmd, a) } }
     // After its own words, because a kubectl plugin's name has to come first, but before a `--`.
     let extra = c.steering(context, s)
@@ -392,6 +393,14 @@ test "a quiet command gets all of its input, however much more than a pipe holds
         assert !c.is_feeding()
         c.close()
     }
+}
+
+test "the editor's own words go before the file" {
+    let c = Children { config: ekg.kube.Config.empty(), env: ["KUBE_EDITOR=code --wait"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+    let cmd = c.command("", Session { visit: .Run, program: EDITOR, args: ["web.yaml"], banner: "", about: "" })
+    assert cmd.program == "code" && cmd.args[0] == "--wait" && cmd.args[cmd.args.len() - 1] == "web.yaml"
+    let Children { running, .. } = move c
+    std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }
 
 test "a copy to a drive starts in its folder" {

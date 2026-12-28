@@ -25,11 +25,17 @@ pub fn file_name(path: str) -> str fails { std.NotFound } { std.path.file_name_i
 
 pub fn join(folder: str, path: str) -> str { std.path.join_in(std.path.host_flavor(), folder, path) }
 
+/// A path that means the same file in whatever folder a child process starts.
+pub fn whole(path: str) -> str needs { std.sys.Fs } { if path.is_empty() { "" } else { join(std.sys.Fs.resolve(".") ?? "", path) } }
+
 /// A path as the user would write it.
 pub fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
 
 /// Whether a path names a drive, which only one on Windows can.
-pub fn has_drive(path: str) -> bool { on_windows() && path.len() > 1 && path[1..2] == ":" }
+pub fn has_drive(path: str) -> bool {
+    let raw: [u8] = path
+    on_windows() && raw.len() > 1 && raw[1] == ':'
+}
 
 /// `~` and `~/x` with the user's own folder in its place.
 pub fn expanded(path: str, home: str) -> str {
@@ -37,9 +43,17 @@ pub fn expanded(path: str, home: str) -> str {
 }
 
 test "paths are taken apart the way the system writes them" {
-    let (whole, above): (str, str) = if on_windows() { ("C:\\Users\\me\\.kube\\config", "C:\\Users\\me\\.kube") } else { ("/home/me/.kube/config", "/home/me/.kube") }
-    assert (parent(whole) ?? "") == above && (file_name(whole) ?? "") == "config"
-    assert join(above, "config") == whole && tidy("$above/config") == whole
+    let (file, above): (str, str) = if on_windows() { ("C:\\Users\\me\\.kube\\config", "C:\\Users\\me\\.kube") } else { ("/home/me/.kube/config", "/home/me/.kube") }
+    assert (parent(file) ?? "") == above && (file_name(file) ?? "") == "config"
+    assert join(above, "config") == file && tidy("$above/config") == file
+    assert !has_drive("éxport") && !has_drive("") && has_drive(file) == on_windows()
+}
+
+test "a relative path is made whole, any other stays" {
+    provide { std.sys.Host } {
+        let there: str = if on_windows() { "C:\\a\\b" } else { "/a/b" }
+        assert is_whole(whole("a.yaml")) && (file_name(whole("a.yaml")) ?? "") == "a.yaml" && whole(there) == there && whole("").is_empty()
+    }
 }
 
 test "only a tilde of its own is the user's folder" {
