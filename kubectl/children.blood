@@ -31,7 +31,12 @@ pub linear struct Children {
     priv records: Vec<Record>
     priv chores: Vec<Chore>
     priv next_id: u64
+    /// Whether the kubeconfig has our context lead to another cluster by now, as in `Link`. kubectl reads it
+    /// afresh, so nothing it does would be about what is on screen.
+    pub is_elsewhere: bool = false
 }
+
+priv const ELSEWHERE: str = "The kubeconfig now has this context lead elsewhere, so this would act on another cluster than the one on screen. Restart ekg to go there."
 
 pub fn Children.new(config: ekg.kube.Config) -> Children {
     let env = config.child_env()
@@ -74,6 +79,7 @@ priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Comma
 
 /// Why a command cannot be pointed at where we are; empty when it can.
 priv fn Children.refusal(c: Children, s: Session) -> str {
+    if c.is_elsewhere && s.needs_cluster() { return ELSEWHERE }
     if s.program != "helm" { return "" }
     match try c.config.helm_flags("") { .Ok(_) => "", .Err(e) => e.detail.clone() }
 }
@@ -172,6 +178,13 @@ pub fn Children.is_feeding(c: Children) -> bool {
     false
 }
 
+/// Why a port-forward cannot be opened; empty when it can.
+pub fn Children.no_forward(c: Children, t: Tunnel) -> str needs { std.os.Libc } {
+    if c.is_elsewhere { return ELSEWHERE }
+    let port = taken_port(t)
+    if port.is_empty() { "" } else { "Something on this machine already listens on port $port." }
+}
+
 pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
     for a in ["-c", LEASH, "sh"] { std.sys.arg(mut cmd, a) }
@@ -197,7 +210,7 @@ priv fn is_taken(at: std.sys.SocketAddr) -> bool needs { std.os.Libc } {
 
 /// Which local port of a tunnel somebody else listens on; empty for none. kubectl would not say:
 /// it settles for whichever of IPv4 and IPv6 it can get.
-pub fn taken_port(t: Tunnel) -> str needs { std.os.Libc } {
+priv fn taken_port(t: Tunnel) -> str needs { std.os.Libc } {
     for host in (if t.address == "localhost" { "127.0.0.1,::1" } else { t.address }).split(",") {
         let ip = std.sys.IpAddr.parse(host.trim()) catch { _ => continue }
         for p in t.pairs {
@@ -392,4 +405,17 @@ test "a command of the user's is steered to our cluster unless it names another"
     assert c.steering("there", s).is_empty() && c.steering("else", s) == ["--as", "eve"]
     let Children { running, .. } = move c
     std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
+}
+
+test "nothing is started that would go to another cluster than the one on screen" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let c = Children.new(ekg.kube.Config.empty())
+        let edit = Session { visit: .Edit, args: ["edit", "pod", "web"], banner: "", about: "web" }
+        let rename = Session { visit: .Run, args: ["config", "rename-context", "a", "b"], banner: "", about: "a" }
+        let mine = Session { visit: .Run, program: "sh", theirs: true, args: [], banner: "", about: "x" }
+        assert c.refusal(edit).is_empty() && c.refusal(mine).is_empty()
+        c.is_elsewhere = true
+        assert !c.refusal(edit).is_empty() && !c.refusal(mine).is_empty() && c.refusal(rename).is_empty()
+        Children.close(move c)
+    }
 }

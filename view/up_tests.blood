@@ -174,19 +174,6 @@ test "open tables take over kinds found when the server is asked again" {
     }
 }
 
-test "nothing outlives the cluster it is about" {
-    provide { std.sys.MemFs() } {
-        let a = app_on_cluster()
-        let _ = a.run("deployments shop")
-        a.past = ["pods", "deployments shop"]
-        a.present = 2
-        deliver(mut a, "deployments", [ekg.kube.Row { name: "web", uid: "w", namespace_name: "shop" }])
-        a.begin_anew()
-        assert a.catalog.find("deployments") is .None && a.waiting == "deployments shop"
-        for f in a.feeds { assert f.rows.is_empty() }
-    }
-}
-
 test "a tree without its root shows nothing" {
     let c = ekg.kube.Catalog.new()
     c.kinds = [ekg.kube.Kind { version: "v1", plural: "pods" }, ekg.kube.Kind { group: "apps", version: "v1", plural: "deployments" }]

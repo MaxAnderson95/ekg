@@ -47,10 +47,10 @@ pub linear struct Link {
     /// Whether `send_aside` takes anything, and which `generation` began that. What was sent aside before is gone.
     priv aside_open: bool
     pub aside_generation: u64
-    /// Where this context led when we last signed in, and whether that was another server or user than
-    /// before, until `take_move` tells.
+    /// Where the context led when it was entered, and whether the kubeconfig has it lead elsewhere by now.
+    /// We do not follow: all we know and have open is about the first place. Only `switch_to` ends that.
     priv place: Option<ekg.net.Target>
-    priv moved: bool
+    pub is_elsewhere: bool
     /// How many requests each may have: fewer than `SHARE` once a server was found to take fewer.
     priv share: u64
     /// What none of them has room for yet, when the next may be opened, when one last failed, how often in a row and why.
@@ -76,7 +76,7 @@ pub linear struct Link {
 pub fn Link.new(config: Config, context: str) -> Link {
     Link {
         context: context.clone(), generation: 0, problem: "", config: config.clone(), client: std.Vec.new_linear<ekg.net.Client>(), retired: std.Vec.new_linear<ekg.net.Client>(), access: .None
-        aside: std.Vec.new_linear<ekg.net.Client>(), aside_open: false, aside_generation: 0, place: .None, moved: false, share: SHARE, unplaced: [], aside_due: 0, aside_failed: 0, aside_tries: 0, aside_problem: ""
+        aside: std.Vec.new_linear<ekg.net.Client>(), aside_open: false, aside_generation: 0, place: .None, is_elsewhere: false, share: SHARE, unplaced: [], aside_due: 0, aside_failed: 0, aside_tries: 0, aside_problem: ""
         retire_by: 0, last_id: 0, dialed_at: 0, asked_at: 0, now: 0,
         asking: false, serial: 0, tries: 0, retry_at: 0
     }
@@ -84,10 +84,6 @@ pub fn Link.new(config: Config, context: str) -> Link {
 
 /// Takes a changed kubeconfig, for the next time we sign in.
 pub fn Link.know(mut l: Link, config: Config) { l.config = config.clone() }
-
-/// Whether the context turned out to lead to another server or user since it was entered, because the
-/// kubeconfig changed. Nothing learned before holds there. True once.
-pub fn Link.take_move(mut l: Link) -> bool { std.mem.replace(mut l.moved, false) }
 
 pub fn Link.is_up(l: Link) -> bool { !l.client.is_empty() && l.tries == 0 }
 
@@ -145,7 +141,7 @@ pub fn Link.switch_to(mut l: Link, context: str) needs { std.sys.Net, ekg.net.tl
     drop_retired(mut l)
     l.context = context.clone()
     l.place = .None
-    l.moved = false
+    l.is_elsewhere = false
     l.access = .None
     l.asking = false
     l.serial += 1
@@ -192,7 +188,7 @@ pub fn Link.room_aside(l: Link) -> u64 { l.share * MOST_ASIDE }
 
 /// What stands between us and the server, for the user to read; empty while all is well.
 pub fn Link.trouble(l: Link) -> str {
-    if !l.problem.is_empty() { "${l.problem}, trying again" } else if !l.aside_problem.is_empty() { "cannot open another connection: ${l.aside_problem}, trying again" } else if l.asking && l.client.is_empty() && l.now > l.asked_at + 3 * SECOND { "still waiting for the sign-in" }
+    if l.is_elsewhere { "the kubeconfig now has this context lead elsewhere: restart ekg to go there" } else if !l.problem.is_empty() { "${l.problem}, trying again" } else if !l.aside_problem.is_empty() { "cannot open another connection: ${l.aside_problem}, trying again" } else if l.asking && l.client.is_empty() && l.now > l.asked_at + 3 * SECOND { "still waiting for the sign-in" }
     else if !l.unplaced.is_empty() && l.aside.len() == MOST_ASIDE && l.roomy() is .None { "the server takes too few requests at once to show everything" } else { "" }
 }
 
@@ -209,6 +205,7 @@ pub fn Link.patience(l: Link, now: u64) -> i32 {
     if l.context.is_empty() { return 1000 }
     if l.asking || !l.retired.is_empty() { return 10 }
     if !l.client.is_empty() { return if l.can_place(now) { 0 } else { 1000 } }
+    if l.is_elsewhere { return 1000 }
     if l.retry_at <= now { return 0 }
     let left = (l.retry_at - now) / 1_000_000 + 1
     if left > 1000 { 1000 } else { left.to_i32() }
@@ -310,9 +307,9 @@ pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Cha
         l.asking = false
         match answer.got {
             .Ok(access) => {
+                if l.place is .Some(p) && !p.is_same_place(access.target) { l.is_elsewhere = true; continue }
                 // A fresh token serves the open connections; a fresh certificate needs new ones.
                 let same = if l.access is .Some(a) { a.target.shares_connection(access.target) } else { false }
-                if l.place is .Some(p) && !p.is_same_place(access.target) { l.moved = true }
                 l.place = .Some(access.target.clone())
                 let token = access.target.token.clone()
                 l.access = .Some(access.clone())
@@ -327,9 +324,10 @@ pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Cha
     if l.client.is_empty() {
         if l.asking || now < l.retry_at { return false }
         // The first redial trusts what we signed in with; after that, sign in from scratch.
-        if stale || l.tries > 1 { ask(mut l, asks, now); return false }
+        if stale && l.is_elsewhere { return false }
+        if stale || l.tries > 1 && !l.is_elsewhere { ask(mut l, asks, now); return false }
         dial(mut l, now)
-    } else if stale && !l.asking && now >= l.retry_at { ask(mut l, asks, now) }
+    } else if stale && !l.asking && !l.is_elsewhere && now >= l.retry_at { ask(mut l, asks, now) }
 
     let before = events.len()
     if l.client.is_empty() { return false }
@@ -355,6 +353,35 @@ pub fn Link.close(move l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
     std.Vec.drain_with<ekg.net.Client>(move aside) { move c => ekg.net.Client.close(move c) }
     std.Vec.drain_with<ekg.net.Client>(move retired) { move c => ekg.net.Client.close(move c) }
     std.Vec.drain_with<ekg.net.Client>(move client) { move c => ekg.net.Client.close(move c) }
+}
+
+test "a context whose kubeconfig leads elsewhere by now stays where it was" {
+    provide { std.sys.Host, ekg.net.tls.Native, std.os.Libc } {
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let answers = std.sync.Channel.unbounded<Answer>()
+        let events: Vec<ekg.net.Event> = []
+        let l = Link.new(Config.empty(), "dev")
+        let here = ekg.net.Target { host: "h", port: 443, token: "t", tls: ekg.net.tls.Config { server_name: "h" } }
+        l.place = .Some(here.clone())
+        let _ = l.turn(asks, answers, 5, mut events)
+        let first = (asks.try_recv()) catch { _ => Ask { config: Config.empty(), context: "", serial: 0 } }
+        assert first.context == "dev"
+        let there = here.clone()
+        there.base = "/other"
+        let _ = answers.send(Answer { serial: first.serial, got: .Ok(Access { target: there }) })
+        // Neither goes there, nor asks again, nor keeps the loop awake.
+        let _ = l.turn(asks, answers, 6, mut events)
+        assert l.access is .None && l.client.is_empty() && l.trouble().contains("restart ekg") && l.patience(7) == 1000
+        let _ = l.turn(asks, answers, 7, mut events)
+        assert (asks.try_recv()) is .Err(_)
+        // Entering a context, this one too, goes where it leads by then.
+        l.switch_to("dev")
+        let _ = l.turn(asks, answers, 8, mut events)
+        assert (asks.try_recv()) is .Ok(_) && l.trouble().is_empty()
+        Link.close(move l)
+        std.sync.Channel.release<Ask>(move asks)
+        std.sync.Channel.release<Answer>(move answers)
+    }
 }
 
 test "without a context, nothing is asked and nobody is kept awake" {

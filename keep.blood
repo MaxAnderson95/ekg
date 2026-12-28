@@ -62,12 +62,6 @@ pub fn remember(context: str, memoirs: Vec<(str, str)>) needs { std.sys.Env, std
     for m in memoirs { write_private(folder, m.0, m.1) catch { _ => return } }
 }
 
-/// Drops the rows kept for a context, which are another cluster's once it leads elsewhere.
-pub fn forget(context: str) needs { std.sys.Env, std.sys.Fs } {
-    let folder = "${folder_of(context)}/rows"
-    for f in std.sys.Fs.list(folder) catch { _ => return } { let _ = try std.sys.Fs.remove("$folder/${f.name}") }
-}
-
 /// Where files about a context go, best first: K9s's own place for them when its settings name one,
 /// else ours. Settings are often shared between machines, and the folder may exist on only one.
 pub fn folders(dump_dir: str, cluster: str, context: str) -> Vec<str> needs { std.sys.Env } {

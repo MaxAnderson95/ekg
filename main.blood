@@ -29,12 +29,13 @@ priv fn run_errands(mut app: view.App, mut children: kubectl.Children, mut host:
 } {
     let died: Vec<str> = []
     let opened: Vec<str> = []
+    children.is_elsewhere = link.is_elsewhere
     let changed = children.listen(mut opened, mut died)
     match app.errand() {
         .Nothing => {}
         .Open(tunnel) => {
-            let port = kubectl.taken_port(tunnel)
-            if port.is_empty() { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000) } else { app.actions.refuse_forward("Something on this machine already listens on port $port.") }
+            let why = children.no_forward(tunnel)
+            if why.is_empty() { children.open(link.context, tunnel, std.time.wall_ns() / 1_000_000_000) } else { app.actions.refuse_forward(why) }
             changed = true
         }
         .Lose { id, why } => { if children.lose(id, why) is .Some(line) { died.push(line) }; changed = true }
@@ -191,13 +192,6 @@ priv fn run(mut host: terminal.Host, mut link: kube.Link, known: kube.Config, se
         }
         if ready == 0 && !more && wait >= 1000 { dirty = true }
         more = link.turn(asks, answers, std.perf.now_ns(), mut events)
-        if link.take_move() {
-            if leave_by != 0 { return app.actions.unanswered() }
-            keep.forget(link.context)
-            app.begin_anew()
-            events.clear()
-            dirty = true
-        }
         if app.on_network(mut link, events) { news = true }
         events.clear()
         if link.trouble() != trouble { trouble = link.trouble(); dirty = true }
