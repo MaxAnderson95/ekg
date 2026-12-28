@@ -119,13 +119,18 @@ pub fn clip_session(text: str, about: str) -> Session {
     Session { visit: .Clip, program: "env", args: ["LC_ALL=en_US.UTF-8", "pbcopy"], banner: "", about: about.clone(), input: text.clone() }
 }
 
+/// A program name that stands for the user's editor, for systems without a shell to look it up.
+pub const EDITOR: str = "$$KUBE_EDITOR"
+
 /// The editor to use, as `$KUBE_EDITOR`. kubectl runs it, and we listen to kubectl's stderr, so
 /// the editor's own goes straight to the terminal. The quotes make kubectl use a shell for that.
+/// Editors on Windows do not draw on stderr.
 pub fn editor_of(env: Vec<str>) -> str {
+    let aside = if ekg.home.on_windows() { "" } else { " 2>\"/dev/tty\"" }
     for name in ["K9S_EDITOR=", "KUBE_EDITOR=", "EDITOR="] {
-        for e in env { if e.starts_with(name) && e.len() > name.len() { return "${e[name.len()..e.len()]} 2>\"/dev/tty\"" } }
+        for e in env { if e.starts_with(name) && e.len() > name.len() { return "${e[name.len()..e.len()]}$aside" } }
     }
-    "vi 2>\"/dev/tty\""
+    "${if ekg.home.on_windows() { "notepad" } else { "vi" }}$aside"
 }
 
 /// Lines of kubectl's that say nothing about what went wrong.
@@ -203,6 +208,6 @@ test "only real failures are reported after a session" {
 }
 
 test "the editor is found in K9s's order" {
-    assert editor_of(["EDITOR=nano", "KUBE_EDITOR=code --wait"]) == "code --wait 2>\"/dev/tty\""
-    assert editor_of(["EDITOR="]).starts_with("vi ")
+    assert editor_of(["EDITOR=nano", "KUBE_EDITOR=code --wait"]) == (if ekg.home.on_windows() { "code --wait" } else { "code --wait 2>\"/dev/tty\"" })
+    assert editor_of(["EDITOR="]).starts_with(if ekg.home.on_windows() { "notepad" } else { "vi " })
 }

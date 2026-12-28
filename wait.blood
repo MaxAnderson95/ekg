@@ -1,0 +1,73 @@
+/// Waits for the keyboard and the server's sockets together. Unix has `poll` for that. On Windows a
+/// console is no socket, so one event stands for all the sockets and both are waited for as handles.
+namespace ekg.wait
+
+priv const STD_INPUT: i32 = -10
+priv const FD_READ: i32 = 1
+priv const FD_WRITE: i32 = 2
+priv const FD_CONNECT: i32 = 16
+priv const FD_CLOSE: i32 = 32
+priv const WAIT_TIMEOUT: u32 = 258
+priv const WAIT_FAILED: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+@repr(C)
+priv struct Handles { items: [u64; 2] }
+
+pub extern service Native {
+    @target(os: "windows")
+    priv fn std_handle(which: i32) -> u64 = "GetStdHandle"
+    @target(os: "windows")
+    priv fn wait_for(count: u32, mut handles: Handles, all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    @target(os: "windows")
+    priv fn new_event() -> u64 = "WSACreateEvent"
+    @target(os: "windows")
+    priv fn reset_event(event: u64) -> i32 = "WSAResetEvent"
+    @target(os: "windows")
+    priv fn select(socket: u64, event: u64, what: i32) -> i32 = "WSAEventSelect"
+}
+
+/// What ended a wait. A new window size counts as a key: reading the keyboard reports it.
+@derive(Copy, Eq, Show)
+pub enum Woke { Keys, Socket, Nothing }
+
+pub struct Waiter {
+    /// Windows only: signalled when a socket has something.
+    priv event: u64 = 0
+}
+
+pub fn Waiter.new() -> Waiter { Waiter {} }
+
+/// Waits up to `ms` milliseconds. A socket is the system's own number for it, and whether to wait
+/// until it takes bytes as well.
+pub fn Waiter.wait(mut w: Waiter, sockets: Vec<(u64, bool)>, ms: i32) -> Woke needs { std.os.Libc, Native } {
+    if std.os.target() is .Windows { return w.wait_for_handles(sockets, ms) }
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let count: u64 = 1
+    for s in sockets {
+        let want: i16 = if s.1 { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+        fds.items[count] = std.os.PollFd { fd: s.0.to_i32(), events: want, revents: 0 }
+        count += 1
+    }
+    let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), ms) catch { _ => return .Keys }
+    if fds.items[0].revents != 0 { .Keys } else if ready == 0 { .Nothing } else { .Socket }
+}
+
+priv fn Waiter.wait_for_handles(mut w: Waiter, sockets: Vec<(u64, bool)>, ms: i32) -> Woke needs { Native } {
+    if !(std.os.target() is .Windows) { return .Nothing }
+    let handles = Handles { items: [Native.std_handle(STD_INPUT), 0] }
+    let count: u32 = 1
+    if !sockets.is_empty() && w.event == 0 { w.event = Native.new_event() }
+    // Asked for anew every time, because that reports what is there already. The event alone tells of
+    // news only, and a socket after a reconnect may have the number of the last one.
+    if w.event != 0 { let _ = Native.reset_event(w.event) }
+    for s in sockets {
+        let what: i32 = FD_READ | FD_CLOSE | (if s.1 { FD_WRITE | FD_CONNECT } else { 0 })
+        if w.event != 0 && Native.select(s.0, w.event, what) == 0 {
+            handles.items[1] = w.event
+            count = 2
+        }
+    }
+    let first = Native.wait_for(count, mut handles, 0, ms.to_u32())
+    if first == WAIT_TIMEOUT { .Nothing } else if first == 0 || first == WAIT_FAILED { .Keys } else { .Socket }
+}

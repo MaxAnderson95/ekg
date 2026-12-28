@@ -1,0 +1,47 @@
+/// Where the user's files are on this system.
+namespace ekg.home
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// The user's own folder; empty when nothing says where that is.
+pub fn folder() -> str needs { std.sys.Env } { std.sys.home_dir() ?? "" }
+
+/// The folder an XDG variable names, else its usual place `under` the user's own. Windows has one
+/// place for all of them, which is also where K9s keeps its files there.
+pub fn base(variable: str, under: str) -> str needs { std.sys.Env } {
+    let named = std.sys.Env.var(variable) ?? ""
+    if !named.is_empty() { return named }
+    let local = if on_windows() { std.sys.Env.var("LOCALAPPDATA") ?? "" } else { "" }
+    if local.is_empty() { "${folder()}/$under" } else { local }
+}
+
+pub fn is_whole(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+// Blood's plain `std.path.parent` and its siblings know only `/`. These go by the system we are on.
+
+pub fn parent(path: str) -> str fails { std.NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+
+pub fn file_name(path: str) -> str fails { std.NotFound } { std.path.file_name_in(std.path.host_flavor(), path)? }
+
+pub fn join(folder: str, path: str) -> str { std.path.join_in(std.path.host_flavor(), folder, path) }
+
+/// A path as the user would write it.
+pub fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+
+/// Whether a path names a drive, which only one on Windows can.
+pub fn has_drive(path: str) -> bool { on_windows() && path.len() > 1 && path[1..2] == ":" }
+
+/// `~` and `~/x` with the user's own folder in its place.
+pub fn expanded(path: str, home: str) -> str {
+    if path == "~" || path.starts_with("~/") || on_windows() && path.starts_with("~\\") { "$home${path[1..path.len()]}" } else { path.clone() }
+}
+
+test "paths are taken apart the way the system writes them" {
+    let (whole, above): (str, str) = if on_windows() { ("C:\\Users\\me\\.kube\\config", "C:\\Users\\me\\.kube") } else { ("/home/me/.kube/config", "/home/me/.kube") }
+    assert (parent(whole) ?? "") == above && (file_name(whole) ?? "") == "config"
+    assert join(above, "config") == whole && tidy("$above/config") == whole
+}
+
+test "only a tilde of its own is the user's folder" {
+    assert expanded("~", "/h") == "/h" && expanded("~/a", "/h") == "/h/a" && expanded("~a", "/h") == "~a" && expanded("/~", "/h") == "/~"
+}

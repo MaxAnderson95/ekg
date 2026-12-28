@@ -1,4 +1,4 @@
-/// TLS client sessions over the system OpenSSL, on sockets the caller has already connected.
+/// TLS client sessions over OpenSSL, which is linked in, on sockets the caller has already connected.
 ///
 /// Blood's own `pkg/tls` has no client certificates and calls itself unaudited, and this program
 /// carries cluster credentials, so the handshake and record layer belong to OpenSSL.
@@ -55,7 +55,7 @@ pub shareable extern service Native {
 
 /// Who the client trusts and who it says it is. PEM text throughout.
 pub struct Config {
-    /// Certificate authorities; empty uses the system's.
+    /// Certificate authorities; empty uses those `$SSL_CERT_FILE` and `$SSL_CERT_DIR` name.
     pub ca: str = ""
     pub cert: str = ""
     pub key: str = ""

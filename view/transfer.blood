@@ -37,11 +37,12 @@ priv fn landing(near: str, far: str) -> str {
 priv fn transfer_of(pod: ekg.kube.Target, containers: Vec<str>, d: Dialog) -> Result<ekg.kubectl.Session, (u64, str)> {
     let down = d.picked(0) == 0
     let far = d.text(2)
-    let near = d.text(3)
+    // Windows takes either slash, and only one is looked for here.
+    let near = if ekg.home.on_windows() { d.text(3).replace("\\", "/") } else { d.text(3) }
     if far.is_empty() { return .Err((2, "Which path in the container?")) }
     if down && last_part(far).is_empty() { return .Err((2, "Which folder? All of / is too much.")) }
     if !down && near.is_empty() { return .Err((3, "Which file or folder here?")) }
-    if near.contains(":") { return .Err((3, "kubectl cannot copy to or from a path with a colon in it.")) }
+    if near.contains(":") && !ekg.home.has_drive(near) { return .Err((3, "kubectl cannot copy to or from a path with a colon in it.")) }
     .Ok(ekg.kubectl.copy_session(pod, containers[d.picked(1)], far, if down { landing(near, far) } else { near }, down, d.is_checked(4)))
 }
 

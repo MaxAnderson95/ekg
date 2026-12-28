@@ -204,8 +204,7 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
         }
     }
     let Started { fd, phase } = move begun
-    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
-    let opened: Result<tls.Session, tls.Error> = try tls.Session.open(raw, target.tls)
+    let opened: Result<tls.Session, tls.Error> = try tls.Session.open(system_socket(fd).to_i32(), target.tls)
     let session = match move opened {
         .Ok(s) => move s
         .Err(e) => {
@@ -225,7 +224,13 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
     }
 }
 
-pub fn Client.raw_fd(c: Client) -> i32 { std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(c.fd)) }
+/// The system's own number for a socket. Blood numbers them itself on Windows.
+priv fn system_socket(fd: std.os.Fd) -> u64 {
+    let ours = std.os.Fd.borrow(fd)
+    if std.os.target() is .Windows { std.os.with_win32_socket<u64>(ours) { s => s } ?? 0 } else { std.os.BorrowedFd.raw_fd(ours).to_u64() }
+}
+
+pub fn Client.socket(c: Client) -> u64 { system_socket(c.fd) }
 
 /// Whether the owner should wait for the socket to take bytes as well as to have some.
 pub fn Client.wants_write(c: Client) -> bool { c.want_write }
@@ -532,7 +537,11 @@ pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool need
     launch(mut c)
     check_pulse(mut c, now)?
     if c.phase is .Dialing {
-        std.sys.Net.connect_finish(c.fd) catch { e => fail io_error(if c.plea.is_empty() { c.authority } else { "the proxy" }, e) }
+        std.sys.Net.connect_finish(c.fd) catch { e => {
+            // Windows says so of a socket that is still connecting; elsewhere the first write waits.
+            if std.os.target() is .Windows && e.kind is .Invalid { c.want_write = true; return false }
+            fail io_error(if c.plea.is_empty() { c.authority } else { "the proxy" }, e)
+        } }
         c.phase = if c.plea.is_empty() { .Handshaking } else { .Tunnelling }
     }
     if c.phase is .Tunnelling && !tunnel(mut c)? { return false }

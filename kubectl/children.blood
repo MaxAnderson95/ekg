@@ -66,8 +66,13 @@ priv fn Children.command(c: Children, context: str, s: Session) -> std.sys.Comma
     // `kubectl config` edits the file and has nothing to connect to.
     if s.program == "kubectl" && s.args[0] != "config" { for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) } }
     if s.program == "helm" { for a in c.config.helm_flags(context) catch { _ => [] } { std.sys.arg(mut cmd, a) } }
-    // No shell is there to do it for a path typed into a dialog.
-    for a in s.args { std.sys.arg(mut cmd, if s.visit is .Copy { c.at_home(a) } else { a.clone() }) }
+    for a in s.args {
+        // No shell is there to do it for a path typed into a dialog.
+        let word = if s.visit is .Copy { c.at_home(a) } else { a.clone() }
+        // kubectl takes what is before a colon for a pod, a drive too, so it has to start next to the file.
+        if s.visit is .Copy && ekg.home.has_drive(word) { cmd.cwd = ekg.home.parent(word) ?? "."; word = "./${ekg.home.file_name(word) ?? ""}" }
+        std.sys.arg(mut cmd, word)
+    }
     cmd.env = .Some(c.env.clone())
     cmd
 }
@@ -95,6 +100,7 @@ priv fn Children.steering(c: Children, context: str, s: Session) -> Vec<str> {
 
 priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys.Command {
     let cmd = std.sys.command(if s.pipes.is_empty() { s.program } else { "sh" })
+    if s.program == EDITOR { let words = editor_of(c.env).split(" "); cmd = std.sys.command(words[0]); for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) } }
     if !s.pipes.is_empty() { for a in ["-c", "\"$0\" \"$@\" | ${std.text.join(s.pipes, " | ")}", s.program.clone()] { std.sys.arg(mut cmd, a) } }
     // After its own words, because a kubectl plugin's name has to come first, but before a `--`.
     let extra = c.steering(context, s)
@@ -107,9 +113,13 @@ priv fn Children.their_command(c: Children, context: str, s: Session) -> std.sys
     cmd
 }
 
-priv fn home_of(env: Vec<str>) -> str { for e in env { if e.starts_with("HOME=") { return e[5..e.len()].clone() } } else { "" } }
+/// The user's own folder, as `std.sys.home_dir` finds it, out of an environment.
+priv fn home_of(env: Vec<str>) -> str {
+    let name: str = if ekg.home.on_windows() { "USERPROFILE=" } else { "HOME=" }
+    for e in env { if e.starts_with(name) { return e[name.len()..e.len()].clone() } } else { "" }
+}
 
-priv fn Children.at_home(c: Children, path: str) -> str { if path.starts_with("~/") { "${home_of(c.env)}${path[1..path.len()]}" } else { path.clone() } }
+priv fn Children.at_home(c: Children, path: str) -> str { ekg.home.expanded(path, home_of(c.env)) }
 
 /// Gives a child as much of its input as it takes without waiting, and closes its stdin after the
 /// last of it.
@@ -173,8 +183,9 @@ pub fn Children.is_feeding(c: Children) -> bool {
 }
 
 pub fn Children.open(mut c: Children, context: str, t: Tunnel, now: i64) needs { std.sys.Process } {
-    let cmd = std.sys.command("sh")
-    for a in ["-c", LEASH, "sh"] { std.sys.arg(mut cmd, a) }
+    // Windows ends a process's job with it, so there the child needs no leash.
+    let cmd = std.sys.command(if ekg.home.on_windows() { "kubectl" } else { "sh" })
+    if !ekg.home.on_windows() { for a in ["-c", LEASH, "sh"] { std.sys.arg(mut cmd, a) } }
     for a in c.config.kubectl_flags(context) { std.sys.arg(mut cmd, a) }
     for a in ["port-forward", "-n", t.namespace_name.clone(), "--address", t.address.clone(), t.object.clone()] { std.sys.arg(mut cmd, a) }
     for p in t.pairs { std.sys.arg(mut cmd, p) }
@@ -307,7 +318,7 @@ priv fn code_of(exit: Option<std.sys.Exit>) -> i32 { match exit { .Some(.Code { 
 
 /// Gives the terminal to a session and waits for it to end, calling `meanwhile` a few times a
 /// second so that the connection stays alive. The caller has already left the screen.
-pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ()) -> Ending needs { std.sys.Process, std.sys.Stdio, std.sys.ProcSys } {
+pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ()) -> Ending needs { std.sys.Process, std.sys.Stdio, std.sys.ProcSys, Console } {
     let cmd = c.command(context, s)
     let ending = Ending { visit: s.visit, about: s.about.clone(), code: 0 - 1, seconds: 0, said: c.refusal(s) }
     if !ending.said.is_empty() { return ending }
@@ -326,8 +337,7 @@ pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ())
     }
     // The child shares our terminal, so its Ctrl-C reaches us too. Only it should act on it; it
     // started before this, so it still does.
-    let was_int = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
-    let was_quit = std.sys.ProcSys.signal(std.os.SIGQUIT, std.sys.SIG_IGN)
+    let was = ignore_interrupts()
     let open = listening
     let exit: Option<std.sys.Exit> = .None
     loop {
@@ -345,8 +355,7 @@ pub fn Children.hand(c: Children, context: str, s: Session, meanwhile: () -> ())
         if exit is .Some(_) && (!open || heard.is_empty()) { break }
         meanwhile()
     }
-    let _ = std.sys.ProcSys.signal(std.os.SIGINT, was_int)
-    let _ = std.sys.ProcSys.signal(std.os.SIGQUIT, was_quit)
+    heed_interrupts(was)
     std.sys.IoChild.abort(move child)
     ending.code = code_of(exit)
     ending.seconds = (std.perf.now_ns() - started) / 1_000_000_000
@@ -370,16 +379,28 @@ test "a tunnel's row shows where it listens, then why it died" {
 
 test "a quiet command gets all of its input, however much more than a pipe holds" {
     provide { std.sys.Host } {
-        let c = Children { config: ekg.kube.Config.empty(), env: ["PATH=/usr/bin:/bin"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
-        c.quietly("", Session { visit: .Clip, program: "wc", args: ["-c"], banner: "", about: "", input: "0123456789".repeat(100_000) })
-        assert c.is_feeding()
+        // Both count lines.
+        let (path, program, args): (str, str, Vec<str>) = if ekg.home.on_windows() { ("C:\\Windows\\System32", "find", ["/c", "/v", ""]) } else { ("/usr/bin:/bin", "wc", ["-l"]) }
+        let c = Children { config: ekg.kube.Config.empty(), env: ["PATH=$path"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+        c.quietly("", Session { visit: .Clip, program, args, banner: "", about: "", input: "012345678\n".repeat(100_000) })
+        // Blood gives a child on Windows everything at once, however long that takes.
+        assert ekg.home.on_windows() || c.is_feeding()
         let over: Vec<Ending> = []
         let give_up = std.perf.now_ns() + 10_000_000_000
         while over.is_empty() && std.perf.now_ns() < give_up { let opened: Vec<str> = []; let died: Vec<str> = []; let _ = c.listen(mut opened, mut died); over = c.endings() }
-        assert over.len() == 1 && over[0].code == 0 && over[0].printed.trim() == "1000000"
+        assert over.len() == 1 && over[0].code == 0 && over[0].printed.trim() == "100000"
         assert !c.is_feeding()
         c.close()
     }
+}
+
+test "a copy to a drive starts in its folder" {
+    if !ekg.home.on_windows() { return }
+    let c = Children { config: ekg.kube.Config.empty(), env: ["USERPROFILE=C:\\Users\\me"], running: std.Vec.new_linear<Running>(), records: [], chores: [], next_id: 1 }
+    let cmd = c.command("", Session { visit: .Copy, args: ["cp", "web/api:/etc/hosts", "~/hosts"], banner: "", about: "" })
+    assert cmd.args.contains("web/api:/etc/hosts") && cmd.args.contains("./hosts") && cmd.cwd.starts_with("C:")
+    let Children { running, .. } = move c
+    std.Vec.drain_with<Running>(move running) { move r => { let Running { child, .. } = move r; provide { std.sys.Host } { std.sys.IoChild.abort(move child) } } }
 }
 
 test "a command of the user's is steered to our cluster unless it names another" {

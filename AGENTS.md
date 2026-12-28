@@ -32,6 +32,8 @@ the guide and its internals are not.
 - `view/jump.blood`: Enter where the user's jumps lead. `view/command.blood`: what a command line asks for.
 - `view/app.blood`: pages, and who gets which key.
 - `main.blood`: the event loop.
+- `wait.blood`: waiting for the keyboard and the socket at once. `home.blood`: where the user's files are. These two, `kubectl/interrupts.blood`, and `Children` know that Windows differs; ask `home.on_windows()` rather than spreading `std.os.target()`.
+- `net/roots.blood`: the authorities the system trusts, since our own OpenSSL knows no folder of the machine.
 
 ## Rules
 
@@ -50,8 +52,9 @@ the guide and its internals are not.
 
 ## Checking a change
 
-On a Mac, `export MACOSX_DEPLOYMENT_TARGET=27.0` first. Without it Blood targets macOS 15 and the linker warns
-about Homebrew's OpenSSL. `package.blood` cannot set it: Blood refuses such a flag in `ld_flags`.
+`dev/openssl.sh` once per worktree: it builds the static OpenSSL that every build links into
+`vendor/openssl`. On a Mac, also `export MACOSX_DEPLOYMENT_TARGET=27.0`, the version ekg is for. Without it
+Blood targets macOS 15, and `package.blood` cannot say otherwise.
 
 `blood check`, `blood test`, then `blood build -o /tmp/opencode/ekg-NAME` and
 `dev/drive.sh /tmp/opencode/ekg-NAME 120x20 '=:deploy' Enter ~0.2 @`. A feature counts once it has been
@@ -62,6 +65,13 @@ proxy in between. `dev/fault/main.go` is an API server that misbehaves: refusals
 Test on a throwaway [kind](https://kind.sigs.k8s.io) cluster, never on one somebody uses, and set
 `K9S_CONFIG_DIR` to an empty folder so that your own K9s settings stay out of it. Speed only shows with
 many objects: the timings in the README are from about 4,900 pods.
+
+## Releases
+
+An annotated `vX.Y.Z` tag runs `release.yaml`, which wants the same version in `package.blood` and in `VERSION`
+in `main.blood`. `dev/release.sh` is what CI and releases both build with; `dev/standalone.sh` fails a build that
+needs a library which does not come with the system. On Windows the static C runtime is named before the DLLs that
+Blood links, so a new library there may bring `VCRUNTIME140.dll` back.
 
 ## Blood traps met here
 
@@ -74,4 +84,6 @@ many objects: the timings in the README are from about 4,900 pods.
 - `gzip.Decoder.push_bounded` may leave input unread; feed the rest back.
 - Never write `x = y ?? x`, or reassign a `str` from a borrow of itself: the borrow checker can run for
   minutes. A check that takes over a minute has hit this; bisect by stubbing function bodies.
+- `@target` on an `extern service` function does not excuse the caller: a call has to stand behind
+  `if std.os.target() is .Windows` in the same function, or the other systems refuse to link it.
 - The API server pretty-prints for curl; pass `-A ekg` to see what ekg gets.

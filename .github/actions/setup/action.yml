@@ -1,0 +1,60 @@
+name: Set up the build
+description: Installs the Blood toolchain that package.blood names, fetches its packages, and builds the static OpenSSL unless it is cached.
+runs:
+  using: composite
+  steps:
+    - name: Install musl
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
+
+    - name: Install Blood
+      if: runner.os != 'Windows'
+      uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+
+    # setup-blood does not know Windows yet.
+    - name: Cache Blood
+      if: runner.os == 'Windows'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: C:\blood
+        key: blood-windows-x64-${{ hashFiles('package.blood') }}
+
+    - name: Install Blood
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Test-Path C:\blood\bin\blood.exe)) {
+          $version = [regex]::Match((Get-Content package.blood -Raw), 'toolchain: "([^"]+)"').Groups[1].Value
+          $script = Join-Path $env:RUNNER_TEMP install-blood.ps1
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/tools/install/install.ps1 -OutFile $script
+          & $script -Version $version -InstallRoot C:\blood -NoPathUpdate
+        }
+        'C:\blood\bin' | Out-File $env:GITHUB_PATH -Append
+
+    - name: Enter the Visual Studio prompt
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+        $before = $env:Path -split ';'
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+        foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH') { "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File $env:GITHUB_ENV -Append }
+        $env:Path -split ';' | Where-Object { $_ -and $_ -notin $before } | Out-File $env:GITHUB_PATH -Append
+
+    - name: Cache OpenSSL
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: vendor/openssl
+        key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/openssl.sh') }}
+
+    - name: Build OpenSSL
+      shell: bash
+      run: dev/openssl.sh
+
+    - name: Fetch Blood packages
+      shell: bash
+      run: blood pkg fetch
