@@ -55,8 +55,8 @@ priv fn keys_of(a: App, k: ekg.kube.Kind) -> Vec<(str, str)> {
             "revisions" => return [("Enter v", "values"), ("y", "manifest"), ("d", "notes"), ("r", "roll back to it")]
             "dir" => return [("Enter", "open"), ("a", "apply"), ("d", "delete what it describes"), ("e", "edit")]
             "users" | "groups" => return [("Enter", "what they may do")]
+            _ if is_mixed(k) => return [("", "the keys of each row's own kind work on it")]
             "aliases" | "pulse" | "usedby" => return [("Enter", "go there")]
-            "workloads" | "xray" => return [("", "the keys of each row's own kind work on it")]
             _ => return out
         }
     }

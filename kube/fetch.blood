@@ -20,6 +20,9 @@ pub fn Fetch.none() -> Fetch { Fetch {} }
 
 pub fn Fetch.start(mut l: Link, r: ekg.net.Request) -> Fetch { Fetch { stream: l.send(r) } }
 
+/// The same as one of hundreds, which `Link.send_aside` is for.
+pub fn Fetch.start_aside(mut l: Link, r: ekg.net.Request) -> Fetch { Fetch { stream: l.send_aside(r) } }
+
 pub fn Fetch.is_ok(f: Fetch) -> bool { f.ended && !f.broken && f.status >= 200 && f.status < 300 }
 
 /// Takes an event if it belongs to this answer.

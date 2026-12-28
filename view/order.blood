@@ -84,13 +84,14 @@ pub fn starts_high(sense: ekg.kube.Sense) -> bool {
     match sense { .Number | .Quantity | .Percent => true, _ => false }
 }
 
-/// What a list is sorted by; `Place` is by namespace, then name.
+/// What a list is sorted by; `Place` is by namespace, then name, then kind.
 @derive(Copy)
 pub enum By { Given, Place, Namespace, Name, Age, Cell { at: u64, sense: ekg.kube.Sense } }
 
 priv fn by_place(x: ekg.kube.Row, y: ekg.kube.Row) -> Ordering {
     let place = std.text.cmp(x.namespace_name, y.namespace_name)
-    if place is .Equal { std.text.cmp(x.name, y.name) } else { place }
+    let name = if place is .Equal { std.text.cmp(x.name, y.name) } else { place }
+    if name is .Equal { std.text.cmp(x.what, y.what) } else { name }
 }
 
 /// Puts row numbers in order. Rows that are equal go by place, and those that say nothing go last

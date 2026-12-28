@@ -72,7 +72,9 @@ The top line counts what is failing, not ready and well, and always ends with th
 
 JSON in logs is coloured, also behind a timestamp or a level, and `p` spreads it over several rows. The filter still goes by the line as the program wrote it. Lines without JSON stay as they are. A line that calls itself an error or a warning has that word coloured, and errors a mark in the margin. In the logs of several pods, what all their names begin with is left out on screen; the filter, `c` and `Ctrl-S` have the whole names.
 
-Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:workloads`, `:xray KIND`, `:helm`, `:can USER`, `:users`, `:groups`, `:pf`, `:dir PATH`, `:aliases`, `:help`.
+Commands beyond the kinds the server has: `:ctx`, `:ns NAME`, `:pulse`, `:workloads`, `:all`, `:everything`, `:xray KIND`, `:helm`, `:can USER`, `:users`, `:groups`, `:pf`, `:dir PATH`, `:aliases`, `:help`.
+
+`:all` shows what `kubectl get all` does: the kinds that the server counts as "all", custom resources among them if they ask to be. `:everything` shows every object of every kind, live like any other table, and in the whole cluster unless you name a namespace (`:everything shop`). It leaves out only readings from metrics-server, which are no objects, and the second copy of events in `events.k8s.io`.
 
 ## Settings
 

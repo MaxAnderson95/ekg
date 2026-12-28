@@ -1,13 +1,15 @@
-/// Tables put together from several lists that each stay live: every workload in one place, how
-/// each kind is doing, and what workloads are made of.
+/// Tables put together from several lists that each stay live: every workload in one place, what
+/// `kubectl get all` shows, every object there is, how each kind is doing, and what workloads are made of.
 namespace ekg.kube
 
 @derive(Copy, Eq)
-pub enum Blend { Workloads, Pulse, Tree }
+pub enum Blend { Workloads, All, Everything, Pulse, Tree }
 
 pub fn Blend.columns(b: Blend) -> Vec<Column> {
     match b {
-        .Workloads => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
+        .Workloads | .All => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }]
+        // With this many kinds, some share a name.
+        .Everything => [Column { title: "KIND", key: 'K' }, Column { title: "STATUS", tone: true, key: 'S' }, Column { title: "READY", right: true, key: 'R' }, Column { title: "GROUP", optional: true }]
         .Tree => [Column { title: "KIND" }, Column { title: "STATUS", tone: true }, Column { title: "READY", right: true }]
         .Pulse => [
             Column { title: "HEALTH", tone: true }, Column { title: "FAILING", right: true, sense: .Number, counts: .Bad }, Column { title: "NOT READY", right: true, sense: .Number, counts: .Busy }
@@ -19,9 +21,27 @@ pub fn Blend.columns(b: Blend) -> Vec<Column> {
 /// The kinds that rows may be of besides `Blend.kinds`.
 pub fn Blend.footing(b: Blend) -> Vec<str> { if b is .Tree { ["v1/serviceaccounts", "v1/persistentvolumeclaims", "v1/nodes"] } else { [] } }
 
-/// The kinds it reads, as `Catalog.find` takes them. A tree starts from one kind of the user's.
-pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
+/// Whether a kind only shows what others have: readings, which are no objects, and the events of
+/// `v1`, which the server offers a second time.
+priv fn is_echo(k: Kind) -> bool { k.group == "metrics.k8s.io" || k.group == "events.k8s.io" }
+
+/// The kinds it reads in a namespace, or in all of them. A tree starts from one kind of the user's.
+pub fn Blend.kinds(b: Blend, c: Catalog, namespace_name: str, root: str) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    if b is .All || b is .Everything {
+        for k in c.kinds { if (if b is .All { k.in_all } else { !is_echo(k) }) && (k.namespaced || namespace_name.is_empty()) { out.push(k.clone()) } }
+        return out
+    }
+    // Without its root, the branches would stand there as roots.
+    if b is .Tree && c.find(root) is .None { return out }
+    for word in b.words(root) { if c.find(word) is .Some(k) { out.push(k) } }
+    out
+}
+
+/// Those of the tables made of the same kinds everywhere, as `Catalog.find` takes them.
+priv fn Blend.words(b: Blend, root: str) -> Vec<str> {
     match b {
+        .All | .Everything => []
         .Workloads => ["apps/v1/deployments", "apps/v1/statefulsets", "apps/v1/daemonsets", "apps/v1/replicasets", "batch/v1/cronjobs", "batch/v1/jobs", "v1/pods", "v1/services"]
         .Pulse => [
             "v1/nodes", "v1/pods", "apps/v1/deployments", "apps/v1/statefulsets", "apps/v1/daemonsets", "apps/v1/replicasets", "batch/v1/jobs", "batch/v1/cronjobs"
@@ -36,13 +56,16 @@ pub fn Blend.kinds(b: Blend, root: str) -> Vec<str> {
     }
 }
 
+/// Whether every object is a row of its own, which `Blend.row` makes, so that a change to one leaves the
+/// rest alone. `Blend.rows` makes the others whole.
+pub fn Blend.is_flat(b: Blend) -> bool { b is .Workloads || b is .All || b is .Everything }
+
 pub fn Blend.rows(b: Blend, parts: Vec<Feed>, limits: ekg.settings.Limits) -> Vec<Row> {
-    match b { .Workloads => workload_rows(parts), .Pulse => pulse_rows(parts, limits), .Tree => tree_rows(parts) }
+    match b { .Workloads | .All | .Everything => [], .Pulse => pulse_rows(parts, limits), .Tree => tree_rows(parts) }
 }
 
 priv fn status_of(f: Feed, r: u64) -> str {
-    let said = f.cell(r, "STATUS")
-    if !said.is_empty() { return said }
+    for title in ["STATUS", "PHASE", "HEALTH STATUS"] { let said = f.cell(r, title); if !said.is_empty() { return said } }
     match f.rows[r].health { .Good => "OK", .Done => "Done", .Busy => "Not ready", .Bad => "Failing" }
 }
 
@@ -63,10 +86,17 @@ priv fn mixed(f: Feed, r: u64) -> Row {
 /// A replica set kept only so that its deployment can go back to it.
 priv fn is_leftover(f: Feed, r: u64) -> bool { f.kind.plural == "replicasets" && f.cell(r, "DESIRED") == "0" }
 
-priv fn workload_rows(parts: Vec<Feed>) -> Vec<Row> {
-    let out: Vec<Row> = []
-    for f in parts { for r in 0..f.rows.len() { if !is_leftover(f, r) { out.push(mixed(f, r)) } } }
-    out
+/// Row `r` of a part as one of a flat table, unless it does not belong there.
+pub fn Blend.row(b: Blend, f: Feed, r: u64) -> Option<Row> {
+    if b is .Workloads && is_leftover(f, r) { return .None }
+    let row = mixed(f, r)
+    if b is .Workloads { return .Some(row) }
+    if b is .Everything { row.cells.push(f.kind.group.clone()) }
+    // An event is over: what it warned of shows on the object itself.
+    if f.kind.native() == "events" { row.cells[1] = f.cell(r, "TYPE"); row.health = .Done }
+    // Most kinds have no state, and "OK" would claim that somebody had looked.
+    else if (for c in f.layout.columns { if c.tone { break false } } else { true }) { row.cells[1] = "" }
+    .Some(row)
 }
 
 /// `■■■■■■■■□□` for a share of a whole, `rest` standing for what is missing from it.
@@ -196,4 +226,29 @@ test "a tree draws its branches and skips replica sets nobody uses" {
 
 test "a bar is full only when everything is" {
     assert !bar(999.0, 1000.0, TROUBLED).ends_with("■") && bar(5.0, 5.0, TROUBLED).ends_with("■") && bar(0.0, 0.0, TROUBLED).starts_with("□")
+}
+
+test "all is what the server says it is, and everything leaves out only what is there twice" {
+    let c = Catalog { kinds: [
+        Kind { plural: "pods", in_all: true }, Kind { plural: "secrets" }, Kind { plural: "nodes", namespaced: false }, Kind { group: "example.io", plural: "widgets", in_all: true }
+        Kind { plural: "events" }, Kind { group: "events.k8s.io", plural: "events" }, Kind { group: "metrics.k8s.io", plural: "pods" }
+    ] }
+    for (blend, place, wanted) in [(Blend.All, "", "pods widgets"), (.All, "web", "pods widgets"), (.Everything, "", "pods secrets nodes widgets events"), (.Everything, "web", "pods secrets widgets events")] {
+        let got: Vec<str> = []
+        for k in blend.kinds(c, place, "") { got.push(k.plural.clone()) }
+        assert std.text.join(got, " ") == wanted
+    }
+}
+
+test "a table of the server's kinds claims no state for what has none" {
+    let state: Vec<Column> = [Column { title: "PHASE", tone: true }]
+    let widgets = Feed.fixed("widgets", state, [Row { name: "w", uid: "w", cells: ["Failed"], health: .Bad }])
+    widgets.kind.group = "example.io"
+    let events = Feed.fixed("events", [Column { title: "TYPE", tone: true }], [Row { name: "e", uid: "e", cells: ["Warning"], health: .Busy }])
+    let maps = Feed.fixed("configmaps", [], [Row { name: "m", uid: "m" }])
+    assert Blend.row(.All, maps, 0) is .Some(r) && r.cells[1].is_empty() && r.cells.len() == 3
+    let rows: Vec<Row> = []
+    for f in [widgets, events, maps] { if Blend.row(.Everything, f, 0) is .Some(r) { rows.push(r) } }
+    assert rows[0].cells[1] == "Failed" && rows[0].cells[3] == "example.io" && rows[0].health == Health.Bad
+    assert rows[1].cells[1] == "Warning" && rows[1].health == Health.Done && rows[2].cells[1].is_empty()
 }

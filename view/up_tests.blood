@@ -41,11 +41,11 @@ priv fn way_up(a: App, p: Page) -> str { if page_above(a, p) is .Some(up) { "${u
 test "every page a command opens has a way up to the contexts" {
     provide { std.sys.MemFs() } {
         let a = app_on_cluster()
-        for line in ["pods", "pods web /x", "deployments web", "cronjobs web", "widgets web", "workloads web", "pulse web", "releases web", "xray deployments web"] {
+        for line in ["pods", "pods web /x", "deployments web", "cronjobs web", "widgets web", "workloads web", "all web", "everything web", "pulse web", "releases web", "xray deployments web"] {
             let _ = a.run(line)
             assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "namespaces web"
         }
-        for line in ["pods all", "widgets all", "nodes", "clusterroles", "namespaces", "workloads all", "pulse all", "releases all", "xray pods all", "portforwards", "aliases", "users", "groups", "can bob", "can g:devs", "can s:web/bot"] {
+        for line in ["pods all", "widgets all", "nodes", "clusterroles", "namespaces", "workloads all", "all all", "everything", "everything all", "pulse all", "releases all", "xray pods all", "portforwards", "aliases", "users", "groups", "can bob", "can g:devs", "can s:web/bot"] {
             let _ = a.run(line)
             assert a.pages.len() == 1 && way_up(a, a.pages[0]) == "contexts b"
         }
@@ -125,4 +125,59 @@ test "the cursor waits for the namespace it came from, unless the user moves fir
         deliver(mut a, "namespaces", namespaces_named(["a", "b", "web"]))
         assert row_here(a) == "b"
     }
+}
+
+test "everything is everything until a namespace is named" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        for (line, there) in [("everything", "everything"), ("all", "all in web"), ("everything shop", "everything in shop"), ("all", "all in shop"), ("everything", "everything")] {
+            let _ = a.run(line)
+            assert screen_of(a) == there
+        }
+    }
+}
+
+test "u works in the namespace under the cursor, also where kinds mix" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        let _ = a.run("all all")
+        a.catalog.kinds.push(ekg.kube.Kind { plural: "namespaces", singular: "namespace", namespaced: false, verbs: ["list", "watch", "get"] })
+        deliver(mut a, "all", [ekg.kube.Row { name: "shop", uid: "s", what: "v1/namespaces", cells: ["Namespace", "Active", ""] }])
+        let _ = hit(mut a, 'u')
+        assert a.namespace_name == "shop"
+    }
+}
+
+test "tables stay in the order they were last used in" {
+    provide { std.sys.MemFs() } {
+        let a = app_on_cluster()
+        for line in ["pods", "deployments", "cronjobs", "widgets", "deployments"] { let _ = a.run(line) }
+        let order: Vec<str> = []
+        for f in a.feeds { order.push(f.kind.plural.clone()) }
+        assert std.text.join(order, " ").ends_with("pods cronjobs widgets deployments")
+    }
+}
+
+test "open tables take over kinds found when the server is asked again" {
+    provide { std.sys.Host, ekg.net.tls.Native } {
+        let l = ekg.kube.Link.new(ekg.kube.Config.empty(), "")
+        let a = app_on_cluster()
+        for line in ["aliases", "everything"] { let _ = a.run(line) }
+        let last = a.feeds.len() - 1
+        let before = a.feeds[last].load_aside()
+        a.catalog.kinds.push(ekg.kube.Kind { group: "example.com", plural: "gears", name: "Gear", verbs: ["list", "watch"] })
+        follow_catalog(mut a, mut l)
+        assert a.feeds[last].load_aside() == before + 1
+        let listed = for r in a.feeds[last - 1].rows { if r.name == "gears" { break true } } else { false }
+        assert listed
+        l.close()
+    }
+}
+
+test "a tree without its root shows nothing" {
+    let c = ekg.kube.Catalog.new()
+    c.kinds = [ekg.kube.Kind { version: "v1", plural: "pods" }, ekg.kube.Kind { group: "apps", version: "v1", plural: "deployments" }]
+    assert ekg.kube.Blend.Tree.kinds(c, "", "apps/v1/deployments").len() == 2
+    c.kinds.truncate(1)
+    assert ekg.kube.Blend.Tree.kinds(c, "", "apps/v1/deployments").is_empty()
 }

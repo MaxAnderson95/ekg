@@ -56,7 +56,7 @@ pub fn pause(tries: u64) -> u64 {
 priv struct Flight { stream: u32, id: u32, request: Request, tries: u64, answered: bool = false }
 
 /// One it has not: there was no room for another stream, or it asked for patience.
-priv struct Waiting { id: u32, request: Request, tries: u64 = 0, due: u64 = 0 }
+pub struct Waiting { pub id: u32, request: Request, tries: u64 = 0, due: u64 = 0 }
 
 pub linear struct Client {
     priv fd: std.os.Fd
@@ -80,11 +80,15 @@ pub linear struct Client {
     priv waiting: Vec<Waiting>
     /// Requests that could not be made at all, for `pump` to report.
     priv spoilt: Vec<u32>
+    /// How many streams were open when the server took no more; 0 until it comes to that.
+    priv most: u64
     /// The server wants no more of us on this connection.
     priv leaving: bool
     priv clock: u64
     /// Why the connection could not even be started; `pump` reports it.
     priv refused: str
+    /// When it was first pumped.
+    priv since: u64
     priv heard: u64
     priv pinged: bool
     /// What the proxy between us has still to be told, and what it has answered so far.
@@ -108,6 +112,11 @@ pub struct Target {
     pub act_uid: str = ""
     pub act_extra: Vec<(str, str)> = []
     pub tls: tls.Config
+}
+
+/// Whether a connection made for one serves the other as well, given its token.
+pub fn Target.shares_connection(t: Target, other: Target) -> bool {
+    t.host == other.host && t.port == other.port && t.base == other.base && t.tls.cert == other.tls.cert && t.act_as == other.act_as && t.act_groups == other.act_groups && t.act_uid == other.act_uid && t.act_extra == other.act_extra
 }
 
 priv fn io_error(what: str, e: std.sys.IoError) -> Error {
@@ -212,7 +221,7 @@ pub fn Client.dial(target: Target) -> Client needs { std.sys.Net, tls.Native } f
         fd: move fd, tls: move session, h2: move h2, phase, rx: std.bytes.Bytes.new(), at: 0, tx: move tx, sent: 0,
         want_write: true, authority: "${target.host}:${target.port}", token: target.token.clone(), act_as: target.act_as.clone()
         act_groups: target.act_groups.clone(), act_uid: target.act_uid.clone(), act_extra: target.act_extra.clone(), base: target.base.clone()
-        flights: [], waiting: [], spoilt: [], leaving: false, clock: 0, refused, heard: 0, pinged: false, plea: plea_for(target), reply: []
+        flights: [], waiting: [], spoilt: [], most: 0, leaving: false, clock: 0, refused, since: 0, heard: 0, pinged: false, plea: plea_for(target), reply: []
     }
 }
 
@@ -226,7 +235,12 @@ pub fn Client.is_open(c: Client) -> bool { c.phase is .Open }
 /// Queues a request, whose events will carry `id`. The bytes leave on the next `pump` that finds
 /// room for them.
 pub fn Client.send(mut c: Client, id: u32, r: Request) {
-    c.waiting.push(Waiting { id, request: r.clone() })
+    c.take(Waiting { id, request: r.clone() })
+}
+
+/// `send` for what another connection gave back, which keeps the patience it was asked for.
+pub fn Client.take(mut c: Client, move w: Waiting) {
+    c.waiting.push(move w)
     launch(mut c)
 }
 
@@ -237,7 +251,7 @@ priv fn launch(mut c: Client) {
         if c.waiting[i].due > c.clock { i += 1; continue }
         let request = c.waiting[i].request.clone()
         let opened: Result<u32, Refusal> = try open(mut c, request)
-        if opened is .Err(.Full) { return }
+        if opened is .Err(.Full) { if !c.leaving { c.most = c.h2.active() }; return }
         let w = c.waiting.remove(i) catch { _ => return }
         if opened is .Ok(stream) { c.flights.push(Flight { stream, id: w.id, request, tries: w.tries }) } else { c.spoilt.push(w.id) }
     }
@@ -339,6 +353,35 @@ pub fn Client.wind_down(mut c: Client) -> Vec<(u32, Request)> {
     for id in reads { c.cancel(id) }
     unsent
 }
+
+/// Ends every read: those with half an answer are reported as broken off, and the rest answered, to be
+/// sent elsewhere.
+pub fn Client.give_up(mut c: Client, mut events: Vec<Event>) -> Vec<Waiting> {
+    let unanswered = std.mem.take(mut c.waiting)
+    for f in c.flights { if f.answered { events.push(.Reset { stream: f.id }) } else { unanswered.push(Waiting { id: f.id, request: f.request.clone(), tries: f.tries }) } }
+    c.flights.clear()
+    unanswered
+}
+
+/// Gives back what is due but waits for others to end, to be sent elsewhere.
+pub fn Client.surplus(mut c: Client) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    // With nothing open the server takes nothing at all, and would not elsewhere either.
+    if c.flights.is_empty() { return out }
+    let kept: Vec<Waiting> = []
+    for w in std.mem.take(mut c.waiting) { if w.due > c.clock { kept.push(w.clone()) } else { out.push(w.clone()) } }
+    c.waiting = move kept
+    out
+}
+
+/// How many streams the server was found to take at once; 0 while that is not known.
+pub fn Client.most(c: Client) -> u64 { c.most }
+
+/// When the connection began.
+pub fn Client.since(c: Client) -> u64 { c.since }
+
+/// How many requests it has to see to.
+pub fn Client.load(c: Client) -> u64 { c.flights.len() + c.waiting.len() }
 
 pub fn Client.is_idle(c: Client) -> bool { c.flights.is_empty() && c.waiting.is_empty() }
 
@@ -484,6 +527,7 @@ pub fn Client.pump(mut c: Client, now: u64, mut events: Vec<Event>) -> bool need
     if !c.refused.is_empty() { fail Error { detail: c.refused.clone() } }
     c.want_write = false
     c.clock = now
+    if c.since == 0 { c.since = now }
     for id in std.mem.take(mut c.spoilt) { events.push(.Reset { stream: id }) }
     launch(mut c)
     check_pulse(mut c, now)?
@@ -537,6 +581,20 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, tls.Native } {
 test "waits longer after each failure, up to ten seconds" {
     assert pause(1) == 0 && pause(2) == SECOND / 2 && pause(4) == 2 * SECOND
     assert pause(6) == 8 * SECOND && pause(7) == LONGEST_WAIT && pause(500) == LONGEST_WAIT
+}
+
+test "a connection is kept for another token, not for another path, user or certificate" {
+    let t = Target { host: "h", port: 443, token: "old", tls: tls.Config { server_name: "h", cert: "c" } }
+    let renewed = t.clone()
+    renewed.token = "new"
+    assert t.shares_connection(renewed)
+    let path = t.clone()
+    path.base = "/k8s/clusters/c-2"
+    let user = t.clone()
+    user.act_as = "bob"
+    let certificate = t.clone()
+    certificate.tls.cert = "d"
+    for other in [path, user, certificate] { assert !t.shares_connection(other) }
 }
 
 test "names what it acts as in headers the way client-go does" {

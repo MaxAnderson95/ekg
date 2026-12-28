@@ -7,7 +7,7 @@ the guide and its internals are not.
 ## Map
 
 - `net/`: `tls.blood` (OpenSSL), `client.blood` (one non-blocking HTTP/2 connection; every request is a stream on it). It holds requests back while the server takes no more streams and asks again for reads answered with 429 or 5xx, which their owners hear about as `.Held`. A change is never sent twice.
-- `kube/link.blood`: `Link` signs in, dials, renews, reconnects, and moves to a new connection when the server sends GOAWAY. `Link.send` never blocks or fails; it answers a number for the request's events, or 0 when there is no connection.
+- `kube/link.blood`: `Link` signs in, dials, renews, reconnects, and moves to a new connection when the server sends GOAWAY. `Link.send` never blocks or fails; it answers a number for the request's events, or 0 when there is no connection. A server takes about 100 streams on a connection, so reads that stay open by the hundred go through `Link.send_aside`, over connections of their own. Those outlive the main connection (`Link.aside_generation`) and have room for about a thousand; `App.crowded` lets unused tables go before the one on screen has to wait.
 - `kube/fetch.blood`: `Fetch`, one answer being put together. Use it for any one-off request.
 - `kube/feed.blood`: `Feed`, a list kept live by a watch. Built-in kinds come as protobuf, each with its columns and row in one function pair picked by `decoder.blood`; everything else, config maps and secrets included, as the server's own table (`table.blood`). `Feed.fixed` shows rows from elsewhere.
 - `kube/catalog.blood`: what the server offers, and which kind a word means.
@@ -20,7 +20,7 @@ the guide and its internals are not.
 - `view/actions.blood`: which key changes what, what is asked first (`view/dialog.blood`) and what came of it. Changes are built in `kube/change.blood` and sent by `Batch`, which never sends one twice. Every patch and delete carries the uid of the object on screen.
 - `view/transfer.blood`, `view/sweep.blood`: what `t` and `z` ask on pods.
 - `kubectl/`: the only child processes on the cluster: shell, attach, edit (`Children.hand` lends the terminal), port-forwards, and copies and other commands out of sight (`Children.quietly`). `pbcopy` goes the same way, which is how text gets on a Mac's clipboard; elsewhere, and over SSH, `keep.blood` asks the terminal. None can wake the loop, which looks every 50 ms while `Children.is_busy`.
-- `kube/blend.blood`: tables made of several live lists (`:workloads`, `:pulse`, `:xray`). `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
+- `kube/blend.blood`: tables made of several live lists (`:workloads`, `:all`, `:everything`, `:pulse`, `:xray`). Where every object is a row of its own (`Blend.is_flat`), a watch event makes only its own row again, and the table is put in order again only when that shows. A list makes all rows again, and so do more changes out of sight than a part has rows. `kube/report.blood`: tables worked out once (`rbac`, `helm`, `uses`). A row's `what` names its own kind when a table mixes them.
 - `view/own.blood`: our own pages, whose `Kind` has the group `ekg`. `view/guard.blood`: ends a port-forward when its pod is gone. `view/offers.blood`: local commands run on request: plugins, `helm`, `kubectl config`.
 - `settings/`: K9s's own files, read and never written. `views.blood` has its custom views and jumps, `plugins.blood` its plugins, and `Settings.in_context` what one context adds.
 - `doc/path.blood`: values out of JSON by JSONPath, and Go templates over them. A feed made `with_paths` ends its rows in such cells, at the price of whole objects.
@@ -38,6 +38,7 @@ the guide and its internals are not.
 - Nothing on the main thread waits: no blocking read, no DNS, no child process. Slow work goes to a helper thread the way `sign_in_desk` does it.
 - `App.tend` runs before every sleep and is the only place that starts requests for pages. A request started anywhere else waits up to a second.
 - After a reconnect (`Link.generation` changed) old streams are gone: ask again, keep what is on screen.
+- Tables made of the server's kinds follow them when they are read again (`follow_catalog`).
 - Whatever is asked for again after a failure waits longer each time (`ekg.net.pause`).
 - A child process gets our context and our identity on its command line (`Config.kubectl_flags`, `Config.helm_flags`), because the kubeconfig can change under us.
 - An empty context means that the user has not picked one yet. `Link` then stays idle, and whatever needs a

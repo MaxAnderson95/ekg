@@ -14,6 +14,8 @@ pub struct Kind {
     pub verbs: Vec<str> = []
     /// Has a number of replicas that can be set through `/scale`.
     pub scales: bool = false
+    /// One of those that `kubectl get all` shows. The server says which; custom resources may join.
+    pub in_all: bool = false
 }
 
 /// `/apis/apps/v1/namespaces/web/deployments`; an empty namespace means all of them.
@@ -53,6 +55,9 @@ pub fn Catalog.held(c: Catalog) -> str { if c.core.held.is_empty() { c.groups.he
 /// Whether the server has told us everything, so that an unknown word is really unknown.
 pub fn Catalog.is_complete(c: Catalog) -> bool { c.revision > 0 && c.core.stream == 0 && c.groups.stream == 0 }
 
+/// Whether its kinds are all the server had, even if it is being asked again after a reconnect.
+pub fn Catalog.is_known(c: Catalog) -> bool { c.is_complete() || !c.found_core.is_empty() && !c.found_groups.is_empty() }
+
 /// Knows pods from the start, so the first screen needs no discovery, and namespaces, which lie above it.
 pub fn Catalog.new() -> Catalog {
     Catalog { kinds: [
@@ -89,6 +94,7 @@ priv fn read_kinds(body: [u8]) -> Vec<Kind> fails { std.json.Bad } {
                 if r.opt_field("shortNames")? is .Some(found) { let names = found; while names.next_elem()? is .Some(n) { k.short.push(n.as_str()?) } }
                 if r.opt_field("verbs")? is .Some(found) { let verbs = found; while verbs.next_elem()? is .Some(v) { k.verbs.push(v.as_str()?) } }
                 if r.opt_field("subresources")? is .Some(found) { let subs = found; while subs.next_elem()? is .Some(sub) { if sub.str_or("subresource", "")? == "scale" { k.scales = true } } }
+                if r.opt_field("categories")? is .Some(found) { let names = found; while names.next_elem()? is .Some(n) { if n.as_str()? == "all" { k.in_all = true } } }
                 if k.can("list") { out.push(move k) }
             }
         }
@@ -170,15 +176,26 @@ pub fn Catalog.complete(c: Catalog, typed: str) -> str {
 }
 
 test "reads discovery and finds kinds by any of their names" {
-    let body: str = "{\"items\":[{\"metadata\":{\"name\":\"apps\"},\"versions\":[{\"version\":\"v1\",\"resources\":[{\"resource\":\"deployments\",\"responseKind\":{\"group\":\"\",\"version\":\"\",\"kind\":\"Deployment\"},\"scope\":\"Namespaced\",\"singularResource\":\"deployment\",\"shortNames\":[\"deploy\"],\"verbs\":[\"get\",\"list\"],\"subresources\":[{\"subresource\":\"scale\"}]},{\"resource\":\"nolist\",\"verbs\":[\"create\"]}]},{\"version\":\"v1beta1\",\"resources\":[{\"resource\":\"deployments\",\"verbs\":[\"list\"]}]}]}]}"
+    let body: str = "{\"items\":[{\"metadata\":{\"name\":\"apps\"},\"versions\":[{\"version\":\"v1\",\"resources\":[{\"resource\":\"deployments\",\"responseKind\":{\"group\":\"\",\"version\":\"\",\"kind\":\"Deployment\"},\"scope\":\"Namespaced\",\"singularResource\":\"deployment\",\"shortNames\":[\"deploy\"],\"categories\":[\"all\"],\"verbs\":[\"get\",\"list\"],\"subresources\":[{\"subresource\":\"scale\"}]},{\"resource\":\"nolist\",\"verbs\":[\"create\"]}]},{\"version\":\"v1beta1\",\"resources\":[{\"resource\":\"deployments\",\"verbs\":[\"list\"]}]}]}]}"
     let raw: [u8] = body
     let c = Catalog { kinds: read_kinds(raw) catch { _ => [] } }
     assert c.kinds.len() == 1
     for word in ["deployments", "Deployment", "deploy", "dp", "deployments.apps"] {
         let found = c.find(word)
-        assert found is .Some(k) && k.version == "v1" && k.scales && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
+        assert found is .Some(k) && k.version == "v1" && k.scales && k.in_all && k.path("web") == "/apis/apps/v1/namespaces/web/deployments"
     }
     assert c.of_object("Deployment", "apps/v1beta1") is .Some(_) && c.of_object("Deployment", "v1") is .None
     assert Kind { group: "apps", plural: "deployments" }.native() == "deployments" && Kind { group: "serving.knative.dev", plural: "services" }.native().is_empty()
     assert c.find("nolist") is .None && c.complete("dep") == "deployments"
+}
+
+test "the kinds stay known while the server is asked again" {
+    let c = Catalog.new()
+    assert !c.is_known()
+    c.found_core = [Kind { plural: "pods" }]
+    c.revision = 1
+    c.groups.stream = 3
+    assert !c.is_known()
+    c.found_groups = [Kind { group: "apps", plural: "deployments" }]
+    assert c.is_known() && !c.is_complete()
 }

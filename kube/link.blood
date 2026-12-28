@@ -10,6 +10,11 @@ priv const FAREWELL: u64 = 10 * SECOND
 /// A connection the server ends sooner than this is not replaced at once.
 priv const BRIEF: u64 = 5 * SECOND
 
+/// How many requests share a connection of those kept aside. Most servers take a hundred at once.
+priv const SHARE: u64 = 90
+/// As many as the owner can wait for. That is room for a thousand kinds.
+priv const MOST_ASIDE: u64 = 12
+
 pub struct Ask { config: Config, context: str, serial: u64 }
 pub struct Answer { serial: u64, got: Result<Access, str> }
 
@@ -36,6 +41,20 @@ pub linear struct Link {
     /// The connection before this one, until its last answers are in. None or one.
     priv retired: Vec<ekg.net.Client>
     priv retire_by: u64
+    /// Further connections, for `send_aside`. They outlive the one in `client`, unless we go to another
+    /// server or as somebody else.
+    priv aside: Vec<ekg.net.Client>
+    /// Whether `send_aside` takes anything, and which `generation` began that. What was sent aside before is gone.
+    priv aside_open: bool
+    pub aside_generation: u64
+    /// How many requests each may have: fewer than `SHARE` once a server was found to take fewer.
+    priv share: u64
+    /// What none of them has room for yet, when the next may be opened, when one last failed, how often in a row and why.
+    priv unplaced: Vec<ekg.net.Waiting>
+    priv aside_due: u64
+    priv aside_failed: u64
+    priv aside_tries: u64
+    priv aside_problem: str
     /// Requests are numbered through all connections, so nobody mistakes another's answer for theirs.
     priv last_id: u32
     priv dialed_at: u64
@@ -53,6 +72,7 @@ pub linear struct Link {
 pub fn Link.new(config: Config, context: str) -> Link {
     Link {
         context: context.clone(), generation: 0, problem: "", config: config.clone(), client: std.Vec.new_linear<ekg.net.Client>(), retired: std.Vec.new_linear<ekg.net.Client>(), access: .None
+        aside: std.Vec.new_linear<ekg.net.Client>(), aside_open: false, aside_generation: 0, share: SHARE, unplaced: [], aside_due: 0, aside_failed: 0, aside_tries: 0, aside_problem: ""
         retire_by: 0, last_id: 0, dialed_at: 0, asked_at: 0, now: 0,
         asking: false, serial: 0, tries: 0, retry_at: 0
     }
@@ -66,6 +86,18 @@ pub fn Link.is_up(l: Link) -> bool { !l.client.is_empty() && l.tries == 0 }
 priv fn drop_client(mut l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
     let old = std.mem.replace(mut l.client, std.Vec.new_linear<ekg.net.Client>())
     std.Vec.drain_with<ekg.net.Client>(move old) { move c => ekg.net.Client.close(move c) }
+}
+
+priv fn drop_aside(mut l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
+    let old = std.mem.replace(mut l.aside, std.Vec.new_linear<ekg.net.Client>())
+    std.Vec.drain_with<ekg.net.Client>(move old) { move c => ekg.net.Client.close(move c) }
+    l.aside_open = false
+    l.share = SHARE
+    l.unplaced.clear()
+    l.aside_due = 0
+    l.aside_failed = 0
+    l.aside_tries = 0
+    l.aside_problem = ""
 }
 
 priv fn drop_retired(mut l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
@@ -101,6 +133,7 @@ priv fn ask(mut l: Link, asks: std.sync.Channel<Ask>, now: u64) {
 /// Leaves for another context. Nothing blocks; the next `turn` starts signing in.
 pub fn Link.switch_to(mut l: Link, context: str) needs { std.sys.Net, ekg.net.tls.Native } {
     drop_client(mut l)
+    drop_aside(mut l)
     drop_retired(mut l)
     l.context = context.clone()
     l.access = .None
@@ -120,30 +153,52 @@ pub fn Link.send(mut l: Link, r: ekg.net.Request) -> u32 {
     l.last_id
 }
 
+/// The same for a read that is one of hundreds to be kept open. The server takes only so many at once
+/// on a connection, so these get connections of their own and never keep a `send` waiting. There is
+/// room for `Link.room_aside` of them.
+pub fn Link.send_aside(mut l: Link, r: ekg.net.Request) -> u32 {
+    if !l.aside_open { return 0 }
+    l.last_id += 1
+    l.unplaced.push(ekg.net.Waiting { id: l.last_id, request: r.clone() })
+    l.last_id
+}
+
 pub fn Link.cancel(mut l: Link, id: u32) {
-    if id != 0 && !l.client.is_empty() { l.client[0].cancel(id) }
+    if id == 0 { return }
+    if !l.client.is_empty() { l.client[0].cancel(id) }
+    for i in 0..l.aside.len() { l.aside[i].cancel(id) }
+    l.unplaced.retain { u => u.id != id }
 }
 
 /// Whether an answer may still come.
 pub fn Link.knows(l: Link, id: u32) -> bool {
+    for i in 0..l.aside.len() { if l.aside[i].knows(id) { return true } }
+    for u in l.unplaced { if u.id == id { return true } }
     !l.client.is_empty() && l.client[0].knows(id) || !l.retired.is_empty() && l.retired[0].knows(id)
 }
 
+/// How many requests can be open aside at once.
+pub fn Link.room_aside(l: Link) -> u64 { l.share * MOST_ASIDE }
+
 /// What stands between us and the server, for the user to read; empty while all is well.
 pub fn Link.trouble(l: Link) -> str {
-    if !l.problem.is_empty() { "${l.problem}, trying again" } else if l.asking && l.client.is_empty() && l.now > l.asked_at + 3 * SECOND { "still waiting for the sign-in" } else { "" }
+    if !l.problem.is_empty() { "${l.problem}, trying again" } else if !l.aside_problem.is_empty() { "cannot open another connection: ${l.aside_problem}, trying again" } else if l.asking && l.client.is_empty() && l.now > l.asked_at + 3 * SECOND { "still waiting for the sign-in" }
+    else if !l.unplaced.is_empty() && l.aside.len() == MOST_ASIDE && l.roomy() is .None { "the server takes too few requests at once to show everything" } else { "" }
 }
 
-/// The socket to poll, if any, and whether it also waits to write.
-pub fn Link.waits_on(l: Link) -> Option<(i32, bool)> {
-    if l.client.is_empty() { .None } else { .Some((l.client[0].raw_fd(), l.client[0].wants_write())) }
+/// The sockets to poll, at most `MOST_ASIDE` and one, and whether each also waits to write.
+pub fn Link.waits_on(l: Link) -> Vec<(i32, bool)> {
+    if l.client.is_empty() { return [] }
+    let out = [(l.client[0].raw_fd(), l.client[0].wants_write())]
+    for i in 0..l.aside.len() { out.push((l.aside[i].raw_fd(), l.aside[i].wants_write())) }
+    out
 }
 
 /// The longest the owner may sleep, in milliseconds, before calling `turn` again.
 pub fn Link.patience(l: Link, now: u64) -> i32 {
     if l.context.is_empty() { return 1000 }
     if l.asking || !l.retired.is_empty() { return 10 }
-    if !l.client.is_empty() { return 1000 }
+    if !l.client.is_empty() { return if l.can_place(now) { 0 } else { 1000 } }
     if l.retry_at <= now { return 0 }
     let left = (l.retry_at - now) / 1_000_000 + 1
     if left > 1000 { 1000 } else { left.to_i32() }
@@ -153,9 +208,82 @@ priv fn dial(mut l: Link, now: u64) needs { std.sys.Net, ekg.net.tls.Native } {
     drop_client(mut l)
     let made: Result<ekg.net.Client, ekg.net.Error> = if l.access is .Some(a) { try ekg.net.Client.dial(a.target) } else { return }
     match move made {
-        .Ok(c) => { std.Vec.push_linear<ekg.net.Client>(mut l.client, move c); l.generation += 1; l.dialed_at = now }
+        .Ok(c) => {
+            std.Vec.push_linear<ekg.net.Client>(mut l.client, move c)
+            l.generation += 1
+            l.dialed_at = now
+            if !l.aside_open { l.aside_open = true; l.aside_generation = l.generation }
+        }
         .Err(e) => failed(mut l, e.detail, now)
     }
+}
+
+/// The connection aside with room for one more.
+priv fn Link.roomy(l: Link) -> Option<u64> {
+    for i in 0..l.aside.len() { if l.aside[i].load() < l.share { return .Some(i) } }
+    .None
+}
+
+priv fn Link.can_place(l: Link, now: u64) -> bool { !l.unplaced.is_empty() && (l.roomy() is .Some(_) || l.access is .Some(_) && now >= l.aside_due && l.aside.len() < MOST_ASIDE) }
+
+/// Has what was sent aside leave over connections with room for it, opening as many as that takes.
+priv fn place(mut l: Link, now: u64) needs { std.sys.Net, ekg.net.tls.Native } {
+    while l.can_place(now) {
+        if l.roomy() is .None {
+            let made: Result<ekg.net.Client, ekg.net.Error> = if l.access is .Some(a) { try ekg.net.Client.dial(a.target) } else { return }
+            match move made {
+                .Ok(c) => std.Vec.push_linear<ekg.net.Client>(mut l.aside, move c)
+                .Err(e) => { failed_aside(mut l, e.detail, now); return }
+            }
+        }
+        let .Some(i) = l.roomy() else { return }
+        let u = l.unplaced.remove(0) catch { _ => return }
+        l.aside[i].take(move u)
+    }
+}
+
+priv fn failed_aside(mut l: Link, why: str, now: u64) {
+    l.aside_failed = now
+    l.aside_tries += 1
+    l.aside_due = now + ekg.net.pause(l.aside_tries)
+    // The first time may only mean that the server closed an old connection.
+    if l.aside_tries > 1 { l.aside_problem = why.clone() }
+}
+
+/// `turn` for the connections aside. One that ends takes no other with it: what it had not answered
+/// goes over the next, and who had half an answer hears that it broke off.
+priv fn turn_aside(mut l: Link, now: u64, mut events: Vec<ekg.net.Event>) -> bool needs { std.sys.Net, ekg.net.tls.Native, std.os.Libc } {
+    place(mut l, now)
+    let more = false
+    let i: u64 = 0
+    while i < l.aside.len() {
+        let before = events.len()
+        let went: Result<bool, ekg.net.Error> = try l.aside[i].pump(now, mut events)
+        // Only a connection opened since says that they can be had again, and only one that lasts that all is well.
+        if l.aside_tries > 0 && l.aside[i].since() > l.aside_failed && (for k in before..events.len() { if events[k] is .Head | .Data { break true } } else { false }) {
+            l.aside_problem = ""
+            if now >= l.aside[i].since() + BRIEF { l.aside_tries = 0 }
+        }
+        let why: str = match went { .Ok(_) => "the server is turning us away", .Err(e) => e.detail.clone() }
+        let over = went is .Err(_) || l.aside[i].is_leaving()
+        if over {
+            let left = l.aside[i].give_up(mut events)
+            for w in left { l.unplaced.push(w.clone()) }
+            failed_aside(mut l, why, now)
+        } else if l.aside[i].most() != 0 {
+            l.share = std.num.min<u64>(l.share, l.aside[i].most())
+            let left = l.aside[i].surplus()
+            for w in left { l.unplaced.push(w.clone()) }
+        }
+        if over || l.aside[i].is_idle() {
+            let gone = std.Vec.swap_remove<ekg.net.Client>(mut l.aside, i) catch { _ => return more }
+            ekg.net.Client.close(move gone)
+            continue
+        }
+        if went is .Ok(true) { more = true }
+        i += 1
+    }
+    more
 }
 
 /// Moves everything along without waiting, appending what arrived to `events`. Answers whether
@@ -172,11 +300,12 @@ pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Cha
         l.asking = false
         match answer.got {
             .Ok(access) => {
-                // A fresh token serves the open connection; a fresh certificate needs a new one.
-                let keep = if l.access is .Some(a) { !l.client.is_empty() && a.target.tls.cert == access.target.tls.cert } else { false }
+                // A fresh token serves the open connections; a fresh certificate needs new ones.
+                let same = if l.access is .Some(a) { a.target.shares_connection(access.target) } else { false }
                 let token = access.target.token.clone()
                 l.access = .Some(access.clone())
-                if keep { l.client[0].set_token(token) } else { dial(mut l, now) }
+                if same { for i in 0..l.aside.len() { l.aside[i].set_token(token) } } else { drop_aside(mut l) }
+                if same && !l.client.is_empty() { l.client[0].set_token(token) } else { dial(mut l, now) }
             }
             .Err(why) => failed(mut l, why, now)
         }
@@ -193,22 +322,25 @@ pub fn Link.turn(mut l: Link, asks: std.sync.Channel<Ask>, answers: std.sync.Cha
     let before = events.len()
     if l.client.is_empty() { return false }
     let went: Result<bool, ekg.net.Error> = try l.client[0].pump(now, mut events)
+    let heard = events.len() > before
+    let more_aside = went is .Ok(_) && turn_aside(mut l, now, mut events)
     for i in before..events.len() {
         // The server no longer believes us: forget the credential.
         if events[i] is .Head { status: 401, .. } && !l.asking { l.access = .None; l.problem = "the server rejected our credentials" }
     }
     match went {
         .Ok(more) => {
-            if events.len() > before && l.access is .Some(_) { l.tries = 0; l.problem = "" }
+            if heard && l.access is .Some(_) { l.tries = 0; l.problem = "" }
             if l.client[0].is_leaving() { move_on(mut l, now); return false }
-            more
+            more || more_aside
         }
         .Err(e) => { drop_client(mut l); failed(mut l, e.detail, now); false }
     }
 }
 
 pub fn Link.close(move l: Link) needs { std.sys.Net, ekg.net.tls.Native } {
-    let Link { client, retired, .. } = move l
+    let Link { client, retired, aside, .. } = move l
+    std.Vec.drain_with<ekg.net.Client>(move aside) { move c => ekg.net.Client.close(move c) }
     std.Vec.drain_with<ekg.net.Client>(move retired) { move c => ekg.net.Client.close(move c) }
     std.Vec.drain_with<ekg.net.Client>(move client) { move c => ekg.net.Client.close(move c) }
 }
@@ -220,7 +352,7 @@ test "without a context, nothing is asked and nobody is kept awake" {
         let events: Vec<ekg.net.Event> = []
         let l = Link.new(Config.empty(), "")
         assert !l.turn(asks, answers, 5, mut events) && (asks.try_recv()) is .Err(_)
-        assert l.patience(5) == 1000 && l.trouble().is_empty() && l.waits_on() is .None
+        assert l.patience(5) == 1000 && l.trouble().is_empty() && l.waits_on().is_empty()
         l.switch_to("dev")
         let _ = l.turn(asks, answers, 5, mut events)
         assert (asks.try_recv()) is .Ok(ask) && ask.context == "dev"
